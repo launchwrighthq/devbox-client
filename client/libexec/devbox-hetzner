@@ -282,7 +282,7 @@ hetzner_up() {
     { (umask 077; rented_save "$HZ_STATE/request.json" --arg type "$type" '.server_type = $type') &&
       hetzner_save --arg type "$type" '.serverType = $type'; } || { rm -f "$HZ_STATE/request.json" "$HZ_STATE/hostkey"; return 1; }
     rc=0
-    server=$(RENTED_HTTP_UNAVAILABLE=1 hetzner_api POST /servers "$HZ_STATE/request.json") || rc=$?
+    server=$(RENTED_HTTP_UNAVAILABLE=hetzner hetzner_api POST /servers "$HZ_STATE/request.json") || rc=$?
     [ "$rc" -ne 0 ] || break
     server=""
     [ "$rc" -eq 3 ] || { rm -f "$HZ_STATE/request.json" "$HZ_STATE/hostkey"; return 1; }

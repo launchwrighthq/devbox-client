@@ -18,11 +18,13 @@
 # string for as long as curl runs. An error names the HTTP status and the
 # provider's error code, never the body, which may echo the request.
 #
-# RENTED_HTTP_UNAVAILABLE=1 makes HTTP 412 with the error code
-# resource_unavailable return 3 with no message, and the caller names it. Hetzner
-# answers a create that way when a server type has no capacity in the location,
-# and devbox-hetzner then tries the next type of its list. Every other caller
-# leaves it unset, so that answer stays a failure with its line.
+# RENTED_HTTP_UNAVAILABLE names the provider whose "no capacity here" answer
+# returns 3 with no message, and the caller names it. `hetzner`: HTTP 412 with
+# the error code resource_unavailable, Hetzner's answer to a create when a server
+# type has no capacity in the location. `runpod`: HTTP 400 or 403, RunPod v2's
+# answer to a create when a CPU flavor cannot be placed or the account cannot use
+# its pool. Each caller then tries the next type of its list. Every other caller
+# leaves it unset, so those answers stay a failure with its line.
 rented_http() {
   local token="$1" method="$2" url="$3" shown="$4" body="${5:-}" response code err
   response="$RENTED_HTTP_DIR/response.$BASHPID"
@@ -34,11 +36,13 @@ rented_http() {
     200|201|202) cat "$response" ;;
     204|404) printf 'null\n' ;;
     *)
-      err="$(jq -r '.error.code // empty' "$response" 2>/dev/null || true)"
+      # Hetzner nests the code under .error, and RunPod v2's RFC 9457 answer
+      # carries it at the top.
+      err="$(jq -r '.error.code? // .code? // empty' "$response" 2>/dev/null || true)"
       [[ "$err" =~ ^[a-z_]{1,64}$ ]] || err=""
-      if [ "$code" = 412 ] && [ "$err" = resource_unavailable ] && [ "${RENTED_HTTP_UNAVAILABLE:-}" = 1 ]; then
-        rm -f "$response"; return 3
-      fi
+      case "${RENTED_HTTP_UNAVAILABLE:-}:$code:$err" in
+        hetzner:412:resource_unavailable|runpod:400:*|runpod:403:*) rm -f "$response"; return 3 ;;
+      esac
       echo "$RENTED_HTTP_WHO: $method ${shown%%\?*}: HTTP $code${err:+ ($err)}" >&2
       rm -f "$response"; return 1 ;;
   esac
@@ -71,8 +75,31 @@ rented_name() {
 # not in devbox-runpod, because `devbox status` lists this laptop's pods too, and
 # devbox-runpod runs a whole rental when it is sourced. A second copy of the name
 # rule in status would drift, as devbox-gc's copy of the version parse once did.
+# RunPod removed REST v1 (rest.runpod.io/v1): its name stopped resolving, and every
+# rental and every `devbox status` failed with "Could not resolve host".
 # shellcheck disable=SC2034  # read by devbox-runpod and devbox-status, which source this file
-RENTED_RUNPOD_API=https://rest.runpod.io/v1
+RENTED_RUNPOD_API=https://api.runpod.io/v2
+
+# Every pod of the account as one JSON array. $1 the token. The caller sets
+# RENTED_HTTP_WHO and RENTED_HTTP_DIR, as for rented_http. v2 has no name filter
+# and ignores an unknown query parameter, so a `?name=` returns every pod: the
+# caller matches the name itself. v2 answers in pages, and a pod on a later page
+# is still a rental that a cleanup must find.
+runpod_list_pods() {
+  local token="$1" page cursor="" all='[]' pages=0
+  while :; do
+    pages=$((pages + 1))
+    [ "$pages" -le 50 ] || { echo "$RENTED_HTTP_WHO: GET /pods: more than 50 pages" >&2; return 1; }
+    page=$(rented_http "$token" GET "$RENTED_RUNPOD_API/pods?limit=1000${cursor:+&cursor=$cursor}" /pods) || return 1
+    all=$(jq -c --argjson all "$all" 'if type == "object" and (.pods | type) == "array" then $all + .pods else error("not a pod list") end' <<<"$page" 2>/dev/null) || {
+      echo "$RENTED_HTTP_WHO: GET /pods: an answer this client cannot read" >&2; return 1; }
+    cursor=$(jq -r 'if .pagination.hasNextPage == true then .pagination.nextCursor // "" else "" end' <<<"$page") || return 1
+    [ -n "$cursor" ] || break
+    # The cursor goes into a URL unencoded.
+    [[ "$cursor" =~ ^[A-Za-z0-9._~=-]{1,512}$ ]] || { echo "$RENTED_HTTP_WHO: GET /pods: a page cursor this client cannot send" >&2; return 1; }
+  done
+  printf '%s\n' "$all"
+}
 
 runpod_owner_name() {
   # Older rentals have only the random suffix; rejecting them would strand their cleanup.

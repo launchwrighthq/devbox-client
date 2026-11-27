@@ -1232,7 +1232,7 @@ pod_idle() {
   fi
 }
 
-# RunPod: the local records of every worktree, one GET /pods,
+# RunPod: the local records of every worktree, GET /pods page by page,
 # and the idle state of each pod a record and RunPod agree on.
 rent_runpod() (
   RENT_CUR='$'
@@ -1248,13 +1248,14 @@ rent_runpod() (
   rent_tools_ok || exit 0
   now="$(date +%s)"
   errf="$WORK/runpod.err.$BASHPID"
-  api="$(RENTED_HTTP_WHO="devbox runpod" RENTED_HTTP_DIR="$WORK" rented_http "$RUNPOD_KEY" GET "$RENTED_RUNPOD_API/pods" /pods 2>"$errf")" || rc=$?
+  api="$(RENTED_HTTP_WHO="devbox runpod" RENTED_HTTP_DIR="$WORK" runpod_list_pods "$RUNPOD_KEY" 2>"$errf")" || rc=$?
   if [ "$rc" -eq 0 ]; then
-    tsv="$(jq -r "$RENT_EPOCH"' if type == "array" then .[] elif . == null then empty else error("not a list") end
-      | select(type == "object")
-      | [(.id // "" | tostring), (.name // "" | tostring), (.vcpuCount // "" | tostring),
-         (.adjustedCostPerHr // .costPerHr // "" | tostring), ((.createdAt | epoch) // "" | tostring),
-         (.desiredStatus // "" | tostring)] | @tsv' <<<"$api" 2>/dev/null)" \
+    # A deleted pod that v2 still lists is not a rental: its status is TERMINATED.
+    tsv="$(jq -r "$RENT_EPOCH"' if type == "array" then .[] else error("not a list") end
+      | select(type == "object" and .status != "TERMINATED")
+      | [(.id // "" | tostring), (.name // "" | tostring), (.cpu.vcpuCount? // "" | tostring),
+         (.cost // "" | tostring), ((.createdAt | epoch) // "" | tostring),
+         (.status // "" | tostring)] | @tsv' <<<"$api" 2>/dev/null)" \
       || { rc=1; echo "GET /pods: an answer this client cannot read" >"$errf"; }
   fi
   if [ "$rc" -ne 0 ]; then

@@ -60,23 +60,68 @@ assert_eq 1 "$rc" 'provider HTTP errors fail the request'
 assert_eq 'devbox runpod: POST /pods: HTTP 403' "$err" 'API errors omit response bodies and credentials'
 assert_fail 'the API key never enters curl arguments' grep -q fixture-only-key "$RP_HTTP_ARGS"
 assert_ok 'the API key reaches only the header stream' grep -q 'Bearer fixture-only-key' "$RP_HTTP_HEADERS"
+# A create that v2 cannot place answers 400 or 403, and the flavor loop tries
+# the next flavor on 3. Hetzner's flag value keeps 400 a failure with its line.
+cat > "$TMP/bin/curl" <<'CURL'
+#!/bin/bash
+while [ "$#" -gt 0 ]; do
+  case "$1" in --output) destination=$2; shift 2 ;; *) shift ;; esac
+done
+printf '{"title":"Bad Request","status":%s,"detail":"x"}' "$RP_HTTP_CODE" > "$destination"
+printf '%s' "$RP_HTTP_CODE"
+CURL
+for case in runpod:400:3 runpod:403:3 runpod:500:1 hetzner:400:1 :400:1; do
+  IFS=: read -r flag code want <<<"$case"
+  rc=0
+  RP_HTTP_CODE=$code RENTED_HTTP_UNAVAILABLE=$flag PATH="$TMP/bin:$PATH" runpod_http POST /pods >/dev/null 2>&1 || rc=$?
+  assert_eq "$want" "$rc" "HTTP $code with the unavailable flag '${flag}' returns $want"
+done
+# The v2 list comes in pages: every page is read, and the pods are one array.
+# shellcheck disable=SC2317  # runpod_list_pods calls this stub
+rented_http() {
+  printf '%s\n' "$3" >> "$TMP/list-urls"
+  case "$3" in
+    *cursor=c2) jq -n '{pods:[{id:"p3",name:"c"}],pagination:{hasNextPage:false,nextCursor:null}}' ;;
+    *) jq -n --arg next "$LIST_NEXT" '{pods:[{id:"p1",name:"a"},{id:"p2",name:"b"}],pagination:{hasNextPage:true,nextCursor:$next}}' ;;
+  esac
+}
+rm -f "$TMP/list-urls"
+LIST_NEXT=c2
+assert_eq '["p1","p2","p3"]' "$(RENTED_HTTP_WHO=t runpod_list_pods k | jq -c 'map(.id)')" 'the list joins every page'
+assert_eq "$RENTED_RUNPOD_API/pods?limit=1000
+$RENTED_RUNPOD_API/pods?limit=1000&cursor=c2" "$(cat "$TMP/list-urls")" 'and asks for the next page by its cursor'
+LIST_NEXT='c2&x=1'
+RENTED_HTTP_WHO=t assert_fail 'a cursor that is not URL-safe is refused' runpod_list_pods k
+# shellcheck disable=SC2317  # runpod_list_pods calls this stub
+rented_http() { echo null; }
+RENTED_HTTP_WHO=t assert_fail 'a 404 for the list is not an empty account' runpod_list_pods k
+unset -f rented_http
+# shellcheck source=/dev/null
+source "$TMP/devbox-rented"
 OWNER=devbox-cpu-0123456789abcdef0123456789abcdef
 SCENARIO=normal
+# The v2 list: every pod of the account, the deleted ones with status
+# TERMINATED, the name matched by the caller.
+runpod_list_pods() {
+  printf 'GET /pods\n' >> "$TMP/calls"
+  case "$SCENARIO" in
+    ambiguous) jq -n --arg name "$OWNER" '[{id:"ours",name:$name,status:"RUNNING"},{id:"other",name:$name,status:"RUNNING"}]' ;;
+    uncertain) jq -n '[{id:"stranger",name:"my-notebook-pod",status:"RUNNING"}]' ;;
+    *) jq -n --arg name "$OWNER" '[{id:"old",name:$name,status:"TERMINATED"},{id:"ours",name:$name,status:"RUNNING",cpu:{id:"cpu3g",vcpuCount:16}}]' ;;
+  esac
+}
 runpod_api() {
   printf '%s %s\n' "$1" "$2" >> "$TMP/calls"
   if [ "$1" = DELETE ]; then touch "$TMP/deleted"; echo null; return; fi
-  if [[ "$2" == *'?'* ]]; then
-    if [ "$SCENARIO" = ambiguous ]; then
-      jq -n --arg name "$OWNER" '[{id:"ours",name:$name},{id:"other",name:$name}]'
-    elif [ "$SCENARIO" = uncertain ]; then echo '[]'
-    else jq -n --arg name "$OWNER" '[{id:"ours",name:$name,cpuFlavorId:"cpu3g"}]'; fi
+  if [ -f "$TMP/deleted" ] && [ "$SCENARIO" != unconfirmed ]; then
+    # v2 may answer for a deleted pod with its status, or with 404.
+    if [ "$SCENARIO" = terminated ]; then jq -n --arg name "$OWNER" '{id:"ours",name:$name,status:"TERMINATED",cpu:{id:"cpu3g",vcpuCount:16}}'; else echo null; fi
     return
   fi
-  if [ -f "$TMP/deleted" ] && [ "$SCENARIO" != unconfirmed ]; then echo null; return; fi
   case "$SCENARIO" in
-    wrong) jq -n '{id:"ours",name:"someone-else",cpuFlavorId:"cpu3g"}' ;;
-    gpu) jq -n --arg name "$OWNER" '{id:"ours",name:$name,computeType:"GPU"}' ;;
-    *) jq -n --arg name "$OWNER" '{id:"ours",name:$name,cpuFlavorId:"cpu3g"}' ;;
+    wrong) jq -n '{id:"ours",name:"someone-else",status:"RUNNING",cpu:{id:"cpu3g",vcpuCount:16}}' ;;
+    gpu) jq -n --arg name "$OWNER" '{id:"ours",name:$name,status:"RUNNING",gpu:{id:"NVIDIA A40",count:1}}' ;;
+    *) jq -n --arg name "$OWNER" '{id:"ours",name:$name,status:"RUNNING",cpu:{id:"cpu3g",vcpuCount:16}}' ;;
   esac
 }
 reset_rental() {
@@ -95,6 +140,11 @@ OWNER="$FIRST_NAME"
 reset_rental
 assert_ok 'deletes a rental carrying the laptop identifier' runpod_down
 assert_eq true "$(jq -r .terminated "$RP_STATE/pod.json")" 'records confirmed deletion for laptop-named rentals'
+SCENARIO=terminated
+reset_rental
+assert_ok 'a pod that v2 still lists as TERMINATED counts as deleted' runpod_down
+assert_eq true "$(jq -r .terminated "$RP_STATE/pod.json")" 'and the deletion is recorded'
+SCENARIO=normal
 for SCENARIO in wrong gpu unconfirmed; do
   reset_rental
   assert_fail "refuses $SCENARIO cleanup" runpod_down
@@ -106,6 +156,10 @@ for SCENARIO in normal ambiguous uncertain; do
   runpod_save 'del(.id) | .createUncertain=true'
   if [ "$SCENARIO" = normal ]; then
     assert_ok 'recovers a lost create response by exact owner name' runpod_down
+    assert_eq 'GET /pods
+GET /pods/ours
+DELETE /pods/ours
+GET /pods/ours' "$(cat "$TMP/calls")" 'the recovery skips the TERMINATED pod of the same name'
   else
     assert_fail "refuses $SCENARIO recovery" runpod_down
     assert_fail 'does not issue DELETE without one identified pod' grep -q DELETE "$TMP/calls"

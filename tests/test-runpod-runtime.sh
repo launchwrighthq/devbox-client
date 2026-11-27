@@ -20,24 +20,28 @@ date() { printf '%s\n' "$NOW"; }
 SCENARIO=normal
 curl() {
   printf '%s\n' "$@" > "$TMP/args"
-  local destination payload
+  local destination method url
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --output) destination=$2; shift 2 ;;
-      --data-binary) payload=$(cat "${2#@}"); shift 2 ;;
-      *) shift ;;
+      --request) method=$2; shift 2 ;;
+      --header|--connect-timeout|--max-time|--write-out) shift 2 ;;
+      -*) shift ;;
+      *) url=$1; shift ;;
     esac
   done
-  printf '%s\n' "$payload" >> "$TMP/calls"
+  printf '%s %s\n' "$method" "$url" >> "$TMP/calls"
   if [ "$SCENARIO" = api-error ]; then
-    printf '{"errors":[{"message":"private provider detail"}]}' > "$destination"
-  elif [[ "$payload" == *SelfTerminate* ]]; then
-    printf '{"data":{"podTerminate":null}}' > "$destination"
+    printf '{"title":"Internal Server Error","status":500,"detail":"private provider detail"}' > "$destination"
+    printf 500; return
+  elif [ "$method" = DELETE ]; then
+    : > "$destination"
     touch "$TMP/deleted"
+    printf 204; return
   elif [ "$SCENARIO" = wrong ]; then
-    printf '{"data":{"pod":{"id":"another-pod","name":"someone-else"}}}' > "$destination"
+    printf '{"id":"another-pod","name":"someone-else","status":"RUNNING"}' > "$destination"
   else
-    printf '{"data":{"pod":{"id":"ours","name":"devbox-cpu-fixture"}}}' > "$destination"
+    printf '{"id":"ours","name":"devbox-cpu-fixture","status":"RUNNING"}' > "$destination"
   fi
   printf 200
 }
@@ -58,14 +62,16 @@ assert_ok 'the idle interval starts after activity, not creation' rented_idle_ch
 assert_fail 'the full idle interval is respected after activity' test -e "$TMP/deleted"
 NOW=160
 assert_ok 'an expired idle pod requests its own termination' rented_idle_check
-assert_ok 'termination uses the GraphQL pod mutation' grep -q SelfTerminate "$TMP/calls"
+assert_eq 'GET https://api.runpod.io/v2/pods/ours
+DELETE https://api.runpod.io/v2/pods/ours' "$(cat "$TMP/calls")" 'termination reads its own pod, then deletes it, on RunPod v2'
+assert_fail 'and nothing reaches the GraphQL API RunPod deprecated' grep -q graphql "$TMP/args"
 assert_fail 'the scoped key never appears in curl argv' grep -q pod-scoped-fixture "$TMP/args"
 assert_fail 'new work is refused once deletion started' rented_activity true
 
 rm -f "$TMP/deleted" "$RPR_STATE/deleting" "$TMP/calls"
 SCENARIO=wrong
 assert_fail 'wrong pod identity refuses self-deletion' rented_idle_check
-assert_fail 'wrong pod identity never issues a termination mutation' grep -q SelfTerminate "$TMP/calls"
+assert_fail 'wrong pod identity never sends a DELETE' grep -q '^DELETE' "$TMP/calls"
 SCENARIO=api-error
 assert_fail 'provider errors leave cleanup unconfirmed' rented_idle_check
 assert_fail 'provider errors never mark the pod deleted' test -e "$TMP/deleted"

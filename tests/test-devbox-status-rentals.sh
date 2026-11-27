@@ -58,8 +58,8 @@ while [ "$#" -gt 0 ]; do
 done
 printf '%s %s\n' "$method" "$url" >>"$API/calls"
 case "$method $url" in
-  "GET https://rest.runpod.io/v1/pods")
-    if [ -e "$API/runpod-refuse" ]; then printf '{"error":"unauthorized"}' >"$out"; printf 401; exit 0; fi
+  "GET https://api.runpod.io/v2/pods?limit=1000")
+    if [ -e "$API/runpod-refuse" ]; then printf '{"title":"Unauthorized","status":401,"detail":"x"}' >"$out"; printf 401; exit 0; fi
     cat "$API/pods.json" >"$out"; printf 200 ;;
   "GET https://api.hetzner.cloud/v1/servers?label_selector=devbox%3Drented&per_page=50")
     if [ -e "$API/hetzner-refuse" ]; then printf '{"error":{"code":"unauthorized"}}' >"$out"; printf 401; exit 0; fi
@@ -186,9 +186,11 @@ write_accounts() {
   jq -n --arg feat "$POD_FEAT" --arg free "$POD_FREE" \
     --arg cfeat "$(iso $((NOW - 4320)))" \
     --arg cfree "$("$REAL_DATE" -u -d "@$((NOW - 266400))" '+%Y-%m-%d %H:%M:%S.000 +0000 UTC')" \
-    '[{id:"podaaa1",name:$feat,vcpuCount:16,costPerHr:0.37,adjustedCostPerHr:0.37,desiredStatus:"RUNNING",createdAt:$cfeat},
-      {id:"podx9y8",name:$free,vcpuCount:16,costPerHr:0.5,adjustedCostPerHr:0.37,desiredStatus:"RUNNING",createdAt:$cfree},
-      {id:"stranger",name:"my-notebook-pod",vcpuCount:8,costPerHr:0.2,desiredStatus:"RUNNING",createdAt:$cfree}]' >"$API/pods.json"
+    '{pods:[{id:"podaaa1",name:$feat,cpu:{id:"cpu5g",vcpuCount:16,memory:64},cost:0.37,status:"RUNNING",createdAt:$cfeat},
+      {id:"podx9y8",name:$free,cpu:{id:"cpu5g",vcpuCount:16,memory:64},cost:0.37,status:"RUNNING",createdAt:$cfree},
+      {id:"podgone",name:($feat | sub("[0-9a-f]{32}$"; "ffffffffffffffffffffffffffffffff")),cpu:{id:"cpu5g",vcpuCount:16,memory:64},cost:0.37,status:"TERMINATED",createdAt:$cfree},
+      {id:"stranger",name:"my-notebook-pod",cpu:{id:"cpu3c",vcpuCount:8,memory:16},cost:0.2,status:"RUNNING",createdAt:$cfree}],
+      pagination:{hasNextPage:false,nextCursor:null}}' >"$API/pods.json"
   # Hetzner: the two recorded servers, one of another laptop, and one that
   # carries the label and no devbox rental name.
   jq -n --arg main "$HZ_MAIN" --arg feat "$HZ_FEAT" --arg free "$HZ_FREE" \
@@ -225,7 +227,7 @@ run_status() {
 STATUS_ARGS=()
 
 # ═══ no rental ═══════════════════════════════════════════════════════════════
-printf '[]\n' >"$API/pods.json"
+printf '{"pods":[],"pagination":{"hasNextPage":false,"nextCursor":null}}\n' >"$API/pods.json"
 printf '{"servers":[]}\n' >"$API/servers.json"
 run_status
 assert_eq "0" "$rc" "two providers with nothing rented: exit 0"
@@ -263,7 +265,7 @@ assert_eq "$expected_view" "$out" "the Hetzner server line, the RunPod rows and 
 assert_eq "" "$err" "and nothing on stderr"
 assert_fail "a pod devbox did not create never shows" contains "stranger" "$out"
 assert_fail "a labelled server with no rental name never shows" contains "703" "$out"
-assert_eq "1" "$(grep -c '^GET https://rest.runpod.io/v1/pods$' "$API/calls")" "one GET /pods"
+assert_eq "1" "$(grep -c '^GET https://api.runpod.io/v2/pods?limit=1000$' "$API/calls")" "one GET /pods"
 assert_eq "1" "$(grep -c '^GET https://api.hetzner.cloud/v1/servers?' "$API/calls")" "one GET /servers, filtered to the devbox label"
 assert_eq "date +%s && bash /opt/devbox/runpod-runtime status" "$(sort -u "$API/pod-commands")" \
   "the pod is asked its runtime status and nothing else"
@@ -377,7 +379,7 @@ if script --version 2>/dev/null | grep -q util-linux; then
   assert_eq "0" "$wrc" "a watch of seven seconds exits 0"
   assert_ok "and draws the RunPod block" contains "runpod    fix-cache" "$wout"
   assert_ok "and the Hetzner target block" contains "hetzner   ok" "$wout"
-  assert_eq "1" "$(grep -c 'rest.runpod.io' "$API/calls")" "one RunPod API call in four refreshes"
+  assert_eq "1" "$(grep -c 'api.runpod.io' "$API/calls")" "one RunPod API call in four refreshes"
   assert_eq "1" "$(grep -c 'api.hetzner.cloud' "$API/calls")" "one Hetzner API call in four refreshes"
   assert_eq "1" "$(wc -l <"$API/pod-commands" | tr -d ' ')" "one pod call in four refreshes"
   hz_calls="$(grep -c 'devbox-gate@203.0.113.1 status ' "$SSH_LOG")"

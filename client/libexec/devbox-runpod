@@ -12,9 +12,30 @@ fi
 declare -F rented_http >/dev/null || source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/devbox-rented"
 
 runpod_api() {
-  local method="$1" path="$2" body="${3:-}" url="$RENTED_RUNPOD_API$2"
-  [ "$path" != /graphql ] || url=https://api.runpod.io/graphql
-  RENTED_HTTP_WHO="devbox runpod" RENTED_HTTP_DIR="$RP_STATE" rented_http "$RUNPOD_KEY" "$method" "$url" "$path" "$body"
+  local method="$1" path="$2" body="${3:-}"
+  RENTED_HTTP_WHO="devbox runpod" RENTED_HTTP_DIR="$RP_STATE" rented_http "$RUNPOD_KEY" "$method" "$RENTED_RUNPOD_API$path" "$path" "$body"
+}
+
+# One pod by id, or `null` when RunPod has none. v2 may still answer for a
+# deleted pod, with the status TERMINATED, and a cleanup that read that as a
+# live pod would never record the deletion it asked for.
+runpod_pod() {
+  local pod
+  pod=$(runpod_api GET "/pods/$1") || return 1
+  jq -c 'if type == "object" and .status == "TERMINATED" then null else . end' <<<"$pod"
+}
+
+# The live pods named $1, as one JSON array, read from every page of the list.
+runpod_pods_named() {
+  local all
+  all=$(RENTED_HTTP_WHO="devbox runpod" RENTED_HTTP_DIR="$RP_STATE" runpod_list_pods "$RUNPOD_KEY") || return 1
+  jq -c --arg name "$1" '[.[] | select(.name == $name and .status != "TERMINATED")]' <<<"$all"
+}
+
+# The pod JSON $1 is this rental's ($2) and a CPU pod. v2 names the flavor in
+# .cpu.id and gives a GPU pod no .cpu at all.
+runpod_owned() {
+  jq -e --arg name "$2" '.name == $name and ((.cpu.id? // "") | test("^cpu[0-9]+[cgm]$"))' <<<"$1" >/dev/null
 }
 
 runpod_save() { rented_save "$RP_STATE/pod.json" "$@"; }
@@ -32,8 +53,7 @@ runpod_down() (
   runpod_owner_name "$name" || { echo 'devbox runpod: invalid rental owner' >&2; return 1; }
   id=$(jq -r '.id // empty' "$RP_STATE/pod.json")
   if [ -z "$id" ]; then
-    found=$(runpod_api GET "/pods?name=$name") || return 1
-    found=$(jq --arg name "$name" '[.[] | select(.name == $name)]' <<<"$found") || return 1
+    found=$(runpod_pods_named "$name") || return 1
     [ "$(jq length <<<"$found")" -le 1 ] || { echo 'devbox runpod: ambiguous rental recovery' >&2; return 1; }
     id=$(jq -r '.[0].id // empty' <<<"$found")
     # A lost create response is not proof that creation failed. The pod carries its own
@@ -46,13 +66,13 @@ runpod_down() (
   fi
   if [ -n "$id" ]; then
     [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] || return 1
-    pod=$(runpod_api GET "/pods/$id") || return 1
+    pod=$(runpod_pod "$id") || return 1
     if [ "$pod" != null ]; then
-      jq -e --arg name "$name" '.name == $name and (.computeType == "CPU" or ((.cpuFlavorId // "") | test("^cpu[0-9]+[cgm]$")))' <<<"$pod" >/dev/null || {
+      runpod_owned "$pod" "$name" || {
         echo 'devbox runpod: rental ownership or CPU check failed; nothing deleted' >&2; return 1;
       }
       runpod_api DELETE "/pods/$id" >/dev/null || return 1
-      [ "$(runpod_api GET "/pods/$id")" = null ] || { echo 'devbox runpod: deletion not yet confirmed' >&2; return 1; }
+      [ "$(runpod_pod "$id")" = null ] || { echo 'devbox runpod: deletion not yet confirmed' >&2; return 1; }
     fi
   fi
   # jq owns $id; shell expansion would change the JSON program.
@@ -63,24 +83,24 @@ runpod_down() (
 ) 8>"$RP_STATE/delete.lock"
 
 runpod_connection() {
-  local pod endpoint ip port deadline
+  local pod endpoint host port deadline
   deadline=$((SECONDS + 600))
   while [ "$SECONDS" -lt "$deadline" ]; do
-    pod=$(runpod_api GET "/pods/$(jq -r .id "$RP_STATE/pod.json")") || return 1
+    pod=$(runpod_pod "$(jq -r .id "$RP_STATE/pod.json")") || return 1
     [ "$pod" != null ] || { echo 'devbox runpod: pod is gone' >&2; return 1; }
-    endpoint=$(jq -r 'select(.publicIp and .portMappings["22"]) | [.publicIp, .portMappings["22"]] | @tsv' <<<"$pod")
-    if [ -z "$endpoint" ]; then
-      jq -n --arg id "$(jq -r .id "$RP_STATE/pod.json")" \
-        '{query:"query DevboxSsh($input: PodFilter) { pod(input:$input) { runtime { ports { ip isIpPublic privatePort publicPort } } } }", variables:{input:{podId:$id}}}' > "$RP_STATE/ports.json"
-      pod=$(runpod_api POST /graphql "$RP_STATE/ports.json") || return 1
-      endpoint=$(jq -r '[.data.pod.runtime.ports[]? | select(.privatePort == 22 and .isIpPublic)][0] | select(.) | [.ip, .publicPort] | @tsv' <<<"$pod")
-    fi
+    # v2 names the direct sshd endpoint of the pod's 22/tcp mapping in .ssh.direct,
+    # and the runtime's port list carries the same mapping. The proxy endpoint
+    # carries an interactive shell only, and rsync needs the direct one.
+    endpoint=$(jq -r '(.ssh.direct? // null | select(.host and .port) | [.host, .port])
+      // ([.runtime.ports[]? | select(.private == 22 and .ip and .public)][0] | select(.) | [.ip, .public])
+      | @tsv' <<<"$pod" 2>/dev/null || true)
     if [ -n "$endpoint" ]; then
-      read -r ip port <<<"$endpoint"
-      [[ "$ip" =~ ^[0-9.]+$ && "$port" =~ ^[0-9]+$ ]] || return 1
+      read -r host port <<<"$endpoint"
+      # The host goes into an ssh config line.
+      [[ "$host" =~ ^[A-Za-z0-9.-]{1,253}$ && "$port" =~ ^[0-9]{1,5}$ ]] || return 1
       cat > "$RP_STATE/ssh_config" <<EOF
 Host devbox-runpod
-  HostName $ip
+  HostName $host
   Port $port
   User root
   IdentityFile "$RP_STATE/key"
@@ -111,10 +131,10 @@ runpod_health() {
 }
 
 runpod_up() {
-  local name pod price startup
+  local name pod price startup flavor rc
   name=$(runpod_name) || return 1
   # Authenticate before allocation, so an invalid key cannot leave an uncertain create.
-  runpod_api GET "/pods?name=$name" >/dev/null || return 1
+  runpod_api GET '/pods?limit=1' >/dev/null || return 1
   rm -f "$RP_STATE/key" "$RP_STATE/key.pub" "$RP_STATE/known_hosts"
   ssh-keygen -q -t ed25519 -N '' -f "$RP_STATE/key" || return 1
   jq -n --arg name "$name" --argjson createdAt "$(date +%s)" --argjson cpus "$DEVBOX_RUNPOD_CPUS" \
@@ -128,20 +148,28 @@ runpod_up() {
     "cat > /opt/devbox/runpod-runtime <<'DEVBOX_RUNTIME_SCRIPT'" \
     "$(cat "$RP_CLIENT/../../server/bin/devbox-runpod-runtime")" 'DEVBOX_RUNTIME_SCRIPT' \
     'exec bash /opt/devbox/runpod-runtime boot'
-  jq -n --arg name "$name" --arg image "$DEVBOX_RUNPOD_IMAGE" --arg startup "$startup" \
-    --rawfile key "$RP_STATE/key.pub" --arg idle "$DEVBOX_RUNPOD_IDLE_SECONDS" \
-    --argjson cpus "$DEVBOX_RUNPOD_CPUS" --arg regions "${DEVBOX_RUNPOD_REGIONS:-}" \
-    '{name:$name,computeType:"CPU",cloudType:"SECURE",vcpuCount:$cpus,imageName:$image,
-      cpuFlavorIds:["cpu5g","cpu3g","cpu5c","cpu3c","cpu5m","cpu3m"],cpuFlavorPriority:"custom",
-      containerDiskInGb:100,volumeInGb:0,supportPublicIp:true,ports:["22/tcp"],
-      env:{PUBLIC_KEY:$key,DEVBOX_RUNPOD_OWNER:$name,DEVBOX_RUNPOD_IDLE_SECONDS:$idle},
-      dockerEntrypoint:["/bin/bash","-c",$startup],dockerStartCmd:[]} +
-      (if $regions == "" then {} else {dataCenterIds:($regions | split(",")),dataCenterPriority:"custom"} end)' > "$RP_STATE/request.json" || return 1
-  pod=$(runpod_api POST /pods "$RP_STATE/request.json") || return 1
+  # v2 places one CPU flavor per create and does not fall back, so the order of
+  # this list is the preference v1 took as cpuFlavorIds. A 400 or 403 creates no
+  # pod, and the next flavor is tried.
+  for flavor in cpu5g cpu3g cpu5c cpu3c cpu5m cpu3m; do
+    jq -n --arg name "$name" --arg image "$DEVBOX_RUNPOD_IMAGE" --arg startup "$startup" \
+      --rawfile key "$RP_STATE/key.pub" --arg idle "$DEVBOX_RUNPOD_IDLE_SECONDS" --arg flavor "$flavor" \
+      --argjson cpus "$DEVBOX_RUNPOD_CPUS" --arg regions "${DEVBOX_RUNPOD_REGIONS:-}" \
+      '{name:$name,cloud:"SECURE",image:$image,cpu:{id:$flavor,vcpuCount:$cpus},
+        disk:100,ports:["22/tcp"],
+        env:{PUBLIC_KEY:$key,DEVBOX_RUNPOD_OWNER:$name,DEVBOX_RUNPOD_IDLE_SECONDS:$idle},
+        entrypoint:["/bin/bash","-c",$startup],cmd:[]} +
+        (if $regions == "" then {} else {dataCenterIds:($regions | split(","))} end)' > "$RP_STATE/request.json" || return 1
+    rc=0
+    pod=$(RENTED_HTTP_UNAVAILABLE=runpod runpod_api POST /pods "$RP_STATE/request.json") || rc=$?
+    [ "$rc" -eq 3 ] || break
+  done
+  [ "$rc" -ne 3 ] || { echo 'devbox runpod: RunPod placed none of the CPU flavors cpu5g, cpu3g, cpu5c, cpu3c, cpu5m and cpu3m (HTTP 400 or 403 for each)' >&2; return 1; }
+  [ "$rc" -eq 0 ] || return 1
   jq -e '.id | strings | test("^[A-Za-z0-9_-]+$")' <<<"$pod" >/dev/null || return 1
   # jq owns $pod; shell expansion would change the JSON program.
   # shellcheck disable=SC2016
-  runpod_save --argjson pod "$pod" '.id=$pod.id | .hourly=($pod.adjustedCostPerHr // $pod.costPerHr) | .createUncertain=false' || return 1
+  runpod_save --argjson pod "$pod" '.id=$pod.id | .hourly=$pod.cost | .createUncertain=false' || return 1
   price=$(jq -r '.hourly' "$RP_STATE/pod.json")
   jq -en --argjson price "$price" --argjson limit "$DEVBOX_RUNPOD_MAX_HOURLY" '$price > 0 and $price <= $limit' >/dev/null || {
     echo 'devbox runpod: hourly price is unknown or exceeds the configured limit' >&2; return 1;
@@ -384,7 +412,7 @@ runpod_main() {
       id=$(jq -r '.id // empty' "$RP_STATE/pod.json")
       if [ -n "$id" ]; then
         [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] || { OWN_EXIT=1; return 2; }
-        pod=$(runpod_api GET "/pods/$id") || { OWN_EXIT=1; return 1; }
+        pod=$(runpod_pod "$id") || { OWN_EXIT=1; return 1; }
         if [ "$pod" = null ]; then runpod_down || { OWN_EXIT=1; return 1; }; fi
       fi
       jq . "$RP_STATE/pod.json"; return 0 ;;
@@ -426,8 +454,7 @@ runpod_main() {
     if [ -z "$id" ]; then
       name=$(jq -r .name "$RP_STATE/pod.json")
       runpod_owner_name "$name" || { OWN_EXIT=1; return 2; }
-      pod=$(runpod_api GET "/pods?name=$name") || { OWN_EXIT=1; return 1; }
-      pod=$(jq --arg name "$name" '[.[] | select(.name == $name)]' <<<"$pod") || { OWN_EXIT=1; return 1; }
+      pod=$(runpod_pods_named "$name") || { OWN_EXIT=1; return 1; }
       [ "$(jq length <<<"$pod")" = 1 ] || { echo 'devbox runpod: unresolved create; run runpod down before renting again' >&2; OWN_EXIT=1; return 2; }
       id=$(jq -r '.[0].id' <<<"$pod")
       # jq owns $id; it must not expand in the shell.
@@ -435,11 +462,11 @@ runpod_main() {
       runpod_save --arg id "$id" '.id=$id | .createUncertain=false'
     fi
     [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] || { OWN_EXIT=1; return 2; }
-    pod=$(runpod_api GET "/pods/$id") || { OWN_EXIT=1; return 1; }
+    pod=$(runpod_pod "$id") || { OWN_EXIT=1; return 1; }
     if [ "$pod" = null ]; then
       runpod_down || { OWN_EXIT=1; return 1; }
     else
-      jq -e --arg name "$(jq -r .name "$RP_STATE/pod.json")" '.name == $name and (.computeType == "CPU" or ((.cpuFlavorId // "") | test("^cpu[0-9]+[cgm]$")))' <<<"$pod" >/dev/null || { OWN_EXIT=1; return 2; }
+      runpod_owned "$pod" "$(jq -r .name "$RP_STATE/pod.json")" || { OWN_EXIT=1; return 2; }
       [ "$(jq -r '.watchdog // empty' "$RP_STATE/pod.json")" = pod ] || {
         echo 'devbox runpod: this older rental needs runpod down before using pod-side idle cleanup' >&2; OWN_EXIT=1; return 2;
       }

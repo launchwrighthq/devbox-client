@@ -8,36 +8,36 @@
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/devbox-rented-idle"
 RENTED_WHAT="RunPod pod"
 
+# One RunPod v2 request on this pod's own record, $1 the method. Prints the body
+# of a 2xx answer. REST v1's self-read refused the injected pod-scoped key with
+# HTTP 403, so the runtime used GraphQL, which RunPod deprecated with v1. v2
+# answers that key for the pod's own GET and DELETE, and refuses its list.
 rpr_request() {
-  local query="$1" response code
+  local method="$1" response code
   response="$RPR_STATE/response.$BASHPID"
   code=$(curl --silent --show-error --connect-timeout 10 --max-time 30 \
-    --request POST --header "@$RPR_STATE/headers" --header 'Content-Type: application/json' \
-    --data-binary @<(printf '{"query":"%s","variables":{"podId":"%s"}}' "$query" "$(cat "$RPR_STATE/pod-id")") \
-    --output "$response" --write-out '%{http_code}' https://api.runpod.io/graphql) || { rm -f "$response"; return 1; }
-  if [ "$code" != 200 ] || ! jq -e '(.errors // [] | length) == 0 and .data != null' "$response" >/dev/null 2>&1; then
-    echo "devbox runpod: self-management request failed (HTTP $code); will retry" >&2
-    rm -f "$response"
-    return 1
-  fi
-  cat "$response"
+    --request "$method" --header "@$RPR_STATE/headers" \
+    --output "$response" --write-out '%{http_code}' "https://api.runpod.io/v2/pods/$(cat "$RPR_STATE/pod-id")") || { rm -f "$response"; return 1; }
+  case "$code" in
+    200|204) cat "$response" ;;
+    *)
+      echo "devbox runpod: self-management request failed (HTTP $code); will retry" >&2
+      rm -f "$response"
+      return 1 ;;
+  esac
   rm -f "$response"
 }
 
 rpr_identity() {
   local response
-  # GraphQL accepts the injected pod-scoped key; REST self-read returned HTTP 403.
-  # The GraphQL variable is literal, not a shell variable.
-  # shellcheck disable=SC2016
-  response=$(rpr_request 'query Self($podId: String!) { pod(input: {podId: $podId}) { id name } }') || return 1
+  response=$(rpr_request GET) || return 1
   jq -e --arg id "$(cat "$RPR_STATE/pod-id")" --arg owner "$(cat "$RPR_STATE/owner")" \
-    '.data.pod.id == $id and .data.pod.name == $owner' <<<"$response" >/dev/null
+    '.id == $id and .name == $owner' <<<"$response" >/dev/null
 }
 
 rpr_terminate() {
   # The key is scoped to this pod and the ID was captured from RunPod at boot.
-  # shellcheck disable=SC2016
-  rpr_request 'mutation SelfTerminate($podId: String!) { podTerminate(input: {podId: $podId}) }' >/dev/null
+  rpr_request DELETE >/dev/null
 }
 
 # The two calls devbox-rented-idle asks its caller for.
