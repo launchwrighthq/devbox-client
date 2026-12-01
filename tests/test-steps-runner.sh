@@ -250,7 +250,7 @@ L="$TMP/narrow.ledger"
 new_ledger "$L"
 : >"$ARGV_LOG"
 run_steps narrow "$TMP/narrow.plan" DEVBOX_LEDGER="$L" DEVBOX_LEDGER_TOOLS="$TOOLS"
-assert_eq "$(printf '%s\n' run "${REP[@]}" --maxWorkers=2 src/x.test.ts 'src/with space.test.ts')" "$(argv_call 1)" \
+assert_eq "$(printf '%s\n' run "${REP[@]}" --maxWorkers=2 'src/with space.test.ts' src/x.test.ts)" "$(argv_call 1)" \
   "a narrowed vitest step appends its files after the options, one word each, and no more workers than files"
 
 # ── row D7: a resume and a selection pass the files to run ───────────────────
@@ -403,14 +403,33 @@ assert_ok "the step log says the command keeps its own workers" grep -q 'sets it
 } >"$TMP/pytest-narrow.plan"
 : >"$ARGV_LOG"
 run_steps pytest-narrow "$TMP/pytest-narrow.plan" DEVBOX_LEDGER="$L" DEVBOX_LEDGER_TOOLS="$TOOLS"
-assert_eq "$(printf '%s\n' -q -p devbox_ledger tests/test_a.py 'tests/test b.py')" "$(argv_call 1)" \
+assert_eq "$(printf '%s\n' -q -p devbox_ledger 'tests/test b.py' tests/test_a.py)" "$(argv_call 1)" \
   "a narrowed pytest step whose pytest has no xdist appends its files after the plugin, and no -n"
 assert_ok "the step log says xdist does not load, and names the words it ran" grep -qF "pytest-xdist does not load in \`pytest -VV\`" "$LOGS/py.log"
 
 : >"$ARGV_LOG"
 run_steps pytest-narrow-xdist "$TMP/pytest-narrow.plan" DEVBOX_LEDGER="$L" DEVBOX_LEDGER_TOOLS="$TOOLS" STUB_XDIST=1
-assert_eq "$(printf '%s\n' -q -p devbox_ledger -n 2 tests/test_a.py 'tests/test b.py')" "$(argv_call 1)" \
+assert_eq "$(printf '%s\n' -q -p devbox_ledger -n 2 'tests/test b.py' tests/test_a.py)" "$(argv_call 1)" \
   "a pytest step whose pytest loads xdist gets -n before its files"
+
+# MEASURED: a narrowed pytest step listed its failed files, then its changed
+# test files, and its arguments left a folder and came back to it. pytest
+# built a second Package node for that folder without its conftest fixtures,
+# and every test of the file after the return failed with "fixture 'db' not
+# found". The runner passes the files in byte order of their paths, so the
+# files of one folder are contiguous.
+{
+  plan_step py narrow pytest - 'pytest -q'
+  plan_file py tests/integration/service/test_a.py
+  plan_file py tests/guards/test_g.py
+  plan_file py tests/integration/test_i.py
+  plan_file py tests/integration/service/test_t.py
+} >"$TMP/pytest-order.plan"
+: >"$ARGV_LOG"
+run_steps pytest-order "$TMP/pytest-order.plan" DEVBOX_LEDGER="$L" DEVBOX_LEDGER_TOOLS="$TOOLS"
+assert_eq "$(printf '%s\n' -q -p devbox_ledger tests/guards/test_g.py tests/integration/service/test_a.py \
+  tests/integration/service/test_t.py tests/integration/test_i.py)" "$(argv_call 1)" \
+  "a narrowed step passes its files in path order, so no folder is left and entered again"
 
 # ── row D5: workers come from the grant ──────────────────────────────────────
 #
@@ -730,7 +749,7 @@ new_ledger "$L"
 : >"$ENV_LOG"
 run_steps dir-pytest "$TMP/dir-pytest.plan" DEVBOX_LEDGER="$L" DEVBOX_LEDGER_TOOLS="$TOOLS"
 assert_eq "0" "$RC" "a dir= pytest step runs: $ERR"
-assert_eq "$(printf '%s\n' -q -p devbox_ledger tests/test_a.py 'tests/test b.py')" "$(argv_call 1)" \
+assert_eq "$(printf '%s\n' -q -p devbox_ledger 'tests/test b.py' tests/test_a.py)" "$(argv_call 1)" \
   "a dir= step's files reach its runner relative to its folder"
 assert_ok "a dir= step runs in its folder" grep -qx "pytest pwd=$PROJ/service workers=2" "$ENV_LOG"
 

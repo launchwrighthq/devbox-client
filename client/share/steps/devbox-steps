@@ -300,6 +300,16 @@ for name in "${NAMES[@]}"; do
   # A step that failed while every file it runs passed failed outside those
   # files, so it runs them all again.
   [ -n "$list" ] || [ -z "${LEDGER_FAILED[$name]+x}" ] || list="$base"
+  # The files run in byte order of their paths. A narrow list puts its failed
+  # files before its changed test files, and an owed file joins after the
+  # list. MEASURED: a narrowed pytest step's arguments left a folder and came
+  # back to it (dir/a, other, dir/t). pytest 9.1 with --import-mode=importlib
+  # built a second Package node for that folder, the node lacked the folder's
+  # conftest fixtures, and every test of the file after the return failed
+  # with "fixture 'db' not found". The paths that share a
+  # folder prefix are contiguous in byte order, so no folder is left and
+  # entered again. A wave's slice keeps this order too.
+  [ -z "$list" ] || list="$(printf '%s' "$list" | LC_ALL=C sort)"$'\n'
   HASLIST[$name]=1
   RUNLIST[$name]="$list"
   # Every file this step would run passed in an earlier run of this gate. An
