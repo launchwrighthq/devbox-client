@@ -207,10 +207,12 @@ pytest_trace
 gate
 edit pytest.ini 2>/dev/null || printf 'x\n' >pytest.ini
 plan changed
-assert_eq "tests/test_a.py
-tests/test_b.py
-tests/test_c.py" "$(files_of test)" "a file pytest's own process read selects every file"
-assert_eq "read pytest.ini" "$(freason_of test tests/test_b.py)" "and names it"
+# MEASURED: a project took a folder out of its pytest testpaths, the
+# selection passed that folder's test files by path, and pytest loaded their
+# conftest anyway and died at load. A change to the runner's configuration
+# runs the step in full, so the runner decides what it collects.
+assert_eq "test=run" "$(actions)" "a change to pytest.ini runs the step in full, never a selection by path"
+assert_ok "and the reason names the file" contains "pytest.ini, a configuration of its runner, changed since its last full run" "$(reason_of test)"
 pytest_trace
 gate
 
@@ -866,8 +868,7 @@ assert_eq "read package.json" "$(freason_of test tests/test_a.py)" "with the rea
 cp "$TMP/package.json" package.json
 sed -i 's|"pytest>=8"|"pytest>=9"|' pyproject.toml
 plan changed
-assert_eq "tests/test_a.py
-tests/test_b.py
-tests/test_c.py" "$(files_of test)" "another line of a pyproject.toml the step's own process read selects every test file"
+assert_eq "test=run" "$(actions)" "another line of pyproject.toml, a configuration of pytest, runs the step in full"
+assert_ok "and the reason names it" contains "pyproject.toml, a configuration of its runner, changed" "$(reason_of test)"
 
 printf '%d %d\n' "$TESTS_RUN" "$TESTS_FAILED"

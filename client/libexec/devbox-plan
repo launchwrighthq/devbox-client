@@ -526,6 +526,44 @@ _devbox_plan_own_tests() {
     phase=in <(printf '%s\n' "$paths")
 }
 
+# Print the first configuration file of the runner of step $1 whose content
+# differs between the manifest $2 of this run and the manifest $3 of an
+# earlier run, or nothing. A configuration file is one its runner reads for
+# what to collect: pytest.ini, .pytest.ini, pyproject.toml, tox.ini and
+# setup.cfg for pytest; vitest.config.*, vite.config.* and vitest.workspace.*
+# for vitest. Only one in the step's folder or a folder above it counts. $4 is
+# the <run-id>.unpinned of the earlier run, or /dev/null, and PLAN_UNPINNED is
+# this run's, so a devbox client bump in pyproject.toml or package.json is no
+# change (devbox_map_unpinned). A file added or removed is a change.
+#
+# MEASURED: a project took a folder out of its pytest testpaths. Every
+# test file counts pytest.ini as read, since the step's own process reads it,
+# so the selection passed every test file of its map by path, that folder's
+# among them. pytest loads the conftest of an explicit path whatever its
+# testpaths say, and the step died at load with exit 4 and no failed file. A
+# step whose collection rules changed runs in full, so its runner decides what
+# it collects.
+_devbox_plan_config_changed() {
+  PLAN_RUNNER="${STEP_RUNNER[$1]-}" PLAN_DIR="${STEP_DIR[$1]-}" awk "$_DEVBOX_PLAN_AWK_PATH"'
+    function is_config(p,   b, k, r) {
+      k = p; sub(/[^\/]*$/, "", k)
+      if (k != "" && substr(ENVIRON["PLAN_DIR"], 1, length(k)) != k) return 0
+      b = substr(p, length(k) + 1); r = ENVIRON["PLAN_RUNNER"]
+      if (r == "pytest") return b == "pytest.ini" || b == ".pytest.ini" || b == "pyproject.toml" || b == "tox.ini" || b == "setup.cfg"
+      if (r == "vitest") return b ~ /^(vitest|vite)\.config\.(ts|mts|cts|js|mjs|cjs)$/ || b ~ /^vitest\.workspace\.(ts|mts|cts|js|mjs|cjs|json)$/
+      return 0
+    }
+    {
+      p = path_of($0)
+      if (!is_config(p)) next
+      h = substr($0, 1, 64)
+      if (phase == "cur" || phase == "curu") { cur[p] = h; if (!(p in order)) { order[p] = 1; list[++n] = p } }
+      else { old[p] = h; if (!(p in order)) { order[p] = 1; list[++n] = p } }
+    }
+    END { for (i = 1; i <= n; i++) if (cur[list[i]] != old[list[i]]) { print list[i]; exit } }' \
+    phase=cur "$2" phase=curu <(printf '%s\n' "${PLAN_UNPINNED-}") phase=old "$3" phase=oldu "$4"
+}
+
 # Print the failed test files of step $2 in the record of run $1 that its
 # runner may be given (_devbox_plan_own_tests), gone files included.
 _devbox_plan_failed_files() {
@@ -637,7 +675,7 @@ _devbox_plan_shard() {
 # alone (devbox_record_last_of): with none, _plan_narrow_why says so. Returns
 # 0 to narrow, 1 not to.
 _devbox_plan_narrow() {
-  local step="$1" manifest="$2" last run outcome code failed f dir changed paths names tests="" kept="" nf=0 nt=0
+  local step="$1" manifest="$2" last run outcome code failed f dir changed paths names tests="" kept="" nf=0 nt=0 cfg unpinned
   [ "${STEP_NARROW[$step]-}" = failed ] && [ -n "${STEP_RUNNER[$step]-}" ] || return 1
   last="$(devbox_record_last_of "$step" "$_plan_branch")" || return 1
   if [ -z "$last" ]; then
@@ -655,6 +693,13 @@ _devbox_plan_narrow() {
   [ -z "$(devbox_record_open_files "$run" "$step")" ] || return 1
   dir="$(devbox_record_dir)" || return 1
   [ -r "$dir/$run.files" ] || return 1
+  unpinned=/dev/null
+  [ ! -r "$dir/$run.unpinned" ] || unpinned="$dir/$run.unpinned"
+  cfg="$(_devbox_plan_config_changed "$step" "$manifest" "$dir/$run.files" "$unpinned")" || return 1
+  if [ -n "$cfg" ]; then
+    _plan_narrow_why="$cfg, a configuration of its runner, changed since run $run"
+    return 1
+  fi
   changed="$(_devbox_plan_diff <(_devbox_plan_inputs_of "$dir/$run.files" "$step") \
     <(_devbox_plan_inputs_of "$manifest" "$step"))" || return 1
   paths="$(awk "$_DEVBOX_PLAN_AWK_PATH"'{ print path_of($0) }' "$manifest")" || return 1
@@ -692,7 +737,7 @@ _devbox_plan_narrow() {
 # carries the step with the reason `no test read a changed file` (D3), and 1
 # not to select, with _plan_why set to why.
 _devbox_plan_select() {
-  local step="$1" manifest="$2" state last run outcome code failed="" sel rc=0 f r paths keep
+  local step="$1" manifest="$2" state last run outcome code failed="" sel rc=0 f r paths keep srun rdir unpinned cfg
   local -A reason=()
   state="$(devbox_map_state "$step" "${PLAN_CTX[$step]}")"
   case "$state" in
@@ -701,6 +746,19 @@ _devbox_plan_select() {
       echo "devbox verify: the map of step $step could not be read, so the step runs in full" >&2
       _plan_why="its map could not be read"; return 1 ;;
   esac
+  # The collection rules are compared with the step's last full run, the run
+  # that last let its runner decide what it collects. With that run's
+  # manifest pruned, nothing is compared, as before this check.
+  srun="$(devbox_map_step_run "$step" "${PLAN_CTX[$step]}")" || srun=""
+  if [ -n "$srun" ] && rdir="$(devbox_record_dir)" && [ -r "$rdir/$srun.files" ]; then
+    unpinned=/dev/null
+    [ ! -r "$rdir/$srun.unpinned" ] || unpinned="$rdir/$srun.unpinned"
+    cfg="$(_devbox_plan_config_changed "$step" "$manifest" "$rdir/$srun.files" "$unpinned")" || return 2
+    if [ -n "$cfg" ]; then
+      _plan_why="$cfg, a configuration of its runner, changed since its last full run $srun"
+      return 1
+    fi
+  fi
   last="$(devbox_record_last_of "$step" "$_plan_branch")" || return 2
   if [ -n "$last" ]; then
     read -r run outcome code <<<"$last"

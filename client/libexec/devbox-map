@@ -432,7 +432,9 @@ devbox_map_select() {
 # A test file that ran replaces its own line, with this run id when it passed
 # and `-` when it failed. A test file that is gone loses its line. A test file
 # that did not run keeps its line, with `-` when the context changed, since its
-# pass was under another context. Under `resume`, a test file with no trace
+# pass was under another context, except after a `run` whose step passed with
+# a complete trace of its own process: that run collected every test file of
+# the step, so one it did not run loses its line. Under `resume`, a test file with no trace
 # this run whose record line says it passed keeps its reads and takes this run
 # id, and one whose record line says it failed or was open takes `-`: the
 # record of a resumed gate holds both parts of it, and the trace only the part
@@ -579,6 +581,16 @@ devbox_map_update() {
         t = m_file[i]
         if (t in done) continue
         if (have_man && !(t in man)) continue
+        # A full run that passed, with a complete trace of its own process,
+        # ran every test file its runner collects, so a file of the map it
+        # neither traced nor recorded is no longer collected by this step.
+        # MEASURED: a project took a folder out of its pytest testpaths, the
+        # map kept the test files of that folder from older full runs, and a
+        # selection passed them by path. pytest loads the conftest of an
+        # explicit path whatever its testpaths say, that conftest imported a
+        # module only that folder provides, and the step died at load with
+        # exit 4 and no failed file.
+        if (mode == "run" && data && stepout == "pass" && !opart["-"] && !(t in fout)) continue
         r = changed ? "-" : m_frun[t]
         if (mode == "resume" && (t in fout)) r = (fout[t] == "pass") ? run : "-"
         fl[++nf] = "file\t" t "\t" r "\t" m_fpart[t] "\t" ids_old(m_fids[t])

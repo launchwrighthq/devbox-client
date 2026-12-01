@@ -130,6 +130,34 @@ assert_eq 3 "$rc" "a context line with another base returns 3"
 rc=0; devbox_map_select test "$M" "$C1" base1 setup2 >/dev/null || rc=$?
 assert_eq 3 "$rc" "another setup key returns 3, when a file read under a setup output"
 
+echo "-- a full run that passed drops the test files it no longer collects"
+# MEASURED: a project took a folder out of its pytest testpaths, the map
+# kept that folder's test files from older full runs, and a selection passed them by
+# path. pytest loaded their conftest anyway, and the step died at load.
+cp "$MAP" "$TMP/map.saved"
+printf '%s\n' $'read\ttests/test_a.py\tsrc/a.py' $'read\t-\tpytest.ini' >"$T"
+record fail tests/test_a.py:pass
+devbox_map_update test "$RUN" "$T" run "$C1" base1 setup1
+assert_ok "a full run that failed keeps a test file it did not run" grep -q $'^file\ttests/test_b.py\t' "$MAP"
+printf '%s\n' $'read\ttests/test_a.py\tsrc/a.py' $'read\t-\tpytest.ini' $'partial\t-\tsubprocess python' >"$T"
+record pass tests/test_a.py:pass
+devbox_map_update test "$RUN" "$T" run "$C1" base1 setup1
+assert_ok "a passed full run whose own trace is partial keeps it too" grep -q $'^file\ttests/test_b.py\t' "$MAP"
+printf '%s\n' $'read\ttests/test_a.py\tsrc/a.py' $'read\t-\tpytest.ini' >"$T"
+record pass tests/test_a.py:pass tests/test_b.py:pass
+devbox_map_update test "$RUN" "$T" run "$C1" base1 setup1
+assert_ok "a file the record says ran keeps its line without a trace" grep -q $'^file\ttests/test_b.py\t' "$MAP"
+record pass tests/test_a.py:pass
+devbox_map_update test "$RUN" "$T" run "$C1" base1 setup1
+assert_fail "a passed full run with a complete trace drops a test file it did not run" grep -q $'^file\ttests/test_b.py\t' "$MAP"
+assert_ok "and keeps the one it ran" grep -q $'^file\ttests/test_a.py\t'"$RUN" "$MAP"
+printf '%s\n' $'read\ttests/test_a.py\tsrc/a.py' >"$T"
+cp "$TMP/map.saved" "$MAP"
+record pass tests/test_a.py:pass
+devbox_map_update test "$RUN" "$T" select "$C1" base1 setup1
+assert_ok "a selection that passed keeps the files it did not run" grep -q $'^file\ttests/test_b.py\t' "$MAP"
+cp "$TMP/map.saved" "$MAP"
+
 echo "-- a part run merges, a failure clears the pass"
 printf '%s\n' $'read\ttests/test_a.py\tsrc/a.py' $'read\ttests/test_a.py\tsrc/b.py' >"$T"
 record fail tests/test_a.py:fail

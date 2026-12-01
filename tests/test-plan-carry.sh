@@ -80,6 +80,7 @@ add_step() {
       rerun=*) STEP_RERUN[$name]="${kv#*=}" ;;
       after=*) STEP_AFTER[$name]="${kv#*=}" ;;
       cmd=*) STEP_CMD[$name]="${kv#*=}" ;;
+      dir=*) STEP_DIR[$name]="${kv#*=}" ;;
     esac
   done
   STEP_SOURCE[$name]="$name ${STEP_INPUTS[$name]//$'\n'/,} -- ${STEP_CMD[$name]}"
@@ -299,9 +300,48 @@ rm apps/worker/tests/test_b.py
 plan changed
 assert_eq "apps/worker/tests/test_a.py
 apps/worker/tests/test_c.py" "$(files_of test)" "a failed file that is gone is left out"
+# A narrow passes its files by path, and pytest loads the conftest of an
+# explicit path whatever its testpaths say, so a step whose collection rules
+# changed runs in full.
+printf '[pytest]\ntestpaths = apps\n' >pytest.ini
+plan changed
+assert_eq "test=run" "$(actions | cut -d' ' -f1)" "a pytest.ini added at the root runs the step in full"
+assert_ok "and the reason names the file and the run" \
+  contains "pytest.ini, a configuration of its runner, changed since run $failed_run" "$(reason_of test)"
+rm pytest.ini
+printf '[tool.pytest.ini_options]\n' >pyproject.toml
+plan changed
+assert_eq "test=run" "$(actions | cut -d' ' -f1)" "a pyproject.toml at the root counts too"
+rm pyproject.toml
+plan changed
+assert_eq "test=narrow" "$(actions | cut -d' ' -f1)" "with the configuration as it was, the step narrows again"
 gate test=pass:0 plain=fail:1
 plan changed
 assert_eq "test=carry plain=run" "$(actions)" "a narrowed pass carries"
+
+new_repo d6-config
+no_steps
+add_step test "apps/worker/" runner=pytest narrow=failed dir=apps/worker/
+plan changed
+gate test=fail:1 file=test:pytest:apps/worker/tests/test_a.py:fail
+failed_run="$LAST_RUN"
+mkdir -p apps/other
+printf '[pytest]\n' >apps/other/pytest.ini
+plan changed
+assert_eq "test=narrow" "$(actions)" "a pytest.ini in a folder beside the step's dir= keeps the narrow"
+printf '[pytest]\n' >apps/worker/pytest.ini
+plan changed
+assert_eq "test=run" "$(actions)" "a pytest.ini in the step's dir= runs it in full"
+assert_ok "and names it" contains "apps/worker/pytest.ini, a configuration of its runner, changed since run $failed_run" "$(reason_of test)"
+rm apps/worker/pytest.ini
+printf '[pytest]\n' >apps/pytest.ini
+plan changed
+assert_eq "test=run" "$(actions)" "a pytest.ini in a folder above the step's dir= counts too"
+rm apps/pytest.ini
+printf 'export default {}\n' >apps/worker/vitest.config.ts
+plan changed
+assert_eq "test=narrow" "$(actions)" "a vitest configuration is no configuration of a pytest step"
+rm apps/worker/vitest.config.ts
 
 new_repo d6-crash
 no_steps
