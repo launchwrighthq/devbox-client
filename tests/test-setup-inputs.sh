@@ -412,6 +412,19 @@ rm -f "$LOG"
 default_run >/dev/null
 assert_ok "and so does a pnpm-lock.yaml whose node_modules/ is gone" grep -qx "pnpm install --frozen-lockfile --dir ." "$LOG"
 
+# pnpm answers "Already up to date" from its workspace state when no lock file
+# is newer than the state, which a seed copies from a sibling worktree. The
+# setup removes that state before pnpm runs, so pnpm compares the lock file.
+# shellcheck disable=SC2016  # expanded by the bash that runs the stub, never here
+printf '#!/bin/bash\necho "pnpm $*" >>"$LOG"\n[ ! -e "${4:-.}/node_modules/.pnpm-workspace-state-v1.json" ] || echo "pnpm saw a workspace state" >>"$LOG"\nmkdir -p "${4:-.}/node_modules"\n' >"$TMP/bin/pnpm"
+printf '{"lastValidatedTimestamp":4102444800000}\n' >"$CO/node_modules/.pnpm-workspace-state-v1.json"
+printf 'lockfileVersion: 9\n# another pin\n' >"$CO/pnpm-lock.yaml"
+rm -f "$LOG"
+out="$(default_run)"
+assert_ok "a changed pnpm-lock.yaml runs the setup" grep -qx "pnpm install --frozen-lockfile --dir ." "$LOG"
+assert_fail "and pnpm finds no workspace state to answer from" grep -q "pnpm saw a workspace state" "$LOG"
+assert_ok "and the setup removed it" test ! -e "$CO/node_modules/.pnpm-workspace-state-v1.json"
+
 # A machine without pnpm: a PATH of the stubs but pnpm, and the few system
 # tools the hooks call. The setup must fail by name, never run the gate with
 # no dependencies.

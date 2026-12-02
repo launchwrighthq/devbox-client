@@ -327,6 +327,63 @@ devbox_map_step_run() {
   _devbox_map_awk "$1" "${2-}" 'function report() { if (m_hasstep && m_srun != "-") print m_srun }'
 }
 
+# Print each test file of step $1's map that its runner no longer collects:
+# the step's last full trace is complete, its record says the step passed in
+# full, the file existed in that run's manifest, that run did not record it,
+# and the file's last pass is a run older than that one, or a run whose record
+# is gone. devbox_map_update drops such a file after a full run that passes;
+# this reads the same rule off a map that an older client wrote, which kept
+# it. MEASURED: a project took a folder out of its pytest testpaths, and a
+# full run passed under a client older than that drop. The map kept the test
+# files of the folder, a resumed gate of the next client passed them by path,
+# and the step died at load with exit 4. A file that passed after the full
+# run, or failed since, keeps its place: a later run gave it a result, which
+# a file the runner never loads does not get. Prints nothing when the record
+# or the manifest of the full run is gone.
+devbox_map_uncollected() {
+  local srun rdir file sat t r at cands
+  local -A run_at=()
+  # No map, or one that cannot be read, has no full run to compare with, and
+  # the readers of the map name that case themselves.
+  srun="$(devbox_map_step_run "$1" "${2-}")" || return 0
+  [ -n "$srun" ] || return 0
+  rdir="$(devbox_record_dir)" || return 1
+  { [ -r "$rdir/$srun.record" ] && [ -r "$rdir/$srun.files" ]; } || return 0
+  sat="$(awk -F'\t' '$1 == "at" { print $2; exit }' "$rdir/$srun.record")" || return 1
+  [[ "$sat" =~ ^[0-9]+$ ]] || return 0
+  _devbox_map_file file "$1" "${2-}" || return 1
+  cands="$(MAP_STEP="$1" MAP_SRUN="$srun" awk -F'\t' "$_DEVBOX_MAP_AWK_PATH$_DEVBOX_MAP_AWK_READ"'
+    phase == "rec" {
+      if ($1 == "step" && $2 == ENVIRON["MAP_STEP"]) { out = $4; mode = $7 }
+      if ($1 == "file" && $2 == ENVIRON["MAP_STEP"]) ran[$4] = 1
+      next
+    }
+    phase == "man" { man[path_of($0)] = 1; next }
+    phase == "map" { map_line(); next }
+    END {
+      map_check()
+      if (m_bad != "") exit 2
+      if (out != "pass" || mode != "full" || !m_hasstep || m_srun != ENVIRON["MAP_SRUN"] || m_spart != "complete") exit 0
+      for (i = 1; i <= m_nf; i++) {
+        t = m_file[i]
+        if (m_frun[t] != m_srun && m_frun[t] != "-" && !(t in ran) && (t in man)) print t "\t" m_frun[t]
+      }
+    }' phase=rec "$rdir/$srun.record" phase=man "$rdir/$srun.files" phase=map "$file")" || return 1
+  while IFS=$'\t' read -r t r; do
+    [ -n "$t" ] || continue
+    if [ -z "${run_at[$r]+x}" ]; then
+      at=""
+      # A run id that breaks the rule names no record file.
+      if [[ "$r" =~ ^[0-9a-f]{16}\.[0-9]+$ ]] && [ -r "$rdir/$r.record" ]; then
+        at="$(awk -F'\t' '$1 == "at" { print $2; exit }' "$rdir/$r.record")" || return 1
+      fi
+      run_at[$r]="$at"
+    fi
+    at="${run_at[$r]}"
+    if [ -z "$at" ] || { [[ "$at" =~ ^[0-9]+$ ]] && [ "$at" -lt "$sat" ]; }; then printf '%s\n' "$t"; fi
+  done <<<"$cands"
+}
+
 # devbox_map_select <step> <manifest> <ctx> [<map base> <setup key> [<unpinned>]]
 # Print `<path>\t<reason>` for each test file of the map that this run must run,
 # by section 6: `changed` when the file itself differs from its last pass,

@@ -490,14 +490,26 @@ devbox_plan_learn() {
   return 0
 }
 
-# Set _plan_mapfiles[$1] to the test files of step $1's map, once per plan.
+# Set _plan_mapfiles[$1] to the test files of step $1's map, once per plan,
+# less those its runner no longer collects (devbox_map_uncollected), and
+# _plan_uncollected[$1] to those. A file of that kind reaches no list of the
+# step: not its test lines, which a resume runs, not a selection and not a
+# narrow, because pytest loads the conftest of an explicit path whatever its
+# testpaths say.
 _devbox_plan_mapfiles() {
+  local files gone
   [ -z "${_plan_mapfiles[$1]+x}" ] || return 0
-  if [ "$(devbox_map_state "$1" "${PLAN_CTX[$1]}")" = ok ]; then
-    _plan_mapfiles[$1]="$(devbox_map_test_files "$1" "${PLAN_CTX[$1]}")"
-  else
-    _plan_mapfiles[$1]=""
+  _plan_mapfiles[$1]="" _plan_uncollected[$1]=""
+  [ "$(devbox_map_state "$1" "${PLAN_CTX[$1]}")" = ok ] || return 0
+  files="$(devbox_map_test_files "$1" "${PLAN_CTX[$1]}")"
+  if ! gone="$(devbox_map_uncollected "$1" "${PLAN_CTX[$1]}")"; then
+    echo "devbox verify: could not compare the map of step $1 with its last full run, so every test file of its map stays on its lists" >&2
+    gone=""
   fi
+  _plan_uncollected[$1]="$gone"
+  [ -n "$gone" ] || { _plan_mapfiles[$1]="$files"; return 0; }
+  _plan_mapfiles[$1]="$(awk 'NR == FNR { if ($0 != "") gone[$0] = 1; next } $0 != "" && !($0 in gone)' \
+    <(printf '%s\n' "$gone") <(printf '%s\n' "$files"))"
 }
 
 # Print, of the paths on stdin, in their order, those the runner of step $1
@@ -521,9 +533,10 @@ _devbox_plan_own_tests() {
     BEGIN { d = ENVIRON["PLAN_DIR"] }
     phase == "rule" { if ($0 != "") ok[$0] = 1; next }
     phase == "map" { if ($0 != "" && substr($0, 1, length(d)) == d) ok[$0] = 1; next }
-    $0 != "" && ($0 in ok)' \
+    phase == "gone" { if ($0 != "") gone[$0] = 1; next }
+    $0 != "" && ($0 in ok) && !($0 in gone)' \
     phase=rule <(printf '%s\n' "$rule") phase=map <(printf '%s\n' "${_plan_mapfiles[$step]}") \
-    phase=in <(printf '%s\n' "$paths")
+    phase=gone <(printf '%s\n' "${_plan_uncollected[$step]}") phase=in <(printf '%s\n' "$paths")
 }
 
 # Print the first configuration file of the runner of step $1 whose content
@@ -873,7 +886,7 @@ devbox_plan_build() {
   local _plan_version _plan_config _plan_forward _plan_files _plan_reason _plan_why _plan_tests _plan_new _plan_shard _plan_branch _plan_narrow_why
   local shard_step="" shard_i="" shard_n=""
   local -a steps afters step_lines=() file_lines=() test_lines=() memory_lines=() cgroup_lines=()
-  local -A _plan_freason=() _plan_mapfiles=()
+  local -A _plan_freason=() _plan_mapfiles=() _plan_uncollected=()
   shift 2
   case "$rerun" in
     changed|full) ;;

@@ -871,4 +871,40 @@ plan changed
 assert_eq "test=run" "$(actions)" "another line of pyproject.toml, a configuration of pytest, runs the step in full"
 assert_ok "and the reason names it" contains "pyproject.toml, a configuration of its runner, changed" "$(reason_of test)"
 
+echo "-- a map an older client wrote keeps no test file its last full run left out"
+# MEASURED: a project took a folder out of its pytest testpaths, and a full run
+# passed under a client older than the map drop of a passed full run. The map
+# kept the test files of that folder, a resumed gate of the next client ran
+# its test lines by path, pytest loaded their conftest anyway, and the step
+# died at load with exit 4.
+new_repo stale
+add_step test runner=pytest narrow=failed
+plan changed
+pytest_trace
+gate file=test:pytest:tests/test_a.py:pass file=test:pytest:tests/test_b.py:pass file=test:pytest:tests/test_c.py:pass
+older_run="$LAST_RUN"
+plan full
+trace test \
+  "read tests/test_a.py tests/test_a.py" "read tests/test_a.py src/a.py" "read tests/test_a.py tests/conftest.py" \
+  "read tests/test_b.py tests/test_b.py" "read tests/test_b.py src/b.py" "read tests/test_b.py tests/conftest.py" \
+  "read - pytest.ini" "list - tests"
+gate file=test:pytest:tests/test_a.py:pass file=test:pytest:tests/test_b.py:pass
+map="$(devbox_map_dir)/test.${PLAN_CTX[test]}.map"
+assert_fail "a full run that passed without tests/test_c.py drops it from the map" grep -q $'^file\ttests/test_c.py\t' "$map"
+# The line an older client kept: its last pass is the earlier run, and it read
+# the conftest.
+conftest_id="$(awk -F'\t' '$1 == "path" && $3 == "tests/conftest.py" { print $2 }' "$map")"
+printf 'file\ttests/test_c.py\t%s\tcomplete\t%s\n' "$older_run" "$conftest_id" >>"$map"
+assert_eq "tests/test_c.py" "$(devbox_map_uncollected test "${PLAN_CTX[test]}")" \
+  "the map reader names the file the last full run neither traced nor recorded"
+edit tests/conftest.py
+plan changed
+assert_eq "test=select" "$(actions)" "a conftest edit selects"
+assert_eq "tests/test_a.py
+tests/test_b.py" "$(files_of test)" "and the selection leaves out the file the last full run did not collect"
+assert_eq "tests/test_a.py
+tests/test_b.py" "$(awk -F'\t' '$1 == "test" { print $3 }' "$P")" "and so do the test lines, which a resume runs by path"
+rm "$(devbox_record_dir)/$LAST_RUN.record"
+assert_eq "" "$(devbox_map_uncollected test "${PLAN_CTX[test]}")" "with the record of that full run pruned, the reader names nothing"
+
 printf '%d %d\n' "$TESTS_RUN" "$TESTS_FAILED"

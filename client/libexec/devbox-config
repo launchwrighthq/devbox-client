@@ -927,6 +927,19 @@ devbox_setup_local() {
 # the image carries pnpm only as a feature, and a setup that went on without
 # the install would run the gate with no dependencies, the silent skip this
 # repository keeps finding.
+#
+# pnpm runs with no workspace state of its own. With optimisticRepeatInstall,
+# pnpm 10 and 11 answer "Already up to date" when no lock file or manifest is
+# newer than the lastValidatedTimestamp of
+# node_modules/.pnpm-workspace-state-v1.json, and never compare what the lock
+# file resolves. MEASURED: a seed copied a sibling worktree's node_modules/,
+# state file included, into a new workspace; the sync kept the older mtime of
+# this worktree's pnpm-lock.yaml, which pinned another commit of a git
+# dependency; the keyed setup ran, pnpm 11 returned in under a second, and the
+# setup wrote the key of an install that never happened. Every later gate
+# skipped the setup on that key, and two steps failed on the other commit's
+# library. The setup key already decides when the setup runs, so a setup that
+# runs installs in full.
 # shellcheck disable=SC2016
 DEVBOX_INSTALL_LOCK_FN='_devbox_install_lock() {
   local _dir="${1%/*}" _tool
@@ -954,6 +967,7 @@ DEVBOX_INSTALL_LOCK_FN='_devbox_install_lock() {
       npm ci --prefix "$_dir" --no-audit --no-fund ;;
     pnpm-lock.yaml)
       echo "==> setup: pnpm install --frozen-lockfile in $_dir/"
+      rm -f -- "$_dir"/node_modules/.pnpm-workspace-state*.json || return
       pnpm install --frozen-lockfile --dir "$_dir" ;;
     yarn.lock)
       if [ -f "$_dir/.yarnrc.yml" ]; then
