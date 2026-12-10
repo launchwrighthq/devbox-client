@@ -39,7 +39,7 @@ chmod +x "$TMP/bin/ssh"
 gate_stub_keyscan "$TMP/bin"
 
 POINTER='version https://git-lfs.github.com/spec/v1
-oid sha256:2a21bbbe2cea938f6e3b9eb6df300d2872fd97571f5540d79da2647a1c052287
+oid sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 size 12345'
 
 CO=""

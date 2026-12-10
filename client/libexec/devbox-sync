@@ -51,7 +51,7 @@
 # node_modules, a cache or an excluded file. rsync deleted its tracked files, printed
 # `cannot delete non-empty directory` and exited 0. MEASURED: a new worktree, seeded
 # from a sibling whose branch had two more module folders, kept both folders with
-# only `ts/node_modules` in them, and the project's module check failed on each one
+# only a nested `node_modules` in them, and the project's module check failed on each one
 # for a missing manifest. A live folder's node_modules stays protected.
 devbox_sync_filters() {
   DEVBOX_SYNC_FILTERS=(

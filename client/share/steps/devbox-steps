@@ -303,10 +303,10 @@ for name in "${NAMES[@]}"; do
   # The files run in byte order of their paths. A narrow list puts its failed
   # files before its changed test files, and an owed file joins after the
   # list. MEASURED: a narrowed pytest step's arguments left a folder and came
-  # back to it (dir/a, other, dir/t). pytest 9.1 with --import-mode=importlib
+  # back to it (dir/a, other, dir/t). pytest with --import-mode=importlib
   # built a second Package node for that folder, the node lacked the folder's
   # conftest fixtures, and every test of the file after the return failed
-  # with "fixture 'db' not found". The paths that share a
+  # with a "fixture not found" error. The paths that share a
   # folder prefix are contiguous in byte order, so no folder is left and
   # entered again. A wave's slice keeps this order too.
   [ -z "$list" ] || list="$(printf '%s' "$list" | LC_ALL=C sort)"$'\n'
@@ -1313,13 +1313,12 @@ finish_step() {
 #
 # The runner steps of a pass start before the steps without a runner, each
 # with its fair share of step_workers, and the steps without a runner take
-# what is left. MEASURED: a gate of three runner steps and about a dozen steps
-# without a runner started six short steps first, in plan order, which
-# reserved three quarters of the budget, and its vitest step started with the
-# 2 workers that were left. The short steps all ended within six minutes. The
-# vitest step kept its 2 workers for over an hour on a grant several times as
-# large, and a pytest step of the same project ran with 2 workers for 42
-# minutes, while most of the host's cores stood idle. vitest and pytest-xdist
+# what is left. MEASURED: a gate started its short steps without a runner
+# first, in plan order, which reserved most of the budget, and its vitest step
+# started with the 2 workers that were left. The short steps all ended within
+# minutes. The vitest step kept its 2 workers for over an hour on a grant
+# several times as large, and a pytest step of the same gate also ran on 2
+# workers to its end, while most of the host's cores stood idle. vitest and pytest-xdist
 # fix their worker count when they start and never add one. A short step that
 # waits starts as soon as a running step frees its memory.
 declare -A RESERVED=()

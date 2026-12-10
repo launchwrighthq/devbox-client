@@ -415,8 +415,8 @@ assert_eq "$(printf '%s\n' -q -p devbox_ledger -n 2 'tests/test b.py' tests/test
 # MEASURED: a narrowed pytest step listed its failed files, then its changed
 # test files, and its arguments left a folder and came back to it. pytest
 # built a second Package node for that folder without its conftest fixtures,
-# and every test of the file after the return failed with "fixture 'db' not
-# found". The runner passes the files in byte order of their paths, so the
+# and every test of the file after the return failed with a "fixture not
+# found" error. The runner passes the files in byte order of their paths, so the
 # files of one folder are contiguous.
 {
   plan_step py narrow pytest - 'pytest -q'
@@ -670,7 +670,7 @@ assert_eq "0" "$RC" "D3: the shrunk runner step passes: $ERR"
 assert_eq "$(printf '%s\n' run --maxWorkers=2)" "$(argv_call 1)" "D3: a runner step shrinks to the 2 workers that fit the 3 GiB left"
 assert_eq "1" "$(grep -cx -- --end-- "$ARGV_LOG")" "D3: a runner step with no file list has nothing to split into waves, and runs in one go"
 
-# Runner steps first. MEASURED: a gate started six short steps first, in plan
+# Runner steps first. MEASURED: a gate started its short steps first, in plan
 # order, and its vitest step got the 2 workers their reservations left, then
 # kept them for over an hour after the short steps ended. Here four 2G steps
 # without a runner come first in the plan and a runner step last, in a

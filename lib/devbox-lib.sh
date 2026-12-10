@@ -911,8 +911,8 @@ grant_go_epoch() {
 # that much sooner than the limit its project set.
 #
 # ONE copy for reconcile and `devbox-pool status`. MEASURED: the status line
-# applied the host cap alone and read STALE at 4120 s and again at 5096 s for a
-# gate whose project set 7200 s, while reconcile and the watchdog judged it
+# applied the host cap alone and read STALE twice, past the host cap and well
+# inside the longer limit the gate's project set, while reconcile and the watchdog judged it
 # inside its limit, and the gate finished normally.
 # shellcheck disable=SC2034  # every GRANT_CAP variable is read by the caller
 devbox_grant_cap() {
