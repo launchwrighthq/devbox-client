@@ -1,0 +1,10 @@
+#!/bin/bash
+# `devbox digitalocean up|status|down`: this checkout's rented DigitalOcean droplet.
+#
+# The lifecycle is the rented-target core's (client/libexec/devbox-rented) over
+# the DigitalOcean adapter (client/libexec/devbox-provider-digitalocean), and
+# devbox-verify runs it, as it runs `devbox hetzner`: `up` is the readiness path
+# of a gate with no gate after it, so the droplet `up` makes is the one a gate
+# reaches, and one EXIT trap deletes a droplet that never became ready.
+set -euo pipefail
+exec bash "$(dirname "$(readlink -f "$0")")/devbox-verify" --digitalocean-action "$@"

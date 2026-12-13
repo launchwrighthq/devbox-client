@@ -1,5 +1,6 @@
 #!/bin/bash
-# Run as root on a RunPod pod when DEVBOX_SERVICES names postgres. It gives the
+# Run as root on a RunPod pod when DEVBOX_SERVICES names postgres. No feature of the
+# release's workspace image carries pgvector Postgres 16, so this gives the
 # gate what a deployed target gives a workspace: pgvector Postgres 16 on 127.0.0.1:5435, one
 # role with CREATEDB, CREATEROLE and pg_signal_backend that owns its database, `vector` in
 # template1, and a psycopg URL. A pod has no pool, so without this the database tests skip
@@ -14,7 +15,9 @@ port=5435
 if [ ! -f "$state/.devbox-postgres-ready" ]; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y -qq --no-install-recommends postgresql-common ca-certificates curl
+  # The release's workspace image holds curl and ca-certificates, which fetch the
+  # signing key below; postgresql-common is the one package this step adds first.
+  apt-get install -y -qq --no-install-recommends postgresql-common
   install -d /usr/share/postgresql-common/pgdg
   curl -fsS https://www.postgresql.org/media/keys/ACCC4CF8.asc \
     -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc

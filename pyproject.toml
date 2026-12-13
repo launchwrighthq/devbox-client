@@ -1,6 +1,6 @@
 # The version must equal VERSION; tests/test-version-agreement.sh checks it.
 # The distribution carries the client half only: client/, lib/, the RunPod
-# and Hetzner runtimes under server/bin/ and VERSION.
+# and VM runtimes under server/bin/, VERSION, DEVBOX_COMMIT and release.image.
 
 [build-system]
 requires = ["hatchling>=1.27"]
@@ -8,7 +8,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "devbox-client"
-version = "4.10.2"
+version = "4.11.0"
 description = "Run a project's verify gate in a workspace on a remote host."
 readme = "README.md"
 license = "MIT"
@@ -43,6 +43,8 @@ packages = ["packaging/python/devbox_client"]
 "server" = "devbox_client/server"
 "lib" = "devbox_client/lib"
 "VERSION" = "devbox_client/VERSION"
+"DEVBOX_COMMIT" = "devbox_client/DEVBOX_COMMIT"
+"release.image" = "devbox_client/release.image"
 
 [tool.hatch.build.targets.sdist]
-include = ["client", "server", "lib", "tests", "packaging", "VERSION", "README.md", "LICENSE"]
+include = ["client", "server", "lib", "tests", "packaging", "VERSION", "DEVBOX_COMMIT", "release.image", "README.md", "LICENSE"]

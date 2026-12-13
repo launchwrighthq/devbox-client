@@ -1,12 +1,67 @@
 #!/bin/bash
-# What the two rented targets share on the laptop. Sourced by devbox-runpod and
-# devbox-hetzner, which each own one provider's API and lifecycle.
+# The rented-target core on the laptop. Sourced by devbox-verify, devbox-status,
+# devbox-doctor and devbox-runpod.
 # shellcheck shell=bash
 #
-# Both providers take a bearer token, both answer a missing resource with 404, and
-# both name a rental after this laptop so that a cleanup can prove ownership before
+# Every provider takes a bearer token, answers a missing resource with 404, and
+# names a rental after this laptop so that a cleanup can prove ownership before
 # it deletes anything. One copy of each rule, because two copies of a protocol rule
 # drift: devbox-gc once read a correct two-field version answer as no version at all.
+#
+# The lifecycle of a rental lives here once: the record, the create over an
+# ordered type list, the readiness wait, the confirmed delete, the per-worktree
+# lock, the EXIT-trap delete of a rental that never became ready, and
+# `devbox <provider> up|status|down`. Each provider is an adapter,
+# client/libexec/devbox-provider-<name>, whose functions this file calls by name:
+#
+#   <p>_mode                     vm or pod
+#   <p>_settings                 checks the token and the keys, sets RENTED_TOKEN,
+#                                RENTED_TYPES, RENTED_WHERE, RENTED_IDLE,
+#                                RENTED_POLL, RENTED_READY, RENTED_LOCK_WAIT,
+#                                RENTED_DELETED_ALIAS and the words of the
+#                                messages; returns 2 on a bad value
+#   <p>_name, <p>_owner_name     the rental name, and the test of this laptop's names
+#   <p>_api METHOD PATH [BODY]   one API call through rented_http
+#   <p>_request_body NAME TYPE USERDATA-FILE   the create JSON on stdout
+#   <p>_create REQUEST-FILE      `<id> <address|-> <hourly|-> <currency>`; 3 when
+#                                the type has no capacity, 1 otherwise
+#   <p>_get ID                   the rental's JSON, or `null` once it is not found
+#   <p>_state JSON               running, starting or other
+#   <p>_endpoint JSON            the IPv4 address
+#   <p>_owned JSON NAME          0 when the name and the provider's mark are ours
+#   <p>_find NAME                the id of a rental whose create answer was lost
+#   <p>_delete ID                sends the delete; the core confirms it
+#   <p>_type_disk TYPE           the type's disk in GB, or nothing for no such type
+#   <p>_list_rentals             the provider's devbox rentals, for devbox status
+#   <p>_user_data_max            the user-data limit in bytes
+#
+# The create, rented_up, and the reuse, rented_ready, are one path for both run
+# modes. The steps that differ by mode are named rented_<step>_<mode>: the vm
+# steps live in this file, and the pod steps in devbox-runpod, which owns the
+# run on a pod.
+#
+#   rented_unfit_<mode> NEED REFUSED   the refusal when no type's disk holds the
+#                                      release image and the mode's margin
+#   rented_prepare_<mode> NAME TYPE    the rental's keys and the payload file the
+#                                      request body carries; sets RENTED_PAYLOAD,
+#                                      and RENTED_FIELDS, the mode's record fields
+#                                      as one JSON object
+#   rented_made_<mode> ID TYPE HOURLY CURRENCY   the line that names the new rental
+#   rented_stale_<mode> ID STATE       the line that says why a recorded rental is
+#                                      replaced rather than reused, or nothing to
+#                                      reuse it; a refusal returns its code
+#   rented_attach_<mode> ID [JSON]     the client's way to reach the rental, before
+#                                      its wait; 74 when the API reads it gone
+#   rented_wait_<mode>                 the wait until the rental takes a gate; 74
+#                                      when the API reads it gone, 75 when it
+#                                      answers that it is deleting itself
+#   rented_lost_<mode> ID              the refusal when a rental this run created
+#                                      is gone before it became ready
+#
+# Every refusal returns a code that devbox-verify passes to devbox_die, which marks
+# it as devbox's own for the strict map: 1 an API call failed, 2 a setting, the
+# project or this client's tree is wrong, 3 the rental did not become ready, 4
+# another run of this checkout holds the creation.
 
 # One API request. $1 the token, $2 the method, $3 the URL, $4 the path to name in
 # an error, $5 an optional JSON body file. The caller sets RENTED_HTTP_WHO, the
@@ -23,7 +78,10 @@
 # the error code resource_unavailable, Hetzner's answer to a create when a server
 # type has no capacity in the location. `runpod`: HTTP 400 or 403, RunPod v2's
 # answer to a create when a CPU flavor cannot be placed or the account cannot use
-# its pool. Each caller then tries the next type of its list. Every other caller
+# its pool. `digitalocean`: HTTP 422 unprocessable_entity whose message names the
+# size or the region as unavailable; 422 is also DigitalOcean's answer to a bad
+# image, name or tag, which must stop the rental, so the code alone is not
+# enough. Each caller then tries the next type of its list. Every other caller
 # leaves it unset, so those answers stay a failure with its line.
 rented_http() {
   local token="$1" method="$2" url="$3" shown="$4" body="${5:-}" response code err
@@ -36,12 +94,17 @@ rented_http() {
     200|201|202) cat "$response" ;;
     204|404) printf 'null\n' ;;
     *)
-      # Hetzner nests the code under .error, and RunPod v2's RFC 9457 answer
-      # carries it at the top.
-      err="$(jq -r '.error.code? // .code? // empty' "$response" 2>/dev/null || true)"
+      # Hetzner nests the code under .error, RunPod v2's RFC 9457 answer
+      # carries it at the top, and DigitalOcean names it .id.
+      err="$(jq -r '.error.code? // .code? // .id? // empty' "$response" 2>/dev/null || true)"
       [[ "$err" =~ ^[a-z_]{1,64}$ ]] || err=""
       case "${RENTED_HTTP_UNAVAILABLE:-}:$code:$err" in
         hetzner:412:resource_unavailable|runpod:400:*|runpod:403:*) rm -f "$response"; return 3 ;;
+        digitalocean:422:unprocessable_entity)
+          # A body jq cannot read names no capacity, and falls to the error line.
+          if jq -e '(.message // "") | test("size|region"; "i") and test("unavailable|not available"; "i")' "$response" >/dev/null 2>&1; then
+            rm -f "$response"; return 3
+          fi ;;
       esac
       echo "$RENTED_HTTP_WHO: $method ${shown%%\?*}: HTTP $code${err:+ ($err)}" >&2
       rm -f "$response"; return 1 ;;
@@ -104,4 +167,689 @@ runpod_list_pods() {
 runpod_owner_name() {
   # Older rentals have only the random suffix; rejecting them would strand their cleanup.
   [[ "$1" =~ ^devbox-cpu-([a-z0-9][a-z0-9-]{0,7}-[a-f0-9]{10}-)?[a-f0-9]{32}$ ]]
+}
+
+# ── the lifecycle of a rental ────────────────────────────────────────────────
+
+RENTED_CLIENT="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# The provider word, `devbox <provider>`, the state directory and its record.
+RENTED_P=""
+RENTED_WHO=""
+RENTED_DIR=""
+RENTED_RECORD=""
+# What the adapter's <p>_settings sets.
+RENTED_TOKEN="" RENTED_TYPES="" RENTED_WHERE="" RENTED_IDLE="" RENTED_POLL=5
+RENTED_READY=1200 RENTED_LOCK_WAIT=900
+RENTED_WHAT="rented server" RENTED_BRAND="" RENTED_NO_CAPACITY=""
+# gitleaks read `RENTED_TYPE_KEY=""` followed by another variable name, on the same line or
+# the next, as an API key, and the publish gate refused the push. So this assignment stands
+# alone, with a comment line after it.
+RENTED_TYPE_KEY=""
+# The highest hourly price a new rental may bill, or nothing for no limit. A
+# create whose answer names no price, or a higher one, is deleted again.
+RENTED_MAX_HOURLY=""
+# A second name of the record's `.deleted`, or nothing. An older RunPod client
+# wrote `.terminated` alone, and devbox-status still reads that name in a pod's
+# record. Both fields carry one value, so a pod an older client deleted is not
+# read as live, and a pod the core deleted is not listed by status as a rental.
+RENTED_DELETED_ALIAS=""
+# What the mode's rented_prepare_<mode> sets for the create.
+RENTED_PAYLOAD="" RENTED_FIELDS=""
+# The descriptor of the up.lock a VM's rented_ready holds, or nothing.
+RENTED_LOCK_FD=""
+# What rented_release reads from this client's own tree.
+RENTED_RELEASE=""
+RENTED_IMAGE_GB=""
+# 1 while this run creates a rental and has not yet seen it ready. A run that
+# dies in that window deletes the rental it made, from devbox-verify's EXIT trap.
+RENTED_CLEANUP=0
+
+# Choose the provider: source its adapter, and name its state directory. The
+# state lives in this worktree's private git dir, and devbox-sync never sends it:
+# it holds the rental's gate password. The provider word picks a file and the
+# functions it defines, so it is checked before either is used.
+rented_select() {
+  local p="$1"
+  if ! [[ "$p" =~ ^[a-z]{1,16}$ ]] || [ ! -r "$RENTED_CLIENT/devbox-provider-$p" ]; then
+    echo "devbox: no rented provider '$p' in $RENTED_CLIENT" >&2; return 2
+  fi
+  if ! declare -F "${p}_mode" >/dev/null; then
+    # shellcheck source=/dev/null
+    source "$RENTED_CLIENT/devbox-provider-$p" || return 1
+  fi
+  RENTED_P="$p"
+  RENTED_WHO="devbox $p"
+  RENTED_DIR="$(git rev-parse --path-format=absolute --git-dir 2>/dev/null)/devbox-$p" || return 1
+  # server.json is the name every older client wrote, so a rental it made is
+  # still found by `down` and by devbox status.
+  RENTED_RECORD="$RENTED_DIR/server.json"
+  # A process can select several providers, as devbox status does. Kept, the
+  # pod's alias would write `.terminated` into a VM's record.
+  RENTED_DELETED_ALIAS=""
+}
+
+# What every action needs: the tools, the adapter's settings and the state
+# directory.
+rented_setup() {
+  local tool
+  for tool in jq curl ssh ssh-keygen flock gzip base64; do
+    command -v "$tool" >/dev/null || { echo "devbox $1: install $tool" >&2; return 2; }
+  done
+  rented_select "$1" || return
+  "${RENTED_P}_settings" || return
+  [[ "$RENTED_POLL" =~ ^[0-9]{1,3}$ && "$RENTED_READY" =~ ^[0-9]{1,5}$ && "$RENTED_LOCK_WAIT" =~ ^[0-9]{1,5}$ ]] || {
+    echo "$RENTED_WHO: the poll, ready and lock waits are whole numbers of seconds" >&2; return 2; }
+  mkdir -p "$RENTED_DIR" || return 1
+  chmod 0700 "$RENTED_DIR" || return 1
+}
+
+rented_save_record() { rented_save "$RENTED_RECORD" "$@"; }
+
+# Ids are digits at Hetzner and DigitalOcean and letters and digits at RunPod.
+# An id reaches a URL path, so nothing else passes.
+rented_id_ok() { [[ "$1" =~ ^[A-Za-z0-9]{1,64}$ ]]; }
+
+# The private files of a rental in progress: the request and the user data hold
+# the token, the gate password and the host's private key, and the private key
+# itself never stays on the laptop. A pod's start command goes with them.
+rented_scrub() { rm -f "$RENTED_DIR/request.json" "$RENTED_DIR/user-data" "$RENTED_DIR/startup" "$RENTED_DIR/hostkey"; }
+
+# The files that reach a rental, once it is gone or was never made: a VM's gate
+# password and host key, and the root key and ssh config of a pod.
+rented_forget() {
+  rm -f "$RENTED_DIR/gate-password" "$RENTED_DIR/known_hosts" "$RENTED_DIR/hostkey.pub" \
+    "$RENTED_DIR/key" "$RENTED_DIR/key.pub" "$RENTED_DIR/ssh_config"
+}
+
+# `true` or `false`: the record's `.deleted`, or its RENTED_DELETED_ALIAS while
+# `.deleted` is missing. Fails on a record that is no object, or whose field is
+# no boolean.
+rented_deleted() {
+  # jq owns $alias and $d.
+  # shellcheck disable=SC2016
+  jq -er --arg alias "$RENTED_DELETED_ALIAS" '
+    if type != "object" then error("invalid rental record") else . end
+    | (if .deleted == null and $alias != "" then .[$alias] else .deleted end) as $d
+    | if $d == null or ($d | type) == "boolean" then ($d // false | tostring) else error("invalid rental record") end' "$RENTED_RECORD"
+}
+
+# Write the record with the jq filter $1, with jq's arguments after it, then
+# mark it deleted in both names, in one rename.
+rented_mark_deleted() {
+  local filter="$1"
+  shift
+  # jq owns $alias.
+  # shellcheck disable=SC2016
+  rented_save_record "$@" --arg alias "$RENTED_DELETED_ALIAS" \
+    "$filter"' | .deleted = true | if $alias == "" then . else .[$alias] = true end'
+}
+
+# 0 while a record names a rental that is not known to be deleted.
+rented_live() {
+  [ -f "$RENTED_RECORD" ] || return 1
+  [ "$(rented_deleted 2>/dev/null)" = false ]
+}
+
+# 0 once the API answers not found for the rental. A DELETE the API accepted is
+# a request, and only a later not-found read proves the rental, and its bill,
+# are gone.
+rented_gone() {
+  local i=0
+  while :; do
+    [ "$("${RENTED_P}_get" "$1")" != null ] || return 0
+    i=$((i + 1))
+    [ "$i" -lt 24 ] || return 1
+    sleep "$RENTED_POLL"
+  done
+}
+
+rented_down() (
+  # A run's EXIT trap and a `devbox <provider> down` can arrive together.
+  # Serialize deletion, then read the record again.
+  flock -w 60 8 || return 1
+  [ -f "$RENTED_RECORD" ] || return 0
+  local p="$RENTED_P" deleted name id rental
+  deleted=$(rented_deleted) || return 1
+  [ "$deleted" = false ] || return 0
+  name=$(jq -r '.name' "$RENTED_RECORD")
+  "${p}_owner_name" "$name" || { echo "$RENTED_WHO: invalid rental owner in the record" >&2; return 1; }
+  id=$(jq -r '.id // empty | tostring' "$RENTED_RECORD")
+  if [ -z "$id" ]; then
+    id=$("${p}_find" "$name") || return 1
+    # A lost create answer is not proof that creation failed. The rental carries
+    # its own watcher; keep the record while a create can still appear.
+    if [ -z "$id" ] && [ "$(jq -r '.createUncertain // false' "$RENTED_RECORD")" = true ] &&
+       [ "$(date +%s)" -lt "$(jq -r '(.createdAt // now) + 600 | floor' "$RENTED_RECORD")" ]; then
+      echo "$RENTED_WHO: creation outcome unknown; retry devbox $p down to confirm" >&2
+      return 1
+    fi
+  fi
+  if [ -n "$id" ]; then
+    rented_id_ok "$id" || return 1
+    rental=$("${p}_get" "$id") || return 1
+    if [ "$rental" != null ]; then
+      "${p}_owned" "$rental" "$name" || {
+        echo "$RENTED_WHO: $RENTED_WHAT $id does not carry this rental name and the devbox mark; nothing deleted" >&2; return 1; }
+      "${p}_delete" "$id" >/dev/null || return 1
+      rented_gone "$id" || { echo "$RENTED_WHO: deletion not yet confirmed; retry devbox $p down" >&2; return 1; }
+    fi
+  fi
+  # jq owns $id; shell expansion would change the JSON program.
+  # shellcheck disable=SC2016
+  rented_mark_deleted \
+    '.id = (if $id == "" then null elif ($id | test("^[0-9]{1,15}$")) then ($id | tonumber) else $id end)' --arg id "$id" || return 1
+  rented_scrub
+  rented_forget
+  echo "==> $RENTED_WHAT deleted: ${id:-no server created}"
+) 8>"$RENTED_DIR/delete.lock"
+
+# The release a rented VM installs, from this client's own tree: VERSION, then
+# DEVBOX_COMMIT and release.image, which tools/export-client.sh writes beside it.
+# Sets RENTED_RELEASE, the line `<tag> <sha> <image@digest>` the VM clones and
+# pulls, and RENTED_IMAGE_GB, the image's size on disk in GB from the optional
+# third field of release.image, or nothing.
+#
+# A devbox checkout carries neither file. A rental made from one would name a
+# commit that no tag holds, and the VM would refuse its clone after it had
+# billed for the boot, so the client refuses before any API call.
+rented_release() {
+  local tree ver="" sha="" ref="" key="" size="" rest=""
+  local repair="install a released client (npm, uv or a tag of launchwrighthq/devbox-client) and run that one; nothing was rented"
+  tree="$(readlink -f "$RENTED_CLIENT/../..")"
+  [ -r "$tree/DEVBOX_COMMIT" ] || {
+    echo "$RENTED_WHO: this client has no DEVBOX_COMMIT in $tree, so it names no devbox release for a rented server to install; a client run from a devbox checkout cannot rent: $repair" >&2
+    return 2; }
+  read -r sha <"$tree/DEVBOX_COMMIT" || [ -n "$sha" ] || sha=""
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || {
+    echo "$RENTED_WHO: $tree/DEVBOX_COMMIT does not hold one 40-hex commit sha: $repair" >&2; return 2; }
+  read -r ver <"$tree/VERSION" || [ -n "$ver" ] || ver=""
+  [[ "$ver" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]] || {
+    echo "$RENTED_WHO: $tree/VERSION does not hold one release version X.Y.Z: $repair" >&2; return 2; }
+  [ -r "$tree/release.image" ] || {
+    echo "$RENTED_WHO: this client has no release.image in $tree, so it names no workspace image for a rented server to pull: $repair" >&2
+    return 2; }
+  read -r ref key size rest <"$tree/release.image" || [ -n "$ref" ] || ref=""
+  # The reference rule is the one devbox-vm-runtime applies to the release line,
+  # so a line the client sends is a line the VM takes.
+  if ! [[ "$ref" =~ ^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$ && "$key" =~ ^[0-9a-f]{64}$ ]] || [ -n "$rest" ] ||
+     { [ -n "$size" ] && ! [[ "$size" =~ ^[0-9]{1,4}([.][0-9]{1,3})?$ ]]; }; then
+    echo "$RENTED_WHO: $tree/release.image is not one line '<image>@sha256:<64 hex> <image key> [<size on disk in GB>]': $repair" >&2
+    return 2
+  fi
+  RENTED_RELEASE="v$ver $sha $ref"
+  RENTED_IMAGE_GB="$size"
+}
+
+# The cloud-config of a rented VM, the contract at the top of
+# server/bin/devbox-vm-runtime, into $1. $2 the rental name. The token and the
+# password reach jq on stdin, written by printf and cat, so neither becomes an
+# argument of jq or of curl. The cloud-config is JSON, which YAML reads as it
+# stands, so no value needs YAML quoting.
+#
+# The two runtime files travel gzipped: in base64 alone they measured 35 KB,
+# over the 32 KiB Hetzner accepts, and every create would have been refused.
+# gzip -n leaves the name and the time out, so one client sends the same bytes.
+rented_user_data() {
+  local out="$1" name="$2" bin runtime idle
+  bin="$(readlink -f "$RENTED_CLIENT/../../server/bin")"
+  if [ ! -r "$bin/devbox-vm-runtime" ] || [ ! -r "$bin/devbox-rented-idle" ]; then
+    echo "$RENTED_WHO: this client carries no $bin/devbox-vm-runtime or devbox-rented-idle to send" >&2; return 1
+  fi
+  runtime="$(gzip -9nc "$bin/devbox-vm-runtime" | base64 | tr -d '\n')" || return 1
+  idle="$(gzip -9nc "$bin/devbox-rented-idle" | base64 | tr -d '\n')" || return 1
+  # The jq program names its own variables.
+  # shellcheck disable=SC2016
+  { printf '%s\n' "$RENTED_TOKEN"; cat "$RENTED_DIR/gate-password"; } | (umask 077; jq -Rrs \
+    --arg provider "$RENTED_P" --arg name "$name" --arg idle "$RENTED_IDLE" --arg release "$RENTED_RELEASE" \
+    --rawfile hostkey "$RENTED_DIR/hostkey" --rawfile hostpub "$RENTED_DIR/hostkey.pub" \
+    --arg runtime "$runtime" --arg rentedidle "$idle" '
+    split("\n") as [$token, $pw]
+    | {
+        ssh_deletekeys: true,
+        ssh_genkeytypes: [],
+        ssh_keys: {ed25519_private: $hostkey, ed25519_public: $hostpub},
+        write_files: [
+          {path: "/etc/devbox/rented/provider", permissions: "0644", content: ($provider + "\n")},
+          {path: "/etc/devbox/rented/token", owner: "root:root", permissions: "0600", content: ($token + "\n")},
+          {path: "/etc/devbox/rented/gate-password", owner: "root:root", permissions: "0600", content: ("devbox-gate:" + $pw + "\n")},
+          {path: "/etc/devbox/rented/owner", permissions: "0644", content: ($name + "\n")},
+          {path: "/etc/devbox/rented/idle-seconds", permissions: "0644", content: ($idle + "\n")},
+          {path: "/etc/devbox/rented/release-line", permissions: "0644", content: ($release + "\n")},
+          {path: "/usr/local/libexec/devbox/devbox-rented-idle", permissions: "0644", encoding: "gz+b64", content: $rentedidle},
+          {path: "/usr/local/libexec/devbox/devbox-vm-runtime", permissions: "0755", encoding: "gz+b64", content: $runtime}
+        ],
+        runcmd: [["/bin/bash", "/usr/local/libexec/devbox/devbox-vm-runtime", "boot"]]
+      }
+    | "#cloud-config\n" + tojson' >"$out")
+}
+
+# The disk margin of a run mode in GB, over the release image's size on disk. A
+# rented VM holds several workspaces, each with its volumes; a pod is one
+# workspace, so its margin is half the VM's.
+rented_disk_margin() {
+  case "$1" in vm) echo 40 ;; pod) echo 20 ;; *) return 1 ;; esac
+}
+
+# The disk in GB a rental of mode $1 needs: the size on disk release.image
+# names, or 0 when it names none, plus the mode's margin.
+rented_disk_need() {
+  local margin
+  margin=$(rented_disk_margin "$1") || return 1
+  jq -n --arg gb "${RENTED_IMAGE_GB:-0}" --argjson margin "$margin" '($gb | tonumber) + $margin'
+}
+
+rented_unfit_vm() {
+  echo "$RENTED_WHO: no type of $RENTED_TYPE_KEY can hold the release image: $2" >&2
+}
+
+# The host key, the gate password and the cloud-init user data of a VM from the
+# provider's plain Debian image. The VM installs the server half of
+# RENTED_RELEASE itself, and sets its gate password last.
+rented_prepare_vm() {
+  local name="$1" pin pw="" bytes max
+  rm -f "$RENTED_DIR/hostkey" "$RENTED_DIR/hostkey.pub" "$RENTED_DIR/known_hosts" "$RENTED_DIR/gate-password"
+  # The host key is made HERE, and the VM receives it in its user data. The
+  # client then knows the key before the first contact, so no man in the middle
+  # can take the gate password then. A provider gives a new VM an address that
+  # another customer's VM held, and a key recorded on first contact would refuse
+  # the next rental at that address.
+  ssh-keygen -q -t ed25519 -N '' -C "devbox-$RENTED_P" -f "$RENTED_DIR/hostkey" || return 1
+  # The pin of this rental, kept in its record: the transport holds the VM to it
+  # on every connection, as it holds a deployed target to its
+  # DEVBOX_TARGET_<NAME>_HOSTKEY, so a known_hosts file that something else
+  # rewrote is refused rather than trusted.
+  pin="$(ssh-keygen -l -f "$RENTED_DIR/hostkey.pub" | awk '{ print $2; exit }')"
+  devbox_hostkey_pin_ok "$pin" || { echo "$RENTED_WHO: ssh-keygen gave '$pin' as the fingerprint of the new host key, not SHA256:<43 characters>" >&2; return 1; }
+  # A gate password of this rental alone: the user data holds it, the provider
+  # stores the user data, and the deployed targets' DEVBOX_GATE_PASSWORD must not
+  # be in it. The same recipe that makes the deployed targets' password.
+  while [ "${#pw}" -lt 32 ]; do
+    pw="$(head -c 48 /dev/urandom | base64 | tr -d '/+=\n')"
+  done
+  (umask 077; printf '%s' "$pw" >"$RENTED_DIR/gate-password") || return 1
+  RENTED_PAYLOAD="$RENTED_DIR/user-data"
+  rented_user_data "$RENTED_PAYLOAD" "$name" || return 1
+  bytes=$(wc -c <"$RENTED_PAYLOAD") max=$("${RENTED_P}_user_data_max")
+  [ "$bytes" -le "$max" ] || {
+    echo "$RENTED_WHO: the cloud-init user data has $bytes bytes, over the $max $RENTED_BRAND accepts" >&2
+    return 1; }
+  RENTED_FIELDS=$(jq -nc --arg location "$RENTED_WHERE" --arg hostKey "$pin" '{location:$location,hostKey:$hostKey}')
+}
+
+rented_made_vm() {
+  echo "==> $RENTED_WHAT $1: $2 in $RENTED_WHERE, installing devbox ${RENTED_RELEASE%% *}${3:+, ${4:+$4 }$3/hour}"
+}
+
+# Create one rental, a VM or a pod by the adapter's mode, over the ordered type
+# list of its settings. Returns 0 once the record names the new rental, 1 when
+# an API call failed or no type had capacity, 2 when no type's disk fits or a
+# value is wrong. From the record's first write RENTED_CLEANUP is 1, so a run
+# that dies before its rental is ready deletes it from its EXIT trap; the caller
+# clears it once the rental is ready.
+rented_up() {
+  local p="$RENTED_P" mode field name margin need req="$RENTED_DIR/request.json"
+  local answer="" rc i type size refused="" unavailable=0 id ip hourly currency
+  local -a types=() fit=()
+  mode=$("${p}_mode")
+  # The record's name for the type, the one every older client wrote and
+  # devbox-status reads.
+  case "$mode" in vm) field=serverType ;; *) field=flavor ;; esac
+  name=$("${p}_name") || return 1
+  "${p}_owner_name" "$name" || { echo "$RENTED_WHO: this laptop's host name gives no valid rental name ($name)" >&2; return 2; }
+  # Every type is checked before anything is made: a rental whose disk cannot
+  # hold the release image and room for a workspace fails its pull after it
+  # billed for the boot. At a VM provider these reads also prove the token
+  # before any create, so a refused token cannot leave an uncertain create behind.
+  margin=$(rented_disk_margin "$mode") || { echo "$RENTED_WHO: the adapter declares the run mode '$mode', not vm or pod" >&2; return 2; }
+  need=$(rented_disk_need "$mode") || return 1
+  [ -n "$RENTED_IMAGE_GB" ] ||
+    echo "==> release.image names no size on disk for the workspace image; each type's disk is checked against the $margin GB margin alone"
+  IFS=, read -ra types <<<"$RENTED_TYPES"
+  for type in "${types[@]}"; do
+    size=$("${p}_type_disk" "$type") || return 1
+    if [ -z "$size" ]; then
+      echo "==> $RENTED_WHAT type $type skipped: $RENTED_BRAND lists no such type"
+      refused+="${refused:+; }$type: $RENTED_BRAND lists no such type"
+      continue
+    fi
+    [[ "$size" =~ ^[0-9]{1,6}$ ]] || { echo "$RENTED_WHO: $RENTED_BRAND gave '$size' as the disk of type $type, not a size in GB" >&2; return 1; }
+    if jq -en --argjson size "$size" --argjson need "$need" '$size < $need' >/dev/null; then
+      echo "==> $RENTED_WHAT type $type skipped: its $size GB disk is smaller than the $need GB the release image and a workspace need"
+      refused+="${refused:+; }$type: a $size GB disk, smaller than the $need GB the release image needs"
+      continue
+    fi
+    fit+=("$type")
+  done
+  if [ "${#fit[@]}" -eq 0 ]; then
+    "rented_unfit_$mode" "$need" "$refused"
+    return 2
+  fi
+  "rented_prepare_$mode" "$name" "${fit[0]}" || { rented_scrub; return 1; }
+  RENTED_CLEANUP=1
+  # The type field is set to each type before its create below.
+  # jq owns $field and $fields.
+  # shellcheck disable=SC2016
+  jq -n --arg name "$name" --argjson createdAt "$(date +%s)" --arg field "$field" --arg release "$RENTED_RELEASE" \
+    --argjson idleSeconds "$RENTED_IDLE" --argjson fields "$RENTED_FIELDS" \
+    '{name:$name,createdAt:$createdAt,($field):null,release:$release,idleSeconds:$idleSeconds} + $fields + {createUncertain:true}' \
+    >"$RENTED_RECORD" || { rented_scrub; return 1; }
+  # One create per type that fits, in order, until one is made. A type with no
+  # capacity passes to the next; any other refusal stops the rental.
+  for i in "${!fit[@]}"; do
+    type="${fit[$i]}"
+    # jq owns $field and $type.
+    # shellcheck disable=SC2016
+    { (umask 077; "${p}_request_body" "$name" "$type" "$RENTED_PAYLOAD" >"$req") &&
+      rented_save_record --arg field "$field" --arg type "$type" '.[$field] = $type'; } || { rented_scrub; return 1; }
+    rc=0
+    answer=$("${p}_create" "$req") || rc=$?
+    [ "$rc" -ne 0 ] || break
+    answer=""
+    [ "$rc" -eq 3 ] || { rented_scrub; return 1; }
+    unavailable=1
+    echo "==> $RENTED_WHAT type $type has no capacity in $RENTED_WHERE ($RENTED_NO_CAPACITY)${fit[$((i + 1))]+; trying ${fit[$((i + 1))]}}"
+    refused+="${refused:+; }$type: no capacity in $RENTED_WHERE"
+  done
+  rented_scrub
+  if [ -z "$answer" ]; then
+    # Every create was refused for capacity, so no rental exists, and the record
+    # must not hold the next run on an uncertain create.
+    rented_mark_deleted '.createUncertain = false' || return 1
+    rented_forget
+    echo "$RENTED_WHO: no type of $RENTED_TYPE_KEY could be created in $RENTED_WHERE: $refused" >&2
+    # A type with no capacity now may have some later, which is the API's answer.
+    [ "$unavailable" = 1 ] && return 1
+    return 2
+  fi
+  read -r id ip hourly currency <<<"$answer"
+  rented_id_ok "$id" || { echo "$RENTED_WHO: the create answer named no rental id" >&2; return 1; }
+  [ "$ip" != - ] || ip=""
+  [[ "$hourly" =~ ^[0-9]{1,4}([.][0-9]{1,12})?$ ]] || hourly=""
+  [[ "$currency" =~ ^[A-Z]{3}$ ]] || currency=""
+  # The price is the one the create answer gave, so it is the price of the type
+  # that was created at the moment it was made. A price looked up later may not
+  # be the one the rental was made at, so `devbox status` prints `price not
+  # recorded` rather than look one up.
+  # jq owns $id, $ip, $hourly and $currency.
+  # shellcheck disable=SC2016
+  rented_save_record --arg id "$id" --arg ip "$ip" --arg hourly "$hourly" --arg currency "$currency" \
+    '.id = (if ($id | test("^[0-9]{1,15}$")) then ($id | tonumber) else $id end) | .ip = $ip | .createUncertain = false
+     | if $hourly == "" or $currency == "" then . else .hourly = ($hourly | tonumber) | .currency = $currency end' || return 1
+  # The rental exists and bills from here, so a refused price returns with
+  # RENTED_CLEANUP still 1, and the EXIT trap deletes it.
+  if [ -n "$RENTED_MAX_HOURLY" ] &&
+     ! jq -en --arg price "${hourly:-0}" --argjson limit "$RENTED_MAX_HOURLY" '($price | tonumber) as $p | $p > 0 and $p <= $limit' >/dev/null; then
+    echo "$RENTED_WHO: hourly price is unknown or exceeds the configured limit" >&2
+    return 1
+  fi
+  "rented_made_$mode" "$id" "$type" "$hourly" "$currency"
+}
+
+# Point the transport at the rented VM: its address, the host key that the
+# client made for it, the pin of that key, and its own gate password.
+# $1 is where the known_hosts file goes: the record's own for verify, and a
+# file in its own private dir for `devbox status`, which writes nothing into a
+# rental record.
+rented_use() {
+  local ip pw pin kh="$1" up="${RENTED_P^^}"
+  ip=$(jq -r '.ip // empty' "$RENTED_RECORD")
+  [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "$RENTED_WHO: the record holds no IPv4 address for the rental" >&2; return 1; }
+  if [ ! -s "$RENTED_DIR/hostkey.pub" ] || [ ! -s "$RENTED_DIR/gate-password" ]; then
+    echo "$RENTED_WHO: the record has lost the host key or the gate password of its rental; run devbox $RENTED_P down, then try again" >&2
+    return 2
+  fi
+  pin=$(jq -r '.hostKey // empty' "$RENTED_RECORD")
+  if ! devbox_hostkey_pin_ok "$pin" || [ "$(ssh-keygen -l -f "$RENTED_DIR/hostkey.pub" | awk '{ print $2; exit }')" != "$pin" ]; then
+    echo "$RENTED_WHO: the record's host key pin '$pin' is not the fingerprint of $RENTED_DIR/hostkey.pub; run devbox $RENTED_P down, then try again" >&2
+    return 2
+  fi
+  printf '%s %s\n' "$ip" "$(cut -d' ' -f1,2 "$RENTED_DIR/hostkey.pub")" >"$kh"
+  IFS= read -r pw <"$RENTED_DIR/gate-password" || [ -n "$pw" ] || return 1
+  # Read by devbox_target_use in devbox-targets, by name, as for a deployed target.
+  printf -v "DEVBOX_TARGET_$up" '%s' "$ip"
+  printf -v "DEVBOX_TARGET_${up}_HOSTKEY" '%s' "$pin"
+  # shellcheck disable=SC2034  # read by devbox_target_use in devbox-targets, which declares it
+  TARGET_PIN_ORIGIN["$RENTED_P"]="the pin in $RENTED_RECORD"
+  # shellcheck disable=SC2034  # read by devbox_target_use in devbox-targets, which declares it
+  TARGET_KNOWN_HOSTS["$RENTED_P"]="$kh"
+  # shellcheck disable=SC2034  # read by devbox_target_use in devbox-targets, which declares it
+  TARGET_SECRET["$RENTED_P"]="$pw"
+}
+
+# A VM that is neither running nor starting takes no gate, so it is replaced.
+rented_stale_vm() {
+  case "$2" in
+    running|starting) ;;
+    *) echo "$RENTED_WHAT $1 is neither running nor starting; deleting it and creating another" ;;
+  esac
+}
+
+# The VM's address into the record, from the rental JSON $2 of a reuse, or from
+# one read when a create answer named none, then the transport pointed at it
+# with the record's host-key pin.
+rented_attach_vm() {
+  local rental="${2:-}" ip
+  if [ -z "$rental" ] && [ -z "$(jq -r '.ip // empty' "$RENTED_RECORD")" ]; then
+    rental=$("${RENTED_P}_get" "$1") || return 1
+    [ "$rental" != null ] || return 74
+  fi
+  if [ -n "$rental" ]; then
+    ip=$("${RENTED_P}_endpoint" "$rental")
+    # jq owns $ip.
+    # shellcheck disable=SC2016
+    rented_save_record --arg ip "$ip" '.ip = (if $ip == "" then .ip else $ip end)' || return 1
+  fi
+  rented_use "$RENTED_DIR/known_hosts"
+}
+
+# Wait until the VM takes its gate password and its watchdog reports health.
+# The runtime sets the password last, after the metadata block and the install,
+# so an accepted password means the server half runs and a workspace cannot read
+# the user data. Returns 75 when the VM answers that it is deleting itself, and
+# 74 when the API reads the rental as not found: a failed boot step deletes the
+# VM at once, and its password was never set, so the gate alone would wait out
+# the whole ready time for a VM that no longer exists.
+rented_wait_vm() {
+  local deadline=$((SECONDS + RENTED_READY)) rc line last="no answer yet" id ip rental
+  # A plain local, never `GATE_TIME_LIMIT=25 devbox_gate ...`. An assignment in
+  # front of a function call lasts for that call alone, so _gate_limit_hit below
+  # read the global empty value and was never true: a probe that timeout killed
+  # (124 or 137) was taken as a host that answered, and a server whose gate
+  # stalled was announced ready. The open sets its own limit for its own call.
+  # DEVBOX_PROBE_ANSWER_SECONDS is the limit of the probe of devbox-targets, which
+  # a test may shorten.
+  # shellcheck disable=SC2034  # read by _gate_limit and _gate_limit_hit in devbox-transport
+  local GATE_TIME_LIMIT="$DEVBOX_PROBE_ANSWER_SECONDS"
+  id=$(jq -r '.id | tostring' "$RENTED_RECORD")
+  ip=$(jq -r '.ip // empty' "$RENTED_RECORD")
+  # A VM that is still booting refuses the connection at once, so a short
+  # connect timeout costs nothing and keeps each round of the wait short.
+  GATE_CONNECT_TIMEOUT=5 devbox_target_use "$RENTED_P" || return 2
+  while :; do
+    rc=0
+    GATE_TIME_LIMIT=20 devbox_gate_open || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      rc=0
+      line=$(devbox_gate probe 1 1 2>"$RENTED_DIR/probe.err") || rc=$?
+      if grep -q 'is being deleted' "$RENTED_DIR/probe.err" 2>/dev/null; then rm -f "$RENTED_DIR/probe.err"; return 75; fi
+      rm -f "$RENTED_DIR/probe.err"
+      if devbox_probe_parse "$line"; then
+        if [ "$PROBE_HEALTH" = ok ] && [ "$PROBE_HEALTH_AGE" -ge 0 ] && [ "$PROBE_HEALTH_AGE" -le "$DEVBOX_HEALTH_STALE_SECONDS" ]; then
+          return 0
+        fi
+        last="its watchdog reports $PROBE_HEALTH${PROBE_REASON:+ ($PROBE_REASON)}"
+      elif [ "$rc" -ne 255 ] && ! _gate_limit_hit "$rc"; then
+        # The host answered, with a line this client cannot read or with none: a
+        # server half on another protocol. The target choice names that, so
+        # waiting longer cannot help. 255 is ssh's own failure, which a boot can
+        # cause.
+        return 0
+      else
+        last="its probe gave no answer"
+      fi
+    else
+      # Refused while cloud-init has not run the runtime yet, or while the
+      # install runs and the password is still locked. ssh checks the host key
+      # before it sends the password, so a wrong key never receives it.
+      last="${GATE_OPEN_ERROR:-no answer}"
+    fi
+    # An API call that fails here proves nothing about the rental, and its error
+    # line every few seconds would bury the wait's own message, which names the
+    # last answer of the gate. Only a not-found answer ends the wait early.
+    rental=$("${RENTED_P}_get" "$id" 2>/dev/null) || rental=""
+    [ "$rental" != null ] || return 74
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "$RENTED_WHO: $RENTED_WHAT $id at $ip did not become ready in ${RENTED_READY}s: $last" >&2
+      return 3
+    fi
+    sleep "$RENTED_POLL"
+  done
+}
+
+# A rental this run created is gone before it became ready: a rental deletes
+# itself when a boot step fails, so the cause sits on a rental that no longer
+# exists. The mode's rented_lost_<mode> names that cause.
+rented_failed_boot() {
+  local id
+  id=$(jq -r '.id | tostring' "$RENTED_RECORD")
+  "rented_lost_$("${RENTED_P}_mode")" "$id"
+  # The not-found read is the confirmation, so rented_down records it and
+  # deletes nothing; a rental still answering is deleted with the confirmation.
+  rented_down >/dev/null || return 1
+  RENTED_CLEANUP=0
+}
+
+# The VM's own cause, and the one way to read it: the same install on a VM the
+# operator keeps.
+rented_lost_vm() {
+  local tag="${RENTED_RELEASE%% *}"
+  echo "$RENTED_WHO: $RENTED_WHAT $1 was deleted before it became ready: the install of devbox $tag failed on the server, which deletes itself when a boot step fails. './deploy <target>' of $tag on a VM reproduces the failure with its output; nothing ran" >&2
+}
+
+# Close the up.lock of a VM's rented_ready, once its rental is ready.
+rented_unlock() {
+  [ -n "$RENTED_LOCK_FD" ] || return 0
+  exec {RENTED_LOCK_FD}>&-
+  RENTED_LOCK_FD=""
+}
+
+# Make the rental a target: reuse this checkout's rental, or create one, and
+# wait until it takes a gate. devbox-verify then probes a VM and runs the gate on
+# it like a deployed target; devbox-runpod runs the gate on a pod over its ssh.
+rented_ready() {
+  local p="$1" mode id name rental state ip reason rc attempt
+  rented_setup "$p" || return
+  rented_release || return
+  mode=$("${p}_mode")
+  if [ "$mode" = vm ]; then
+    # A VM's wait bounds each ssh with `timeout`. Asked before the creation, so
+    # a laptop without it rents nothing.
+    devbox_need_timeout || return 2
+    # Two runs of one checkout must not both create a rental. The lock covers the
+    # creation and the wait; the gate itself is serialized on the host. A pod's
+    # run holds devbox-runpod's run.lock from before the creation to after its
+    # gate, because the pod is the workspace and takes one gate at a time.
+    exec {RENTED_LOCK_FD}>"$RENTED_DIR/up.lock"
+    flock -w "$RENTED_LOCK_WAIT" "$RENTED_LOCK_FD" || { echo "$RENTED_WHO: another run of this checkout held the creation for ${RENTED_LOCK_WAIT}s; nothing ran" >&2; return 4; }
+  fi
+  for attempt in 1 2; do
+    if rented_live; then
+      name=$(jq -r .name "$RENTED_RECORD")
+      "${p}_owner_name" "$name" || { echo "$RENTED_WHO: invalid rental owner in the record; run devbox $p down" >&2; return 2; }
+      id=$(jq -r '.id // empty | tostring' "$RENTED_RECORD")
+      if [ -z "$id" ]; then
+        id=$("${p}_find" "$name") || return 1
+        [ -n "$id" ] || { echo "$RENTED_WHO: an earlier create has no confirmed outcome; run devbox $p down before renting again" >&2; return 2; }
+        rented_id_ok "$id" || return 2
+        # jq owns $id.
+        # shellcheck disable=SC2016
+        rented_save_record --arg id "$id" '.id = (if ($id | test("^[0-9]{1,15}$")) then ($id | tonumber) else $id end) | .createUncertain = false' || return 1
+      fi
+      rented_id_ok "$id" || return 2
+      rental=$("${p}_get" "$id") || return 1
+      if [ "$rental" = null ]; then
+        # Not found: the rental deleted itself after its idle time. That read is
+        # the confirmation, so rented_down records it and deletes nothing.
+        rented_down >/dev/null || return 1
+        echo "==> $RENTED_WHAT $id deleted itself after its idle time; creating another"
+      else
+        "${p}_owned" "$rental" "$name" || { echo "$RENTED_WHO: the recorded $RENTED_WHAT does not carry this rental name; nothing ran" >&2; return 2; }
+        state=$("${p}_state" "$rental")
+        reason=$("rented_stale_$mode" "$id" "$state") || return
+        if [ -n "$reason" ]; then
+          echo "==> $reason"
+          rented_down || return 1
+        else
+          "rented_attach_$mode" "$id" "$rental" || return
+          rc=0
+          "rented_wait_$mode" || rc=$?
+          case "$rc" in
+            0)
+              ip=$(jq -r '.ip // empty' "$RENTED_RECORD")
+              echo "==> $RENTED_WHAT $id${ip:+ at $ip}: reused"
+              rented_unlock
+              return 0 ;;
+            74|75)
+              echo "==> $RENTED_WHAT $id is deleting itself after its idle time; creating another"
+              rented_down >/dev/null || return 1 ;;
+            *) return "$rc" ;;
+          esac
+        fi
+      fi
+    fi
+    [ "$attempt" = 1 ] || break
+    rented_up || return
+    id=$(jq -r '.id | tostring' "$RENTED_RECORD")
+    rc=0
+    "rented_attach_$mode" "$id" || rc=$?
+    [ "$rc" -ne 0 ] || "rented_wait_$mode" || rc=$?
+    case "$rc" in
+      0) ;;
+      74|75) rented_failed_boot; return 3 ;;
+      *) return "$rc" ;;
+    esac
+    RENTED_CLEANUP=0
+    ip=$(jq -r '.ip // empty' "$RENTED_RECORD")
+    echo "==> $RENTED_WHAT $id${ip:+ at $ip}: ready"
+    rented_unlock
+    return 0
+  done
+  echo "$RENTED_WHO: the recorded $RENTED_WHAT was being deleted, and the next one was too; nothing ran" >&2
+  return 3
+}
+
+# devbox-verify's EXIT trap calls this. A rental this run created and never saw
+# ready is deleted, with the same confirmation as `devbox <provider> down`.
+rented_cleanup() {
+  [ -n "$RENTED_DIR" ] || return 0
+  rented_scrub
+  rm -f "$RENTED_DIR/probe.err"
+  [ "$RENTED_CLEANUP" = 1 ] || return 0
+  RENTED_CLEANUP=0
+  rented_down || { echo "$RENTED_WHO: cleanup unconfirmed; run devbox $RENTED_P down" >&2; return 1; }
+}
+
+# `devbox <provider> status` and `devbox <provider> down`. `up` is rented_ready.
+rented_action() {
+  local id rental
+  rented_setup "$1" || return
+  case "$2" in
+    down) rented_down ;;
+    status)
+      [ -f "$RENTED_RECORD" ] || { echo "$RENTED_WHO: no rental"; return 0; }
+      if rented_live; then
+        id=$(jq -r '.id // empty | tostring' "$RENTED_RECORD")
+        if [ -n "$id" ]; then
+          rented_id_ok "$id" || return 2
+          rental=$("${RENTED_P}_get" "$id") || return 1
+          if [ "$rental" = null ]; then
+            rented_down || return 1
+          else
+            echo "==> $RENTED_WHAT $id is $("${RENTED_P}_state" "$rental") at $("${RENTED_P}_endpoint" "$rental" | grep . || echo 'no address')"
+          fi
+        fi
+      fi
+      jq . "$RENTED_RECORD" ;;
+    *) echo "$RENTED_WHO: use up, status or down" >&2; return 2 ;;
+  esac
 }

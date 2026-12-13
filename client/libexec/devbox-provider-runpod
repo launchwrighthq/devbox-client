@@ -1,0 +1,182 @@
+#!/bin/bash
+# The RunPod adapter of the rented-target core, client/libexec/devbox-rented,
+# which sources it and calls its functions by name. devbox-runpod sources the
+# core and selects this adapter.
+# shellcheck shell=bash
+#
+# A RunPod pod cannot run its own Docker daemon, so it cannot hold workspace
+# containers: the pod itself is the workspace. It starts from the release's
+# workspace image, by digest, and the client reaches it over root ssh with a key
+# made for this rental. The pod deletes itself after DEVBOX_RUNPOD_IDLE_SECONDS
+# with no activity (server/bin/devbox-runpod-runtime), because a laptop that
+# closes its lid cannot be the one that stops the bill.
+#
+# The core holds RENTED_RUNPOD_API, runpod_list_pods and runpod_owner_name,
+# because devbox-status lists this laptop's pods with them and sources no
+# adapter of a pod. A pod has no user data, so this adapter has no
+# runpod_user_data_max: the start command in the create body carries the runtime.
+
+runpod_mode() { echo pod; }
+
+# v2 places one CPU flavor per create and does not fall back, so the order of
+# this list is the preference v1 took as cpuFlavorIds. A 400 or 403 creates no
+# pod, and the next flavor is tried.
+RUNPOD_FLAVORS=cpu5g,cpu3g,cpu5c,cpu3c,cpu5m,cpu3m
+
+# The container disk a CPU pod may ask for, in GB per vCPU. RunPod bounds a CPU
+# pod's container disk by its vCPU count. This figure is not measured on a real
+# pod yet: a create whose disk is over the real bound answers 400, which the
+# flavor loop reads as no capacity, so a wrong figure shows as every flavor
+# refused, never as a pod with too little disk.
+RUNPOD_DISK_PER_VCPU=10
+
+# The keys a new pod reads. The ready time is 1200 s, the VM value: RunPod now
+# pulls the 2.2 GB release image before the pod starts, and no pull of it on
+# RunPod is measured yet. The 600 s of the small project images would give up
+# on a pod in the middle of its pull, which then bills until its idle time.
+runpod_settings() {
+  # The key reaches curl as a header file, so a line break would add a header.
+  if [ -z "${RUNPOD_KEY:-}" ] || [[ "$RUNPOD_KEY" == *$'\n'* || "$RUNPOD_KEY" == *$'\r'* ]]; then
+    echo "devbox runpod: set a nonempty RUNPOD_KEY in ${DEVBOX_ENV:-.devbox.env}" >&2; return 2
+  fi
+  : "${DEVBOX_RUNPOD_CPUS:=16}" "${DEVBOX_RUNPOD_IDLE_SECONDS:=7200}" "${DEVBOX_RUNPOD_MAX_HOURLY:=1}"
+  case "$DEVBOX_RUNPOD_CPUS" in 4|8|16|32) ;; *) echo 'devbox runpod: use 4, 8, 16 or 32 CPUs' >&2; return 2 ;; esac
+  if ! [[ "$DEVBOX_RUNPOD_IDLE_SECONDS" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$DEVBOX_RUNPOD_IDLE_SECONDS" -gt 28800 ]; then
+    echo 'devbox runpod: DEVBOX_RUNPOD_IDLE_SECONDS must be between 1 and 28800' >&2; return 2
+  fi
+  [ -z "${DEVBOX_RUNPOD_SECONDS:-}" ] || { echo 'devbox runpod: replace DEVBOX_RUNPOD_SECONDS with DEVBOX_RUNPOD_IDLE_SECONDS' >&2; return 2; }
+  if ! [[ "$DEVBOX_RUNPOD_MAX_HOURLY" =~ ^[0-9]{1,4}([.][0-9]{1,6})?$ ]] ||
+     ! jq -en --argjson n "$DEVBOX_RUNPOD_MAX_HOURLY" '$n > 0 and $n <= 5' >/dev/null; then
+    echo 'devbox runpod: DEVBOX_RUNPOD_MAX_HOURLY must be a price in USD above 0 and at most 5' >&2; return 2
+  fi
+  # An environment knob that shortens the confirmation of a delete, for
+  # tests/test-runpod.sh.
+  [[ "${DEVBOX_RUNPOD_POLL_SECONDS:-5}" =~ ^[0-9]{1,3}$ ]] || {
+    echo 'devbox runpod: DEVBOX_RUNPOD_POLL_SECONDS is a whole number of seconds' >&2; return 2; }
+  # pod.json is the record every older client wrote, and devbox-status reads it
+  # by that name, so a pod an older client made is still found by `down`.
+  # shellcheck disable=SC2034  # read by the core in devbox-rented, which sources this file
+  RENTED_RECORD="$RENTED_DIR/pod.json" \
+    RENTED_TOKEN="$RUNPOD_KEY" RENTED_TYPES="$RUNPOD_FLAVORS" RENTED_WHERE="${DEVBOX_RUNPOD_REGIONS:-the RunPod secure cloud}" \
+    RENTED_IDLE="$DEVBOX_RUNPOD_IDLE_SECONDS" RENTED_POLL="${DEVBOX_RUNPOD_POLL_SECONDS:-5}" \
+    RENTED_READY=1200 RENTED_LOCK_WAIT=900 \
+    RENTED_WHAT="RunPod pod" RENTED_BRAND=RunPod RENTED_TYPE_KEY="the CPU flavors" \
+    RENTED_NO_CAPACITY="HTTP 400 or 403" RENTED_MAX_HOURLY="$DEVBOX_RUNPOD_MAX_HOURLY" \
+    RENTED_DELETED_ALIAS=terminated
+}
+
+# 16 random bytes: a pod name is no hostname, and the older 32-hex suffix is
+# what runpod_owner_name has always taken.
+runpod_name() { rented_name devbox-cpu 16; }
+
+runpod_api() {
+  local method="$1" path="$2" body="${3:-}"
+  RENTED_HTTP_WHO="devbox runpod" RENTED_HTTP_DIR="$RENTED_DIR" \
+    rented_http "$RUNPOD_KEY" "$method" "$RENTED_RUNPOD_API$path" "$path" "$body"
+}
+
+# The release image reference of RENTED_RELEASE, `<tag> <sha> <image@digest>`.
+runpod_image() { printf '%s\n' "${RENTED_RELEASE##* }"; }
+
+# The container disk of flavor $1 in GB, or nothing for a flavor this client
+# does not know. The bound is the vCPU count's, the same for every flavor.
+runpod_type_disk() {
+  case ",$RUNPOD_FLAVORS," in *",$1,"*) echo $((DEVBOX_RUNPOD_CPUS * RUNPOD_DISK_PER_VCPU)) ;; esac
+}
+
+# The disk this pod asks for: the core's need of a pod, the image's size on
+# disk plus the pod margin, rounded up. With no size in release.image, the
+# flavor's whole bound, because a disk that cannot hold the image fails the pod
+# after it billed for the pull.
+runpod_disk() {
+  local need
+  if [ -n "$RENTED_IMAGE_GB" ]; then
+    need=$(rented_disk_need pod) || return 1
+    jq -n --argjson need "$need" '$need | ceil'
+  else
+    runpod_type_disk "$1"
+  fi
+}
+
+# The create JSON. The image is the release image by its digest, and no
+# registry credential is named: GHCR serves the public image with no login, so
+# no token of any registry reaches RunPod. $3 holds the start command, which
+# replaces the image's CMD and the docker feature's ENTRYPOINT: neither starts
+# sshd, which the base image removes on purpose.
+runpod_request_body() {
+  local name="$1" flavor="$2" startup="$3"
+  jq -n --arg name "$name" --arg image "$(runpod_image)" --rawfile startup "$startup" \
+    --rawfile key "$RENTED_DIR/key.pub" --arg idle "$DEVBOX_RUNPOD_IDLE_SECONDS" --arg flavor "$flavor" \
+    --argjson cpus "$DEVBOX_RUNPOD_CPUS" --argjson disk "$(runpod_disk "$flavor")" --arg regions "${DEVBOX_RUNPOD_REGIONS:-}" \
+    '{name:$name,cloud:"SECURE",image:$image,cpu:{id:$flavor,vcpuCount:$cpus},
+      disk:$disk,ports:["22/tcp"],
+      env:{PUBLIC_KEY:$key,DEVBOX_RUNPOD_OWNER:$name,DEVBOX_RUNPOD_IDLE_SECONDS:$idle},
+      entrypoint:["/bin/bash","-c",$startup],cmd:[]} +
+      (if $regions == "" then {} else {dataCenterIds:($regions | split(","))} end)'
+}
+
+# `<id> - <hourly|-> USD`. v2 answers a flavor it cannot place with HTTP 400 or
+# 403, which rented_http returns as 3. The create answer carries no ssh
+# endpoint yet: runpod_endpoint reads it once the pod runs.
+runpod_create() {
+  local pod id hourly
+  pod=$(RENTED_HTTP_UNAVAILABLE=runpod runpod_api POST /pods "$1") || return
+  id=$(jq -er '.id | strings' <<<"$pod" 2>/dev/null) || { echo 'devbox runpod: the create answer named no pod id' >&2; return 1; }
+  hourly=$(jq -r '.cost // empty | numbers' <<<"$pod" 2>/dev/null) || hourly=""
+  printf '%s - %s USD\n' "$id" "${hourly:--}"
+}
+
+# One pod by id, or `null` when RunPod has none. v2 may still answer for a
+# deleted pod, with the status TERMINATED, and a cleanup that read that as a
+# live pod would never record the deletion it asked for.
+runpod_get() {
+  local pod
+  rented_id_ok "$1" || { echo "devbox runpod: '$1' is not a RunPod pod id" >&2; return 1; }
+  pod=$(runpod_api GET "/pods/$1") || return 1
+  jq -c 'if type == "object" and .status == "TERMINATED" then null else . end' <<<"$pod"
+}
+
+# EXITED is a pod whose container stopped: no sshd answers there, and the
+# runtime's watcher is gone with it. Any other status may still come up.
+runpod_state() {
+  case "$(jq -r '.status // .desiredStatus // empty' <<<"$1")" in
+    RUNNING) echo running ;;
+    EXITED) echo other ;;
+    *) echo starting ;;
+  esac
+}
+
+# `<host> <port>` of the pod's direct sshd, or nothing yet. v2 names the direct
+# endpoint of the pod's 22/tcp mapping in .ssh.direct, and the runtime's port
+# list carries the same mapping. The proxy endpoint carries an interactive
+# shell only, and rsync needs the direct one.
+runpod_endpoint() {
+  jq -r '(.ssh.direct? // null | select(.host and .port) | [.host, (.port | tostring)])
+    // ([.runtime.ports[]? | select(.private == 22 and .ip and .public)][0] | select(.) | [.ip, (.public | tostring)])
+    | join(" ")' <<<"$1" 2>/dev/null || true
+}
+
+# The pod JSON $1 is this rental's ($2) and a CPU pod. v2 names the flavor in
+# .cpu.id and gives a GPU pod no .cpu at all.
+runpod_owned() {
+  jq -e --arg name "$2" '.name == $name and ((.cpu.id? // "") | test("^cpu[0-9]+[cgm]$"))' <<<"$1" >/dev/null
+}
+
+# The pod id of a record whose create answer was lost, found by its exact name
+# among the live pods. Prints nothing when no such pod exists.
+runpod_find() {
+  local all found
+  all=$(RENTED_HTTP_WHO="devbox runpod" RENTED_HTTP_DIR="$RENTED_DIR" runpod_list_pods "$RUNPOD_KEY") || return 1
+  found=$(jq -c --arg name "$1" '[.[] | select(.name == $name and .status != "TERMINATED")]' <<<"$all") || return 1
+  [ "$(jq length <<<"$found")" -le 1 ] || { echo 'devbox runpod: two pods carry this rental name; nothing deleted' >&2; return 1; }
+  jq -r '.[0].id // empty' <<<"$found"
+}
+
+runpod_delete() {
+  rented_id_ok "$1" || { echo "devbox runpod: '$1' is not a RunPod pod id" >&2; return 1; }
+  runpod_api DELETE "/pods/$1"
+}
+
+runpod_list_rentals() {
+  RENTED_HTTP_WHO="devbox runpod" RENTED_HTTP_DIR="$RENTED_DIR" runpod_list_pods "$RUNPOD_KEY"
+}

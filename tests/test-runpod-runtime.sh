@@ -86,4 +86,11 @@ assert_eq 200 "$(cat "$RPR_STATE/idle-since")" 'failed commands also reset the i
 NOW=250
 assert_ok 'successful activity completes normally' rented_activity true
 assert_eq 250 "$(cat "$RPR_STATE/idle-since")" 'successful commands reset the idle clock on exit'
+
+# The pod runs the release's workspace image, which holds rsync, curl, jq, procps
+# and the dev user, and removes openssh-server on purpose.
+boot="$(declare -f rpr_boot)"
+assert_eq 'apt-get update && apt-get install -y --no-install-recommends openssh-server' \
+  "$(grep -o "apt-get update && apt-get install[^']*" <<<"$boot")" 'the boot installs openssh-server and nothing the image holds'
+assert_fail 'and creates no dev user' grep -q useradd <<<"$boot"
 printf '%d %d\n' "$TESTS_RUN" "$TESTS_FAILED"

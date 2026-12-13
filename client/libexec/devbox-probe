@@ -122,7 +122,9 @@ declare -a failed_steps=()
 [ -z "$steps_out" ] || mapfile -t failed_steps <<<"$steps_out"
 declare -A failed_files=()
 for step in "${failed_steps[@]+"${failed_steps[@]}"}"; do
-  failed_files[$step]="$(cd -- "$steps_root" && bash "$_here/devbox-result" --failed-files "$step")"
+  # The probe runs failed files only. devbox result adds the unfinished files
+  # after them, each with the suffix ` (unfinished)`, which names no path.
+  failed_files[$step]="$(cd -- "$steps_root" && bash "$_here/devbox-result" --failed-files "$step" | sed '/ (unfinished)$/d')"
 done
 
 # The record mode runs the named files only. A file is known when the record

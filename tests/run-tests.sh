@@ -21,7 +21,7 @@ set -uo pipefail
 # fixture assertions into real provisioning. The client reads its targets from .devbox.env
 # alone and unsets every key of that file first, so these are unset for the suite's own
 # scripts and stubs, which read the environment.
-unset DEVBOX_BACKEND DEVBOX_TARGET DEVBOX_TARGETS DEVBOX_RENT DEVBOX_GATE_PASSWORD RUNPOD_KEY HCLOUD_TOKEN
+unset DEVBOX_BACKEND DEVBOX_TARGET DEVBOX_TARGETS DEVBOX_RENT DEVBOX_GATE_PASSWORD RUNPOD_KEY HCLOUD_TOKEN DIGITALOCEAN_TOKEN
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit
 
 # A hung test file used to block the gate forever, because the runner waited on
@@ -36,13 +36,40 @@ if ! command -v timeout >/dev/null 2>&1; then
   have_timeout=0
 fi
 
+# `--shard <i>/<n>` runs every n-th file of the sorted list, starting at the i-th, so the n
+# shards together run each file once. The hosted CI runner took over 20 minutes for the whole
+# suite and was cancelled at its job limit with 108 of 123 files done (2026-12-12), so CI runs
+# the shards as parallel jobs. With no option, every file runs, as AGENTS.md says.
+shard=1
+shards=1
+case "${1-}" in
+  "") ;;
+  --shard)
+    if [[ "${2-}" =~ ^([0-9]+)/([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" -ge 1 ] \
+      && [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[2]}" ] && [ $# -eq 2 ]; then
+      shard=$((10#${BASH_REMATCH[1]}))
+      shards=$((10#${BASH_REMATCH[2]}))
+    else
+      echo "run-tests.sh: --shard takes <i>/<n> with 1 <= i <= n, not '${2-}'" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "run-tests.sh: unknown argument '$1'; the only option is --shard <i>/<n>" >&2
+    exit 2
+    ;;
+esac
+
 total_run=0
 total_failed=0
 files=0
 broken=0
+index=0
 
 for t in test-*.sh; do
   [ -e "$t" ] || continue
+  index=$((index + 1))
+  [ $(((index - 1) % shards)) -eq $((shard - 1)) ] || continue
   files=$((files + 1))
   printf '\n== %s ==\n' "$t"
 
@@ -94,7 +121,12 @@ if [ "$files" -eq 0 ]; then
   echo "no test files found" >&2
   exit 1
 fi
-printf '%d assertions, %d failed, %d files\n' "$total_run" "$total_failed" "$files"
+if [ "$shards" -gt 1 ]; then
+  printf '%d assertions, %d failed, %d files (shard %d/%d of %d files)\n' \
+    "$total_run" "$total_failed" "$files" "$shard" "$shards" "$index"
+else
+  printf '%d assertions, %d failed, %d files\n' "$total_run" "$total_failed" "$files"
+fi
 if [ "$broken" -gt 0 ]; then
   printf '%d test file(s) reported no usable result; see the FAIL lines above\n' "$broken" >&2
 fi

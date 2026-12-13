@@ -33,8 +33,9 @@ DEVBOX_PROBE_ANSWER_SECONDS="${DEVBOX_PROBE_ANSWER_SECONDS:-25}"
 # The chosen target, set by devbox_target_use.
 TARGET=""
 TARGET_ADDR=""
-# A target that is not in .devbox.env: the rented Hetzner server, which
-# devbox-hetzner adds by name once it answers. Its address is in
+# A target that is not in .devbox.env: a rented VM, a Hetzner server or a
+# DigitalOcean droplet, which the rented-target core (rented_use in
+# devbox-rented) adds by its provider's name once it answers. Its address is in
 # DEVBOX_TARGET_<NAME> like a deployed one's; these hold the known_hosts file with
 # the key the client made for it, and its own gate password. Their names do not
 # start with DEVBOX_TARGET_: devbox_env_load unsets every variable with that
@@ -49,7 +50,7 @@ declare -gA TARGET_PIN_ORIGIN=()
 # transport's own message, when its address is not an address.
 #
 # The pin is DEVBOX_TARGET_<NAME>_HOSTKEY, which the parser checked for a
-# deployed target and devbox-hetzner sets for the server it made.
+# deployed target and rented_use sets for the VM it made.
 devbox_target_use() {
   local name="$1" var pin
   var="DEVBOX_TARGET_${name^^}"

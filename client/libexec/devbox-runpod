@@ -1,103 +1,35 @@
 #!/bin/bash
-# Sourced by verify after its local validation. The provider owns only a temporary CPU pod;
-# the project's config still owns provision, setup, requirements and the gate.
+# Sourced by verify after its local validation. The pod is the workspace: the
+# rented-target core (devbox-rented) and the RunPod adapter
+# (devbox-provider-runpod) own its record, name, create, reuse, status and
+# confirmed delete; this file holds the core's pod steps and owns the run on
+# the pod: the sync, the provision, the setup, the steps and the results. The
+# project's config still owns provision, setup, requirements and the gate.
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   exec bash "$(dirname "$(readlink -f "$0")")/devbox-verify" --runpod-action "$@"
 fi
 
-# The HTTP request, the record write and the rental name are devbox-rented's,
-# because devbox-hetzner applies the same rules.
 # shellcheck source=client/libexec/devbox-rented
-declare -F rented_http >/dev/null || source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/devbox-rented"
+declare -F rented_select >/dev/null || source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/devbox-rented"
 
-runpod_api() {
-  local method="$1" path="$2" body="${3:-}"
-  RENTED_HTTP_WHO="devbox runpod" RENTED_HTTP_DIR="$RP_STATE" rented_http "$RUNPOD_KEY" "$method" "$RENTED_RUNPOD_API$path" "$path" "$body"
-}
-
-# One pod by id, or `null` when RunPod has none. v2 may still answer for a
-# deleted pod, with the status TERMINATED, and a cleanup that read that as a
-# live pod would never record the deletion it asked for.
-runpod_pod() {
-  local pod
-  pod=$(runpod_api GET "/pods/$1") || return 1
-  jq -c 'if type == "object" and .status == "TERMINATED" then null else . end' <<<"$pod"
-}
-
-# The live pods named $1, as one JSON array, read from every page of the list.
-runpod_pods_named() {
-  local all
-  all=$(RENTED_HTTP_WHO="devbox runpod" RENTED_HTTP_DIR="$RP_STATE" runpod_list_pods "$RUNPOD_KEY") || return 1
-  jq -c --arg name "$1" '[.[] | select(.name == $name and .status != "TERMINATED")]' <<<"$all"
-}
-
-# The pod JSON $1 is this rental's ($2) and a CPU pod. v2 names the flavor in
-# .cpu.id and gives a GPU pod no .cpu at all.
-runpod_owned() {
-  jq -e --arg name "$2" '.name == $name and ((.cpu.id? // "") | test("^cpu[0-9]+[cgm]$"))' <<<"$1" >/dev/null
-}
-
-runpod_save() { rented_save "$RP_STATE/pod.json" "$@"; }
-
-runpod_name() { rented_name devbox-cpu 16; }
-
-runpod_down() (
-  # A deadline and a Ctrl-C can arrive together. Serialize deletion, then re-read ownership.
-  flock -w 60 8 || return 1
-  [ -f "$RP_STATE/pod.json" ] || return 0
-  local name id pod found terminated
-  terminated=$(jq -er 'if type == "object" and (.terminated == null or (.terminated | type) == "boolean") then (.terminated // false | tostring) else error("invalid rental record") end' "$RP_STATE/pod.json") || return 1
-  [ "$terminated" = false ] || return 0
-  name=$(jq -r '.name' "$RP_STATE/pod.json")
-  runpod_owner_name "$name" || { echo 'devbox runpod: invalid rental owner' >&2; return 1; }
-  id=$(jq -r '.id // empty' "$RP_STATE/pod.json")
-  if [ -z "$id" ]; then
-    found=$(runpod_pods_named "$name") || return 1
-    [ "$(jq length <<<"$found")" -le 1 ] || { echo 'devbox runpod: ambiguous rental recovery' >&2; return 1; }
-    id=$(jq -r '.[0].id // empty' <<<"$found")
-    # A lost create response is not proof that creation failed. The pod carries its own
-    # watcher; keep recovery material while an eventually visible create can still appear.
-    if [ -z "$id" ] && [ "$(jq -r '.createUncertain // false' "$RP_STATE/pod.json")" = true ] &&
-       [ "$(date +%s)" -lt "$(jq -r '(.createdAt // now) + 600 | floor' "$RP_STATE/pod.json")" ]; then
-      echo 'devbox runpod: creation outcome unknown; retry runpod down to confirm recovery' >&2
-      return 1
-    fi
-  fi
-  if [ -n "$id" ]; then
-    [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] || return 1
-    pod=$(runpod_pod "$id") || return 1
-    if [ "$pod" != null ]; then
-      runpod_owned "$pod" "$name" || {
-        echo 'devbox runpod: rental ownership or CPU check failed; nothing deleted' >&2; return 1;
-      }
-      runpod_api DELETE "/pods/$id" >/dev/null || return 1
-      [ "$(runpod_pod "$id")" = null ] || { echo 'devbox runpod: deletion not yet confirmed' >&2; return 1; }
-    fi
-  fi
-  # jq owns $id; shell expansion would change the JSON program.
-  # shellcheck disable=SC2016
-  runpod_save --arg id "$id" '.id = $id | .terminated = true'
-  rm -f "$RP_STATE/key" "$RP_STATE/key.pub" "$RP_STATE/request.json"
-  echo "==> RunPod deleted: ${id:-no pod created}"
-) 8>"$RP_STATE/delete.lock"
-
+# Wait until the pod's sshd takes this rental's key, within the ready time.
+# Returns 74 for a pod that is gone before that: a pod this run created deleted
+# itself because its start command could not install sshd, and a reused pod
+# deleted itself after its idle time. Either way nothing would ever answer.
 runpod_connection() {
-  local pod endpoint host port deadline
-  deadline=$((SECONDS + 600))
-  while [ "$SECONDS" -lt "$deadline" ]; do
-    pod=$(runpod_pod "$(jq -r .id "$RP_STATE/pod.json")") || return 1
-    [ "$pod" != null ] || { echo 'devbox runpod: pod is gone' >&2; return 1; }
-    # v2 names the direct sshd endpoint of the pod's 22/tcp mapping in .ssh.direct,
-    # and the runtime's port list carries the same mapping. The proxy endpoint
-    # carries an interactive shell only, and rsync needs the direct one.
-    endpoint=$(jq -r '(.ssh.direct? // null | select(.host and .port) | [.host, .port])
-      // ([.runtime.ports[]? | select(.private == 22 and .ip and .public)][0] | select(.) | [.ip, .public])
-      | @tsv' <<<"$pod" 2>/dev/null || true)
+  local pod endpoint host port deadline id
+  id=$(jq -r '.id | tostring' "$RENTED_RECORD")
+  deadline=$((SECONDS + RENTED_READY))
+  while :; do
+    pod=$(runpod_get "$id") || return 1
+    [ "$pod" != null ] || return 74
+    endpoint=$(runpod_endpoint "$pod")
     if [ -n "$endpoint" ]; then
       read -r host port <<<"$endpoint"
       # The host goes into an ssh config line.
-      [[ "$host" =~ ^[A-Za-z0-9.-]{1,253}$ && "$port" =~ ^[0-9]{1,5}$ ]] || return 1
+      [[ "$host" =~ ^[A-Za-z0-9.-]{1,253}$ && "$port" =~ ^[0-9]{1,5}$ ]] || {
+        echo "devbox runpod: RunPod gave '$host' '$port' as the ssh endpoint of pod $id" >&2; return 1; }
       cat > "$RP_STATE/ssh_config" <<EOF
 Host devbox-runpod
   HostName $host
@@ -113,69 +45,103 @@ Host devbox-runpod
   StrictHostKeyChecking accept-new
 EOF
       SSH=(ssh -F "$RP_STATE/ssh_config" devbox-runpod)
-      if "${SSH[@]}" true 2>/dev/null; then return 0; fi
+      if "${SSH[@]}" true </dev/null 2>/dev/null; then return 0; fi
     fi
-    sleep 10
+    [ "$SECONDS" -lt "$deadline" ] || break
+    sleep "$RENTED_POLL"
   done
-  echo 'devbox runpod: SSH did not become ready within ten minutes' >&2
-  return 1
+  echo "devbox runpod: the ssh of RunPod pod $id did not answer within ${RENTED_READY}s" >&2
+  return 3
 }
 
 runpod_health() {
-  local remote
-  remote=$("${SSH[@]}" 'bash /opt/devbox/runpod-runtime status') || return 1
-  jq -e --arg id "$(jq -r .id "$RP_STATE/pod.json")" --arg name "$(jq -r .name "$RP_STATE/pod.json")" \
+  local remote rc=0
+  remote=$("${SSH[@]}" 'bash /opt/devbox/runpod-runtime status' </dev/null) || rc=$?
+  # The runtime answers 75 while the pod deletes itself after its idle time.
+  # Read as a failed check, it failed a gate that reused the pod in that
+  # window; the core waits that pod out and rents another, as for a VM.
+  [ "$rc" -ne 75 ] || return 75
+  [ "$rc" -eq 0 ] || return 1
+  jq -e --arg id "$(jq -r .id "$RENTED_RECORD")" --arg name "$(jq -r .name "$RENTED_RECORD")" \
     '.id == $id and .name == $name and .watchdog == true' <<<"$remote" >/dev/null || {
       echo 'devbox runpod: pod identity or idle watchdog check failed' >&2; return 1;
     }
 }
 
-runpod_up() {
-  local name pod price startup flavor rc
-  name=$(runpod_name) || return 1
+# The start command, into $1. It replaces the image's CMD, so it writes the
+# runtime and the idle clock and execs the runtime's boot, which installs sshd,
+# writes the root key and supervises sshd and the idle watcher. The runtime
+# sources devbox-rented-idle from its own directory, so both land in
+# /opt/devbox.
+runpod_startup() {
+  local bin="$RP_CLIENT/../../server/bin"
+  {
+    printf '%s\n' 'set -eu' 'mkdir -p /opt/devbox' "cat > /opt/devbox/devbox-rented-idle <<'DEVBOX_RENTED_IDLE'"
+    cat "$bin/devbox-rented-idle"
+    printf '%s\n' 'DEVBOX_RENTED_IDLE' "cat > /opt/devbox/runpod-runtime <<'DEVBOX_RUNTIME_SCRIPT'"
+    cat "$bin/devbox-runpod-runtime"
+    printf '%s\n' 'DEVBOX_RUNTIME_SCRIPT' 'exec bash /opt/devbox/runpod-runtime boot'
+  } >"$1"
+}
+
+# The pod steps of the core's create, rented_up. A shape whose container disk
+# cannot hold the release image is refused with the vCPU count that would.
+rented_unfit_pod() {
+  local need cpus
+  # The core's need, rounded up to the whole GB a create asks for.
+  need=$(jq -n --argjson need "$1" '$need | ceil') || return 1
+  for cpus in 4 8 16 32; do [ $((cpus * RUNPOD_DISK_PER_VCPU)) -lt "$need" ] || break; done
+  echo "devbox runpod: no CPU flavor of $DEVBOX_RUNPOD_CPUS vCPUs gives the $need GB container disk that the ${RENTED_IMAGE_GB} GB release image and its $(rented_disk_margin pod) GB margin need ($2); set DEVBOX_RUNPOD_CPUS to $cpus or more; nothing was rented" >&2
+}
+
+# The pod's root key and its start command. The record names the release the
+# pod runs, so a later run tells a pod of another release apart.
+rented_prepare_pod() {
+  local disk
   # Authenticate before allocation, so an invalid key cannot leave an uncertain create.
   runpod_api GET '/pods?limit=1' >/dev/null || return 1
-  rm -f "$RP_STATE/key" "$RP_STATE/key.pub" "$RP_STATE/known_hosts"
-  ssh-keygen -q -t ed25519 -N '' -f "$RP_STATE/key" || return 1
-  jq -n --arg name "$name" --argjson createdAt "$(date +%s)" --argjson cpus "$DEVBOX_RUNPOD_CPUS" \
-    --argjson idleSeconds "$DEVBOX_RUNPOD_IDLE_SECONDS" \
-    '{name:$name,createdAt:$createdAt,cpus:$cpus,idleSeconds:$idleSeconds,watchdog:"pod",createUncertain:true}' > "$RP_STATE/pod.json" || return 1
-  # The runtime sources devbox-rented-idle from its own directory, so both land in
-  # /opt/devbox.
-  printf -v startup '%s\n' 'set -eu' 'mkdir -p /opt/devbox' \
-    "cat > /opt/devbox/devbox-rented-idle <<'DEVBOX_RENTED_IDLE'" \
-    "$(cat "$RP_CLIENT/../../server/bin/devbox-rented-idle")" 'DEVBOX_RENTED_IDLE' \
-    "cat > /opt/devbox/runpod-runtime <<'DEVBOX_RUNTIME_SCRIPT'" \
-    "$(cat "$RP_CLIENT/../../server/bin/devbox-runpod-runtime")" 'DEVBOX_RUNTIME_SCRIPT' \
-    'exec bash /opt/devbox/runpod-runtime boot'
-  # v2 places one CPU flavor per create and does not fall back, so the order of
-  # this list is the preference v1 took as cpuFlavorIds. A 400 or 403 creates no
-  # pod, and the next flavor is tried.
-  for flavor in cpu5g cpu3g cpu5c cpu3c cpu5m cpu3m; do
-    jq -n --arg name "$name" --arg image "$DEVBOX_RUNPOD_IMAGE" --arg startup "$startup" \
-      --rawfile key "$RP_STATE/key.pub" --arg idle "$DEVBOX_RUNPOD_IDLE_SECONDS" --arg flavor "$flavor" \
-      --argjson cpus "$DEVBOX_RUNPOD_CPUS" --arg regions "${DEVBOX_RUNPOD_REGIONS:-}" \
-      '{name:$name,cloud:"SECURE",image:$image,cpu:{id:$flavor,vcpuCount:$cpus},
-        disk:100,ports:["22/tcp"],
-        env:{PUBLIC_KEY:$key,DEVBOX_RUNPOD_OWNER:$name,DEVBOX_RUNPOD_IDLE_SECONDS:$idle},
-        entrypoint:["/bin/bash","-c",$startup],cmd:[]} +
-        (if $regions == "" then {} else {dataCenterIds:($regions | split(","))} end)' > "$RP_STATE/request.json" || return 1
-    rc=0
-    pod=$(RENTED_HTTP_UNAVAILABLE=runpod runpod_api POST /pods "$RP_STATE/request.json") || rc=$?
-    [ "$rc" -eq 3 ] || break
-  done
-  [ "$rc" -ne 3 ] || { echo 'devbox runpod: RunPod placed none of the CPU flavors cpu5g, cpu3g, cpu5c, cpu3c, cpu5m and cpu3m (HTTP 400 or 403 for each)' >&2; return 1; }
-  [ "$rc" -eq 0 ] || return 1
-  jq -e '.id | strings | test("^[A-Za-z0-9_-]+$")' <<<"$pod" >/dev/null || return 1
-  # jq owns $pod; shell expansion would change the JSON program.
-  # shellcheck disable=SC2016
-  runpod_save --argjson pod "$pod" '.id=$pod.id | .hourly=$pod.cost | .createUncertain=false' || return 1
-  price=$(jq -r '.hourly' "$RP_STATE/pod.json")
-  jq -en --argjson price "$price" --argjson limit "$DEVBOX_RUNPOD_MAX_HOURLY" '$price > 0 and $price <= $limit' >/dev/null || {
-    echo 'devbox runpod: hourly price is unknown or exceeds the configured limit' >&2; return 1;
-  }
-  echo "==> RunPod $(jq -r .id "$RP_STATE/pod.json"): $DEVBOX_RUNPOD_CPUS vCPU, \$$price/hour"
-  runpod_connection && runpod_health
+  rm -f "$RP_STATE/key" "$RP_STATE/key.pub" "$RP_STATE/known_hosts" "$RP_STATE/ssh_config"
+  ssh-keygen -q -t ed25519 -N '' -C devbox-runpod -f "$RP_STATE/key" || return 1
+  RENTED_PAYLOAD="$RP_STATE/startup"
+  runpod_startup "$RENTED_PAYLOAD" || return 1
+  disk=$(runpod_disk "$2") || return 1
+  RENTED_FIELDS=$(jq -nc --argjson cpus "$DEVBOX_RUNPOD_CPUS" --argjson disk "$disk" \
+    '{cpus:$cpus,watchdog:"pod",disk:$disk,deleted:false,terminated:false}')
+}
+
+rented_made_pod() {
+  echo "==> RunPod $1: $DEVBOX_RUNPOD_CPUS vCPU $2, $(jq -r .disk "$RENTED_RECORD") GB disk, \$$3/hour, workspace image of devbox ${RENTED_RELEASE%% *}"
+}
+
+# The pod steps of the core's reuse, rented_ready.
+#
+# A recorded pod is replaced when it runs another release or has stopped. A pod
+# an older client made runs the project's own image, and one of another release
+# runs that release's tools: a gate there would pass or fail on tools this
+# client's deployed targets do not carry. An EXITED pod answers no ssh, and its
+# idle watcher is gone with it. A pod an older client made with no pod-side
+# idle watcher is refused, because only the developer's `down` stops its bill.
+rented_stale_pod() {
+  [ "$(jq -r '.watchdog // empty' "$RENTED_RECORD")" = pod ] || {
+    echo 'devbox runpod: this older rental needs devbox runpod down before using pod-side idle cleanup' >&2; return 2; }
+  if [ "$(jq -r '.release // empty' "$RENTED_RECORD")" != "$RENTED_RELEASE" ]; then
+    echo "RunPod pod $1 does not run the workspace image of devbox ${RENTED_RELEASE%% *}; deleting it and creating another"
+  elif [ "$2" = other ]; then
+    echo "RunPod pod $1 has stopped; deleting it and creating another"
+  fi
+}
+
+# A pod is reached over root ssh, never through the gate transport, and its
+# wait writes the ssh config once RunPod names the endpoint, so nothing comes
+# before it.
+rented_attach_pod() { :; }
+
+# The pod's wait: its sshd takes this rental's key, and its runtime answers as
+# this rental with its idle watchdog.
+rented_wait_pod() { runpod_connection && runpod_health; }
+
+rented_lost_pod() {
+  echo "devbox runpod: RunPod pod $1 was deleted before its ssh answered: the start command failed on the pod, which deletes itself when it cannot install sshd; nothing ran" >&2
 }
 
 runpod_ssh() {
@@ -209,7 +175,7 @@ runpod_requires() {
   case "$rc" in 1|2) ;; *) return "$rc" ;; esac
   {
     echo "devbox verify: refusing to run $DEVBOX_PROJECT's gate on runpod: the pod does not satisfy the DEVBOX_REQUIRES in $DEVBOX_CONFIG."
-    echo "devbox verify: the fix is in the PROJECT: name an image that carries it in DEVBOX_RUNPOD_IMAGE, or install it in DEVBOX_PROVISION."
+    echo "devbox verify: the fix is in the PROJECT: install it in DEVBOX_PROVISION, which runs as root on the pod before the gate."
   } >&2
   OWN_EXIT=1
   return 6
@@ -219,7 +185,7 @@ runpod_execute() {
   local tokens entry name value logdir remote_results pg_provision='' status=0
   # Where devbox-runpod-postgres writes the URL that run.sh exports, readable by dev only.
   local dsn_file=/home/dev/.devbox-dsn
-  tokens=$(jq -r .cpus "$RP_STATE/pod.json")
+  tokens=$(jq -r .cpus "$RENTED_RECORD")
   tokens=$((tokens - 1))
   # A pod is this checkout's alone, so with no DEVBOX_WANT_TOKENS (WANT_AUTO,
   # devbox-verify) the gate takes every CPU but the one the pod keeps. The
@@ -278,7 +244,7 @@ EOF
   logdir="$ROOT/.build/devbox/runpod/$(date -u +%Y%m%dT%H%M%S)-$$"
   remote_results="/workspace/results/$(basename "$logdir")"
   mkdir -p "$logdir"
-  cp "$RP_STATE/pod.json" "$logdir/rental.json"
+  cp "$RENTED_RECORD" "$logdir/rental.json"
   git rev-parse HEAD > "$logdir/commit"
   git diff --binary HEAD > "$logdir/changes.patch"
   entry=devbox_verify
@@ -375,11 +341,25 @@ runpod_finish() {
   # `devbox status` itself, and the checkout's gate marker and the plan's files.
   devbox_runfile_remove
   ! declare -F steps_exit >/dev/null || steps_exit
-  if [ "$RP_CLEANUP" = 1 ]; then
-    runpod_down || { echo 'devbox runpod: cleanup unconfirmed; retry runpod down' >&2; [ "$status" -ne 0 ] || status=1; }
-  fi
+  # The core's cleanup deletes a pod this run created and never saw ready. A
+  # delete it could not confirm fails a run that would otherwise pass, because
+  # the pod may still bill.
+  rented_cleanup || [ "$status" -ne 0 ] || status=1
   # This trap replaces devbox-verify's, so it applies the strict map itself.
   exit "$(devbox_exit_code "$status")"
+}
+
+# A gate that needs a broker cannot run on a pod: the release image carries no
+# rabbitmq, and a pod cannot run one in a container because it has no Docker
+# daemon. Refused before the pod is rented, with the exit code of an unmet
+# DEVBOX_REQUIRES, because a pod that cannot take the gate still bills.
+runpod_services_refusal() {
+  case " ${DEVBOX_SERVICES:-} " in *" rabbitmq "*) ;; *) return 0 ;; esac
+  {
+    echo "devbox verify: refusing to run ${DEVBOX_PROJECT:-this project}'s gate on runpod: DEVBOX_SERVICES in ${DEVBOX_CONFIG:-.devbox/config.env} names rabbitmq, and no broker exists on a RunPod pod."
+    echo "devbox verify: run this gate on a deployed target, hetzner or digitalocean; nothing was rented."
+  } >&2
+  return 6
 }
 
 # Every refusal below sets OWN_EXIT=1 before its `return`. This body runs at
@@ -390,56 +370,40 @@ runpod_finish() {
 # devbox-verify's; its strict map reads it.
 # shellcheck disable=SC2034
 runpod_main() {
-  local tool name id pod status
+  local name status
   RP_CLIENT="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
-  for tool in jq curl ssh ssh-keygen rsync flock; do
-    command -v "$tool" >/dev/null || { echo "devbox runpod: install $tool" >&2; OWN_EXIT=1; return 2; }
-  done
-  RP_STATE="$(git rev-parse --path-format=absolute --git-dir)/devbox-runpod"
-  umask 077
-  mkdir -p "$RP_STATE"
   case "$RUNPOD_ACTION" in
     ''|up|down|status) ;;
     *) echo 'devbox runpod: use up, status or down' >&2; OWN_EXIT=1; return 2 ;;
   esac
-  if [ -z "${RUNPOD_KEY:-}" ] || [[ "$RUNPOD_KEY" == *$'\n'* || "$RUNPOD_KEY" == *$'\r'* ]]; then
-    echo 'devbox runpod: set a nonempty RUNPOD_KEY in .devbox.env' >&2; OWN_EXIT=1; return 2;
+  if [ "$RUNPOD_ACTION" != down ] && [ "$RUNPOD_ACTION" != status ]; then
+    runpod_services_refusal || { status=$?; OWN_EXIT=1; return "$status"; }
   fi
+  umask 077
   case "$RUNPOD_ACTION" in
-    down) runpod_down; return $? ;;
-    status)
-      [ -f "$RP_STATE/pod.json" ] || { echo 'devbox runpod: no rental'; return 0; }
-      id=$(jq -r '.id // empty' "$RP_STATE/pod.json")
-      if [ -n "$id" ]; then
-        [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] || { OWN_EXIT=1; return 2; }
-        pod=$(runpod_pod "$id") || { OWN_EXIT=1; return 1; }
-        if [ "$pod" = null ]; then runpod_down || { OWN_EXIT=1; return 1; }; fi
-      fi
-      jq . "$RP_STATE/pod.json"; return 0 ;;
+    down|status)
+      rented_action runpod "$RUNPOD_ACTION" || { status=$?; OWN_EXIT=1; return "$status"; }
+      return 0 ;;
   esac
+  rented_setup runpod || { status=$?; OWN_EXIT=1; return "$status"; }
+  RP_STATE="$RENTED_DIR"
   exec 9>"$RP_STATE/run.lock"
   flock -n 9 || { echo 'devbox runpod: another run owns this checkout' >&2; OWN_EXIT=1; return 4; }
-  : "${DEVBOX_RUNPOD_CPUS:=16}" "${DEVBOX_RUNPOD_IDLE_SECONDS:=7200}" "${DEVBOX_RUNPOD_MAX_HOURLY:=1}"
-  [ -n "${DEVBOX_RUNPOD_IMAGE:-}" ] || { echo 'devbox runpod: set DEVBOX_RUNPOD_IMAGE in .devbox/config.env or .devbox.env' >&2; OWN_EXIT=1; return 2; }
+  # A client run from a devbox checkout names no release image, which the pod
+  # starts from, so it refuses before any API call, as a rented VM does.
+  rented_release || { status=$?; OWN_EXIT=1; return "$status"; }
+  command -v rsync >/dev/null || { echo 'devbox runpod: install rsync' >&2; OWN_EXIT=1; return 2; }
   for name in devbox-runpod-runtime devbox-rented-idle; do
     [ -r "$RP_CLIENT/../../server/bin/$name" ] || { echo "devbox runpod: the pod runtime file $name is missing; reinstall devbox" >&2; OWN_EXIT=1; return 2; }
   done
-  case "$DEVBOX_RUNPOD_CPUS" in 4|8|16|32) ;; *) echo 'devbox runpod: use 4, 8, 16 or 32 CPUs' >&2; OWN_EXIT=1; return 2 ;; esac
   if [ "$DEVBOX_MIN_TOKENS" -lt 1 ] || [ "$DEVBOX_WANT_TOKENS" -lt "$DEVBOX_MIN_TOKENS" ] || [ "$((DEVBOX_RUNPOD_CPUS - 1))" -lt "$DEVBOX_MIN_TOKENS" ]; then
     echo 'devbox runpod: CPU shape cannot satisfy the profile token budget' >&2; OWN_EXIT=1; return 2
   fi
-  require_uint DEVBOX_RUNPOD_IDLE_SECONDS "$DEVBOX_RUNPOD_IDLE_SECONDS" configuration
-  if ! [[ "$DEVBOX_RUNPOD_IDLE_SECONDS" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$DEVBOX_RUNPOD_IDLE_SECONDS" -gt 28800 ]; then
-    echo 'devbox runpod: DEVBOX_RUNPOD_IDLE_SECONDS must be between 1 and 28800' >&2; OWN_EXIT=1; return 2;
-  fi
-  [ -z "${DEVBOX_RUNPOD_SECONDS:-}" ] || { echo 'devbox runpod: replace DEVBOX_RUNPOD_SECONDS with DEVBOX_RUNPOD_IDLE_SECONDS' >&2; OWN_EXIT=1; return 2; }
-  [[ "$DEVBOX_RUNPOD_MAX_HOURLY" =~ ^[0-9]+([.][0-9]+)?$ ]] || { OWN_EXIT=1; return 2; }
-  jq -en --argjson n "$DEVBOX_RUNPOD_MAX_HOURLY" '$n > 0 and $n <= 5' >/dev/null || { OWN_EXIT=1; return 2; }
   for name in ${DEVBOX_FORWARD_ENV:-}; do
     devbox_forward_name "$name" || continue
     case "${!name:-}" in *$'\n'*) echo "devbox runpod: refusing newline in $name" >&2; OWN_EXIT=1; return 2 ;; esac
   done
-  RP_CLEANUP=0
+  RENTED_CLEANUP=0
   trap runpod_finish EXIT
   trap 'exit 130' INT
   # A verify gate keeps devbox-verify's TERM trap, which tells a newer gate's
@@ -449,35 +413,7 @@ runpod_main() {
   else
     trap 'exit 143' TERM
   fi
-  if [ -f "$RP_STATE/pod.json" ] && [ "$(jq -r '.terminated // false' "$RP_STATE/pod.json")" = false ]; then
-    id=$(jq -r '.id // empty' "$RP_STATE/pod.json")
-    if [ -z "$id" ]; then
-      name=$(jq -r .name "$RP_STATE/pod.json")
-      runpod_owner_name "$name" || { OWN_EXIT=1; return 2; }
-      pod=$(runpod_pods_named "$name") || { OWN_EXIT=1; return 1; }
-      [ "$(jq length <<<"$pod")" = 1 ] || { echo 'devbox runpod: unresolved create; run runpod down before renting again' >&2; OWN_EXIT=1; return 2; }
-      id=$(jq -r '.[0].id' <<<"$pod")
-      # jq owns $id; it must not expand in the shell.
-      # shellcheck disable=SC2016
-      runpod_save --arg id "$id" '.id=$id | .createUncertain=false'
-    fi
-    [[ "$id" =~ ^[A-Za-z0-9_-]+$ ]] || { OWN_EXIT=1; return 2; }
-    pod=$(runpod_pod "$id") || { OWN_EXIT=1; return 1; }
-    if [ "$pod" = null ]; then
-      runpod_down || { OWN_EXIT=1; return 1; }
-    else
-      runpod_owned "$pod" "$(jq -r .name "$RP_STATE/pod.json")" || { OWN_EXIT=1; return 2; }
-      [ "$(jq -r '.watchdog // empty' "$RP_STATE/pod.json")" = pod ] || {
-        echo 'devbox runpod: this older rental needs runpod down before using pod-side idle cleanup' >&2; OWN_EXIT=1; return 2;
-      }
-      if ! { runpod_connection && runpod_health; }; then OWN_EXIT=1; return 1; fi
-    fi
-  fi
-  if [ ! -f "$RP_STATE/pod.json" ] || [ "$(jq -r '.terminated // false' "$RP_STATE/pod.json")" = true ]; then
-    RP_CLEANUP=1
-    runpod_up || { status=$?; OWN_EXIT=1; return "$status"; }
-    RP_CLEANUP=0
-  fi
+  rented_ready runpod || { status=$?; OWN_EXIT=1; return "$status"; }
   [ "$RUNPOD_ACTION" != up ] || return 0
   runpod_execute
 }

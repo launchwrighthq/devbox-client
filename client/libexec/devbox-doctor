@@ -143,27 +143,35 @@ if [ "$env_ok" -eq 1 ]; then
   for rented in ${DEVBOX_RENTED[@]+"${DEVBOX_RENTED[@]}"}; do
     case "$rented" in
       runpod) ok "DEVBOX_RENT names runpod: verify rents it when no deployed target can take the gate (RUNPOD_KEY is set, ${#RUNPOD_KEY} characters)" ;;
-      hetzner)
-        ok "DEVBOX_RENT names hetzner: verify rents it when no deployed target can take the gate (HCLOUD_TOKEN is set, ${#HCLOUD_TOKEN} characters)"
-        # The server is created from a snapshot and reached as devbox-gate, and its
-        # API calls need jq and curl. ssh-keygen makes the host key the client pins.
-        for tool in jq curl ssh-keygen; do
+      *)
+        devbox_rented_vm "$rented" || continue
+        case "$rented" in
+          hetzner) vm_key=HCLOUD_TOKEN vm_brand=Hetzner vm_what="Hetzner server" ;;
+          digitalocean) vm_key=DIGITALOCEAN_TOKEN vm_brand=DigitalOcean vm_what="DigitalOcean droplet" ;;
+        esac
+        vm_token="${!vm_key}"
+        ok "DEVBOX_RENT names $rented: verify rents it when no deployed target can take the gate ($vm_key is set, ${#vm_token} characters)"
+        # The VM installs this client's release from the provider's plain Debian
+        # image and is reached as devbox-gate, and its API calls need jq and curl.
+        # ssh-keygen makes the host key the client pins, and gzip and base64
+        # pack the runtime into the user data, 32 KiB at Hetzner.
+        for tool in jq curl ssh-keygen gzip base64; do
           if command -v "$tool" >/dev/null 2>&1; then
-            ok "$tool is installed, which a Hetzner rental needs"
+            ok "$tool is installed, which a $vm_brand rental needs"
           else
-            bad "$tool is not installed, and a Hetzner rental needs it"
+            bad "$tool is not installed, and a $vm_brand rental needs it"
           fi
         done
-        # The record of this worktree's server, never its gate password.
-        hz_record="$(git rev-parse --path-format=absolute --git-dir 2>/dev/null)/devbox-hetzner/server.json"
+        # The record of this worktree's VM, never its gate password.
+        hz_record="$(git rev-parse --path-format=absolute --git-dir 2>/dev/null)/devbox-$rented/server.json"
         # Three answers, and only `true` reads as deleted. A record that does not
         # parse first printed what a deleted one prints, while its server could
         # still run and bill.
         if [ -e "$hz_record" ] && command -v jq >/dev/null 2>&1; then
           case "$(jq -r 'if type == "object" and (.deleted == null or (.deleted | type) == "boolean") then (.deleted // false | tostring) else "invalid" end' "$hz_record" 2>/dev/null)" in
-            false) ok "this worktree rents Hetzner server $(jq -r '.id // "with no confirmed id"' "$hz_record") at $(jq -r '.ip // "no address"' "$hz_record"); 'devbox hetzner status' asks the API, 'devbox hetzner down' deletes it" ;;
-            true) ok "this worktree's last Hetzner server is deleted" ;;
-            *) bad "the Hetzner record $hz_record does not parse; run devbox hetzner status" ;;
+            false) ok "this worktree rents $vm_what $(jq -r '.id // "with no confirmed id"' "$hz_record") at $(jq -r '.ip // "no address"' "$hz_record"); 'devbox $rented status' asks the API, 'devbox $rented down' deletes it" ;;
+            true) ok "this worktree's last $vm_what is deleted" ;;
+            *) bad "the $vm_brand record $hz_record does not parse; run devbox $rented status" ;;
           esac
         fi ;;
     esac

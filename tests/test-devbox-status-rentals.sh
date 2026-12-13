@@ -64,6 +64,9 @@ case "$method $url" in
   "GET https://api.hetzner.cloud/v1/servers?label_selector=devbox%3Drented&per_page=50")
     if [ -e "$API/hetzner-refuse" ]; then printf '{"error":{"code":"unauthorized"}}' >"$out"; printf 401; exit 0; fi
     cat "$API/servers.json" >"$out"; printf 200 ;;
+  "GET https://api.digitalocean.com/v2/droplets?tag_name=devbox%3Arented&per_page=200")
+    if [ -e "$API/digitalocean-refuse" ]; then printf '{"id":"unauthorized","message":"x"}' >"$out"; printf 401; exit 0; fi
+    cat "$API/droplets.json" >"$out"; printf 200 ;;
   *) printf '{"error":{"code":"unexpected_call"}}' >"$out"; printf 500 ;;
 esac
 STUB
@@ -389,4 +392,93 @@ else
 fi
 
 remove_records
+
+# ═══ DigitalOcean droplets beside the other providers ════════════════════════
+#
+# The droplet of the checkout status runs in is ready, so it is a target with
+# its own line; another worktree's droplet carries a USD price; a third record
+# names a droplet DigitalOcean no longer has; and a droplet of another laptop
+# that no record knows is listed. A tagged droplet with no rental name never
+# shows.
+DO_VALUE=dop_v1_fixtureDigitalOceanToken0123456789
+DO_MAIN="devbox-do-lap1-0123456789-$(hex a 16)"
+DO_FEAT="devbox-do-lap1-0123456789-$(hex b 16)"
+DO_GONE="devbox-do-lap1-0123456789-$(hex c 16)"
+DO_FREE="devbox-do-lap2-abcdef0123-$(hex d 16)"
+mkdir -p "$GD_MAIN/devbox-digitalocean" "$GD_FEAT/devbox-digitalocean" "$GD_OLD/devbox-digitalocean"
+jq -n --arg name "$DO_MAIN" --argjson c $((NOW - 600)) --arg pin "$GATE_STUB_PIN" \
+  '{name:$name,createdAt:$c,serverType:"c-8",location:"fra1",idleSeconds:7200,hostKey:$pin,createUncertain:false,id:3001,ip:"203.0.113.5"}' \
+  >"$GD_MAIN/devbox-digitalocean/server.json"
+printf 'ssh-ed25519 %s devbox-digitalocean\n' "$GATE_STUB_HOSTKEY" >"$GD_MAIN/devbox-digitalocean/hostkey.pub"
+printf 'fixture-digitalocean-gate-password' >"$GD_MAIN/devbox-digitalocean/gate-password"
+jq -n --arg name "$DO_FEAT" --argjson c $((NOW - 7200)) \
+  '{name:$name,createdAt:$c,serverType:"c-16",id:3004,ip:"203.0.113.6",hourly:0.5,currency:"USD",createUncertain:false}' \
+  >"$GD_FEAT/devbox-digitalocean/server.json"
+jq -n --arg name "$DO_GONE" '{name:$name,createdAt:1,serverType:"c-8",id:3099,ip:"203.0.113.99",createUncertain:false}' \
+  >"$GD_OLD/devbox-digitalocean/server.json"
+jq -n --arg main "$DO_MAIN" --arg feat "$DO_FEAT" --arg free "$DO_FREE" \
+  --arg cmain "$(iso $((NOW - 600)))" --arg cfeat "$(iso $((NOW - 7200)))" --arg cfree "$(iso $((NOW - 3600)))" \
+  '{droplets: [
+    {id:3001,name:$main,status:"active",created_at:$cmain,size_slug:"c-8",tags:["devbox:rented"]},
+    {id:3004,name:$feat,status:"active",created_at:$cfeat,size_slug:"c-16",tags:["devbox:rented"]},
+    {id:3002,name:$free,status:"new",created_at:$cfree,size_slug:"c-8",tags:["devbox:rented"]},
+    {id:3003,name:"build-box",status:"active",created_at:$cfree,size_slug:"c-8",tags:["devbox:rented"]}]}' \
+  >"$API/droplets.json"
+cp "$TMP/replies/203.0.113.1.status" "$TMP/replies/203.0.113.5.status"
+printf 'DEVBOX_RENT=digitalocean\nDIGITALOCEAN_TOKEN=%s\n' "$DO_VALUE" >"$CO/.devbox.env"
+expected_do="$(cat <<EOF
+digitalocean  ok        hints ........ 0/20     cpu #....... 0.3/8    mem #....... 2.0G/32G   jobs 0/3    queued 0
+
+no gate runs or waits
+
+digitalocean  fix-cache     droplet 3001  c-8  price not recorded  up 10m00s
+              feat-login    droplet 3004  c-16  \$0.50/h  up 2h00m  about \$1.00 so far
+              old-run       record says droplet 3099, DigitalOcean has no such droplet: devbox digitalocean down in that worktree clears the record
+              not recorded  droplet 3002  $DO_FREE  c-8  new  price not recorded  up 1h00m
+              3 droplets  \$0.50/h  about \$1.00 so far for 1  price not recorded for 2
+EOF
+)"
+before_do="$(find "$GD_MAIN/devbox-digitalocean" "$GD_FEAT/devbox-digitalocean" "$GD_OLD/devbox-digitalocean" -type f -exec sha256sum {} + | sort)"
+: >"$API/calls"; : >"$API/argv"
+run_status
+assert_eq "0" "$rc" "DEVBOX_RENT=digitalocean: exit 0"
+assert_eq "$expected_do" "$out" "the droplet's target line, then the droplet rows and their sum in USD"
+assert_eq "" "$err" "and nothing on stderr"
+assert_fail "a tagged droplet with no rental name never shows" contains "3003" "$out"
+assert_eq "1" "$(grep -c '^GET https://api.digitalocean.com/v2/droplets?' "$API/calls")" "one GET /droplets, filtered to the devbox tag"
+assert_ok "the gate verb went to the droplet of this checkout's record" grep -q 'devbox-gate@203.0.113.5 status ' "$SSH_LOG"
+assert_fail "the DigitalOcean token never reaches an argv" grep -q "$DO_VALUE" "$API/argv"
+assert_ok "it reaches only the header stream" grep -q "Bearer $DO_VALUE" "$API/headers"
+assert_fail "no DELETE is sent" grep -q '^DELETE ' "$API/calls"
+assert_eq "$before_do" "$(find "$GD_MAIN/devbox-digitalocean" "$GD_FEAT/devbox-digitalocean" "$GD_OLD/devbox-digitalocean" -type f -exec sha256sum {} + | sort)" \
+  "and no droplet record changed"
+
+# All three providers in one view, in DEVBOX_RENT order.
+write_records
+write_accounts
+printf '%s\nDEVBOX_RENT=runpod,hetzner,digitalocean\nDIGITALOCEAN_TOKEN=%s\n' \
+  "$(printf '%s\n' "$ENV_RENT" | grep -v '^DEVBOX_RENT=')" "$DO_VALUE" >"$CO/.devbox.env"
+run_status
+assert_eq "0" "$rc" "three providers: exit 0"
+assert_ok "the DigitalOcean block comes after the Hetzner one" \
+  test "$(printf '%s\n' "$out" | grep -nE '^(runpod|hetzner|digitalocean) +(fix-cache|feat-login|not recorded|old-run)' | cut -d: -f2 | awk '{print $1}' | uniq | tr '\n' ' ')" = "runpod hetzner digitalocean "
+assert_ok "and the droplet rows are listed" contains "              feat-login    droplet 3004  c-16  \$0.50/h  up 2h00m  about \$1.00 so far" "$out"
+assert_ok "both rented VMs of this checkout are targets" \
+  test "$(printf '%s\n' "$out" | grep -cE '^(hetzner|digitalocean) +ok ')" = 2
+
+touch "$API/digitalocean-refuse"
+run_status
+assert_eq "1" "$rc" "the DigitalOcean API refuses the token: exit 1"
+assert_ok "and the block names the call and the error id" \
+  contains "the DigitalOcean API call failed: GET /droplets: HTTP 401 (unauthorized)" "$out"
+rm -f "$API/digitalocean-refuse"
+
+printf 'DEVBOX_RENT=digitalocean\n' >"$CO/.devbox.env"
+: >"$API/calls"
+run_status
+assert_eq "$(printf 'digitalocean  no key in .devbox.env, not checked')" "$out" "DEVBOX_RENT=digitalocean with no key says so"
+assert_eq "" "$(cat "$API/calls")" "and no API is called"
+printf '%s\n' "$ENV_RENT" >"$CO/.devbox.env"
+remove_records
+rm -rf "$GD_MAIN/devbox-digitalocean" "$GD_FEAT/devbox-digitalocean" "$GD_OLD/devbox-digitalocean"
 printf '%d %d\n' "$TESTS_RUN" "$TESTS_FAILED"

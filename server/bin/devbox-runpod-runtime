@@ -71,15 +71,19 @@ rpr_boot() {
   # Inheriting 077 into sshd made /workspace root-only and the first unprivileged gate fail.
   umask 022
   export DEBIAN_FRONTEND=noninteractive
-  # A broken package mirror must not leave a rented machine waiting forever for SSH.
-  if ! timeout 600 bash -c 'apt-get update && apt-get install -y --no-install-recommends openssh-server rsync ca-certificates curl jq procps'; then
+  # The pod runs the release's workspace image, which already holds rsync, curl,
+  # jq, procps and the dev user with sudo, and removes openssh-server on purpose:
+  # a deployed workspace is reached through docker exec alone. A pod is reached
+  # over root ssh, so sshd is the one package installed here. A broken package
+  # mirror must not leave a rented machine waiting forever for SSH, so the pod
+  # deletes itself, and the client reads it gone before ready.
+  if ! timeout 600 bash -c 'apt-get update && apt-get install -y --no-install-recommends openssh-server'; then
     while :; do rpr_terminate || true; sleep 30; done
   fi
   mkdir -p /run/sshd /root/.ssh
   chmod 700 /root/.ssh
   printf '%s\n' "$PUBLIC_KEY" > /root/.ssh/authorized_keys
   chmod 600 /root/.ssh/authorized_keys
-  id dev >/dev/null 2>&1 || useradd --create-home --shell /bin/bash dev
   rented_touch
   local watcher sshd
   while :; do

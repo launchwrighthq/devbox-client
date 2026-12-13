@@ -36,8 +36,8 @@ usage: devbox <command> [args]
                          change since it passed is carried; --local runs it here,
                          with DEVBOX_SETUP first under CI or with --setup, and
                          never with --no-setup,
-                         --target joins one target from .devbox.env, runpod or
-                         hetzner; --full carries nothing, --changed carries what it
+                         --target joins one target from .devbox.env, runpod,
+                         hetzner or digitalocean; --full carries nothing, --changed carries what it
                          can; --fresh is --full and discards the ledger of a stopped
                          gate; --step runs only that step; --plan prints the plan
                          and runs nothing
@@ -65,6 +65,8 @@ usage: devbox <command> [args]
                          run one command in this checkout's workspace on a target, never here
   runpod up|status|down   manage this checkout's temporary CPU rental
   hetzner up|status|down  manage this checkout's rented Hetzner server
+  digitalocean up|status|down
+                         manage this checkout's rented DigitalOcean droplet
   compare [--target <name>]  run both gates and diff the outcomes, not the clock
   gc <root>...           remove workspaces whose local checkout is gone, on every target
   doctor                 check every prerequisite and every target, and print what to fix
@@ -125,6 +127,7 @@ case "${1:-}" in
   cancel)  shift; runnable "$LIBEXEC/devbox-cancel" "$@"; exec "$LIBEXEC/devbox-cancel" "$@" ;;
   runpod) shift; runnable "$LIBEXEC/devbox-runpod" "$@"; exec "$LIBEXEC/devbox-runpod" "$@" ;;
   hetzner) shift; runnable "$LIBEXEC/devbox-hetzner" "$@"; exec "$LIBEXEC/devbox-hetzner" "$@" ;;
+  digitalocean) shift; runnable "$LIBEXEC/devbox-digitalocean" "$@"; exec "$LIBEXEC/devbox-digitalocean" "$@" ;;
   compare) shift; runnable "$LIBEXEC/devbox-compare" "$@"; exec "$LIBEXEC/devbox-compare" "$@" ;;
   gc)      shift; runnable "$LIBEXEC/devbox-gc" "$@"; exec "$LIBEXEC/devbox-gc" "$@" ;;
   doctor)  shift; runnable "$LIBEXEC/devbox-doctor"; exec "$LIBEXEC/devbox-doctor" ;;

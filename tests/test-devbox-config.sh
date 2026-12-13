@@ -108,6 +108,21 @@ assert_eq "p|npm ci|export MODE=ci||mine" \
   "$(DEVBOX_RUNPOD_IMAGE=mine parse "$BASE"$'\nDEVBOX_RUNPOD_IMAGE=fixture/image:1')" \
   "a developer's RunPod image wins over the config's default"
 
+# DEVBOX_RUNPOD_IMAGE is deprecated. Projects set it in their committed config,
+# so a file that sets it still parses, with one line that names the key and the
+# release that removes it, and one line per run when both files set it.
+RUNPOD_IMAGE_LINE="sets DEVBOX_RUNPOD_IMAGE, which is deprecated and ignored: a RunPod pod runs the release's workspace image. devbox 5.0.0 removes the key; delete the line."
+err="$(parse "$BASE"$'\nDEVBOX_RUNPOD_IMAGE=fixture/image:1' 2>&1 >/dev/null)"; rc=$?
+assert_eq "0" "$rc" "a config that sets DEVBOX_RUNPOD_IMAGE still parses"
+assert_eq "devbox: $TMP/config.env $RUNPOD_IMAGE_LINE" "$err" \
+  "and prints one line that names the key and the release that removes it"
+assert_eq "" "$(parse "$BASE" 2>&1 >/dev/null)" "a config without the key prints no such line"
+printf 'DEVBOX_RUNPOD_IMAGE=fixture/image:2\n' >"$TMP/developer.env"
+printf '%s\nDEVBOX_RUNPOD_IMAGE=fixture/image:1\n' "$BASE" >"$TMP/config.env"
+err="$( (devbox_env_load "$TMP/developer.env" && devbox_config_parse "$TMP/config.env") 2>&1 >/dev/null)"; rc=$?
+assert_eq "0" "$rc" "a developer file and a config that both set the key still load"
+assert_eq "devbox: $TMP/developer.env $RUNPOD_IMAGE_LINE" "$err" "and the run prints the line once, for the first file read"
+
 # ── DEVBOX_LANES: the workspaces one worktree may hold on each target ───────
 #
 # verify takes this many lane locks and gc keeps this many lanes, so both read

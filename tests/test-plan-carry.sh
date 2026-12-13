@@ -63,7 +63,7 @@ manifest() {
 no_steps() {
   declare -ga STEP_NAMES=()
   declare -gA STEP_AFTER=() STEP_INPUTS=() STEP_RUNNER=() STEP_NARROW=() \
-    STEP_RERUN=() STEP_CMD=() STEP_SOURCE=() STEP_DIR=() STEP_MEMORY=() STEP_CGROUP=()
+    STEP_RERUN=() STEP_CMD=() STEP_SOURCE=() STEP_DIR=() STEP_MEMORY=() STEP_CGROUP=() STEP_WORKERS=()
 }
 
 # Add one step: $1 name, $2 inputs (one per line), then key=value attributes.
@@ -477,6 +477,15 @@ STEP_MEMORY[pytest]=1073741824
 plan changed
 assert_eq $'memory\tlint\t3221225472\nmemory\tpytest\t1073741824' "$(grep '^memory' "$P")" \
   "the plan carries the memory= of lint and pytest as byte counts, and no line for the other steps"
+
+echo "-- workers=: one workers line per step that sets it"
+new_repo wk
+disjoint_steps
+STEP_WORKERS[pytest]=4
+plan changed
+assert_eq $'workers\tpytest\t4' "$(grep '^workers' "$P")" \
+  "the plan carries the workers= of pytest, and no line for the other steps"
+assert_eq "workers" "$(tail -n 1 "$P" | cut -f1)" "after every step line, where the runner reads it"
 
 echo "-- cgroup=: one cgroup line per step that sets it"
 new_repo cg

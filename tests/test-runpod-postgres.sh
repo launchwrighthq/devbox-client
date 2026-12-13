@@ -68,6 +68,9 @@ assert_ok "written there before the first start" \
 assert_ok "vector is in template1, so every worker database carries it" \
   contains "-d template1 -c CREATE EXTENSION IF NOT EXISTS vector" "$argv"
 assert_ok "pgvector is installed beside Postgres" contains "postgresql-16-pgvector" "$argv"
+# The pod runs the release's workspace image, which holds both tools.
+assert_fail "and no tool the release image already holds is installed" \
+  grep -E -q '^apt-get install [^#]*( curl| ca-certificates)( |$)' "$ARGV_LOG"
 assert_ok "the URL file is readable by dev only" contains "install -m 600 -o dev -g dev /dev/null $TMP/dsn" "$argv"
 
 : >"$ARGV_LOG"

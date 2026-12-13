@@ -94,6 +94,9 @@ refused "requires starting with a dash" 't requires=-x -- x' 1 'requires token "
 refused "requires all dots" 't requires=.. -- x' 1 'requires token ".." may hold only'
 refused "D4: memory that is not a size" 't memory=lots -- x' 1 'memory must be a whole number with K, M or G, such as 4G, not "lots"'
 refused "D4: memory of zero" 't memory=0 -- x' 1 'memory must be a whole number with K, M or G'
+refused "workers of zero" 't runner=vitest workers=0 -- npx vitest run' 1 'workers must be a whole number from 1, not "0"'
+refused "workers that is no number" 't runner=vitest workers=four -- npx vitest run' 1 'workers must be a whole number from 1, not "four"'
+refused "workers without runner" 't workers=4 -- npm test' 1 'workers=4 needs runner=vitest or runner=pytest'
 refused "unknown runner" 't runner=jest -- npx jest' 1 'runner must be vitest or pytest, not "jest"'
 refused "unknown narrow" 't runner=vitest narrow=all -- npx vitest run' 1 'narrow must be failed, not "all"'
 refused "unknown rerun" 't rerun=never -- x' 1 'rerun must be always, not "never"'
@@ -215,6 +218,22 @@ assert_eq "3221225472|536870912|536870912|" \
   "D4: memory= is a byte count, given to each module of an each= line, and empty when unset"
 assert_eq "$(source_of $'lint -- npm run lint' lint)" "$(source_of $'lint memory=3G -- npm run lint' lint)" \
   "D4: memory= does not change the source, so a step keeps its carried pass"
+
+# workers= is the least number of workers a runner step starts with. It
+# decides when the step starts and with how many workers, not what it runs, so
+# it stays out of the source as memory= does.
+cat >"$STEPS" <<'EOF'
+play runner=vitest workers=4 -- npx vitest run
+mod:{name} each=apps/*/ runner=pytest workers=2 -- uv run pytest
+plain runner=vitest -- npx vitest run
+EOF
+rc=0
+devbox_steps_load "$STEPS" "$ROOT" || rc=$?
+assert_eq 0 "$rc" "workers= loads"
+assert_eq "4|2|2|" "${STEP_WORKERS[play]}|${STEP_WORKERS[mod:api]}|${STEP_WORKERS[mod:web]}|${STEP_WORKERS[plain]}" \
+  "workers= fills STEP_WORKERS, for each module of an each= line, and is empty when unset"
+assert_eq "$(source_of $'p runner=vitest -- npx vitest run' p)" "$(source_of $'p runner=vitest workers=4 -- npx vitest run' p)" \
+  "workers= does not change the source, so a step keeps its carried pass"
 
 # cgroup=nested runs a step's processes in a cgroup at depth 2 or more. A test
 # that reads its own cgroup passes or fails by it, so the value joins the

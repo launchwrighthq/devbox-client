@@ -106,6 +106,17 @@ run_probe bash "$PROBE" --local feature
 assert_eq "probe test t/a.test fail
 probe test t/b.test fail" "$out" "at the branch itself both files fail"
 
+echo "-- an unfinished file"
+# devbox result --failed-files prints it after the failed files, with a suffix
+# that names no path, and the probe runs failed files only.
+write_record 0123456789abcdef.3004 "step test k2 fail 3 1 full" "file test pytest t/a.test fail" \
+  "file test pytest t/b.test open"
+run_probe bash "$PROBE" --local main
+assert_eq "probe test t/a.test pass" "$out" "the probe runs the failed file, and not the unfinished one"
+assert_eq 0 "$rc" "and exits 0"
+# The next case writes an older run id and reads it as the newest record.
+rm -f "$(devbox_record_dir)"/0123456789abcdef.3004.*
+
 echo "-- a step that is not in the steps file of the revision"
 printf 'lint -- bash lint.sh\ntest runner=pytest -- bash check.sh\nextra runner=pytest -- bash check.sh\n' >.devbox/steps
 git commit -qam "add a step"

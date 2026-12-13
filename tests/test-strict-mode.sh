@@ -554,7 +554,7 @@ assert_ok "devbox_exit_code was found in the shipped client" test -s "$TMP/exit-
 # Arguments: STRICT, GATE_OWNS_EXIT, then the status the trap sees.
 finish_rc() {
   local rc=0
-  bash -c 'source "$1"; source "$2"; mkdir -p "$3"; RP_STATE="$3"; RP_CLEANUP=0
+  bash -c 'source "$1"; source "$2"; mkdir -p "$3"; RP_STATE="$3"; RENTED_CLEANUP=0
     STRICT="$4"; GATE_OWNS_EXIT="$5"; OWN_EXIT=0; EXIT_KIND=""; (exit "$6"); runpod_finish' \
     _ "$TMP/provider.sh" "$TMP/exit-map.sh" "$TMP/rp" "$@" 2>/dev/null || rc=$?
   printf '%s' "$rc"

@@ -119,6 +119,28 @@ write_record "$R1" 1000 main full 1 "step test k-test fail 30 1 full" \
   "file test pytest tests/test_a.py fail" "file test pytest tests/test_b.py open"
 assert_eq "tests/test_b.py" "$(devbox_record_open_files "$R1" test)" "open_files prints the file that was still running"
 assert_eq "tests/test_a.py" "$(devbox_record_failed_files "$R1" test)" "failed_files leaves it out"
+assert_eq "tests/test_a.py
+tests/test_b.py (unfinished)" "$(bash "$RESULT" --failed-files)" \
+  "--failed-files prints the failed file as before, then the unfinished file with its suffix"
+assert_eq "tests/test_a.py
+tests/test_b.py (unfinished)" "$(bash "$RESULT" --failed-files test)" "--failed-files test prints the same for that step"
+assert_eq "" "$(bash "$RESULT" --failed-files lint)" "--failed-files of another step prints neither"
+
+echo "-- a stopped gate: complete 0, a step that did not end, and its files"
+# A gate stopped by a SIGTERM records no line for the step that still ran, and
+# the file lines the fetched ledger gave it.
+new_repo stopped
+write_record "$R1" 1000 main full 0 "step lint k-lint pass 4 0 full" \
+  "file test vitest src/a.test.ts fail" "file test vitest src/b.test.ts pass" \
+  "file test vitest src/c.test.ts open" "file test vitest src/d.test.ts open"
+assert_eq "src/a.test.ts
+src/c.test.ts (unfinished)
+src/d.test.ts (unfinished)" "$(bash "$RESULT" --failed-files)" \
+  "--failed-files of an incomplete record prints the failed files, then the unfinished ones"
+new_repo stopped-clean
+write_record "$R1" 1000 main full 0 "file test vitest src/a.test.ts pass" "file test vitest src/b.test.ts open"
+assert_eq "src/b.test.ts (unfinished)" "$(bash "$RESULT" --failed-files)" \
+  "a stopped gate with no failed file prints its unfinished file alone"
 
 echo "-- a cancelled gate: complete 0"
 new_repo cancelled

@@ -42,7 +42,8 @@
 # stdout: one line when a step starts, ends, carries or resumes, one line when
 # a wave of a step that runs in waves starts, one line the
 # first time the grant holds runner steps back, one line the first time the
-# memory budget holds a step back, one
+# memory budget holds a step back, one line the first time a step with
+# workers= waits for its workers, one
 # `devbox-steps: untraced <name> <reason>` line for a step whose trace cannot
 # run, the batch lines of a streamed step whose files run in batches, one
 # `devbox-steps: <name> left its cgroup <dir>` line for a cgroup=nested step
@@ -72,7 +73,7 @@ VITEST_DIR=node_modules/.devbox-ledger
 # ── the plan ─────────────────────────────────────────────────────────────────
 
 NAMES=()
-declare -A MODE=() RUNNER=() AFTER=() CMD=() LINE=() FILES=() TESTS=() DIR=() TRACE=() MEM=() NESTED=()
+declare -A MODE=() RUNNER=() AFTER=() CMD=() LINE=() FILES=() TESTS=() DIR=() TRACE=() MEM=() NESTED=() WMIN=()
 
 n=0
 while IFS= read -r line || [ -n "$line" ]; do
@@ -168,7 +169,20 @@ while IFS= read -r line || [ -n "$line" ]; do
       [ "${fields[2]}" = nested ] || plan_die "$n" "the cgroup of $name is $(printf '%q' "${fields[2]}"), not nested"
       NESTED[$name]=1
       ;;
-    *) plan_die "$n" "a line starts with step, file, test, memory or cgroup, and this one starts with $(printf '%q' "${fields[0]-}")" ;;
+    workers)
+      # The workers= of .devbox/steps: the least number of workers a runner
+      # step starts with.
+      if [ "${#tabs}" -ne 2 ] || [ "${#fields[@]}" -ne 3 ]; then
+        plan_die "$n" "a workers line has 3 non-empty fields separated by one tab"
+      fi
+      name="${fields[1]}"
+      [ -n "${MODE[$name]+x}" ] || plan_die "$n" "a workers line names $(printf '%q' "$name"), which no step line above it plans"
+      [ "${RUNNER[$name]}" != - ] || plan_die "$n" "a workers line names $name, which names no runner"
+      [ -z "${WMIN[$name]+x}" ] || plan_die "$n" "the workers of $name is given twice"
+      [[ "${fields[2]}" =~ ^[1-9][0-9]{0,3}$ ]] || plan_die "$n" "the workers of $name is $(printf '%q' "${fields[2]}"), not a whole number from 1"
+      WMIN[$name]="${fields[2]}"
+      ;;
+    *) plan_die "$n" "a line starts with step, file, test, memory, cgroup or workers, and this one starts with $(printf '%q' "${fields[0]-}")" ;;
   esac
 done <"$DEVBOX_STEPS_PLAN"
 [ "${#NAMES[@]}" -gt 0 ] || die "the plan $DEVBOX_STEPS_PLAN holds no step"
@@ -532,6 +546,16 @@ step_workers() {
   fi
   [ "${FILE_COUNT[$name]}" = 0 ] || [ "$n" -le "${FILE_COUNT[$name]}" ] || n="${FILE_COUNT[$name]}"
   [ "$n" -ge 1 ] || n=1
+  printf '%s\n' "$n"
+}
+
+# min_workers <name>: the least number of workers runner step <name> starts
+# with, its workers= capped by the grant and by its file count, or 0 when it
+# sets no workers=.
+min_workers() {
+  local n="${WMIN[$1]:-0}"
+  [ "$n" -le "$TOKENS" ] || n="$TOKENS"
+  [ "${FILE_COUNT[$1]}" = 0 ] || [ "$n" -le "${FILE_COUNT[$1]}" ] || n="${FILE_COUNT[$1]}"
   printf '%s\n' "$n"
 }
 
@@ -1141,6 +1165,7 @@ start_step() {
   local name="$1" workers="$2" wave="${WAVE_NO[$1]:-0}" log text
   log="$(log_of "$name")"
   RESERVED[$name]="$3"
+  WORKERS_NOW[$name]="$workers"
   if [ "$wave" -le 1 ]; then
     : >"$log" || fatal "cannot write the log $log"
     ledger_step "$name" start
@@ -1269,6 +1294,7 @@ wave_ended() {
     [ "${WAVE_RC[$name]}" != 0 ] || WAVE_RC[$name]="$rc"
   fi
   RESERVED[$name]=0
+  WORKERS_NOW[$name]=0
 }
 
 finish_step() {
@@ -1321,7 +1347,20 @@ finish_step() {
 # workers to its end, while most of the host's cores stood idle. vitest and pytest-xdist
 # fix their worker count when they start and never add one. A short step that
 # waits starts as soon as a running step frees its memory.
-declare -A RESERVED=()
+#
+# A runner step with workers=<n> waits until n workers fit: the tokens the
+# running runner steps' workers leave of the grant, and n times its worker
+# memory in the budget. It starts with its fair share or n, whichever is
+# more. MEASURED: on a 6-token grant the longest runner step of a gate became
+# ready while five other runner steps ran, got 6 / 6 = 1 worker, and ran 699 s
+# on it, the critical path of the gate; on 6 workers it took 467 s. The runner
+# steps with workers= come first in a pass, and with no step running such a
+# step starts at once. While it waits, no runner step after it starts, so the
+# tokens and the memory that free collect for it: 70 runner steps waited in
+# that gate, and each freed token would go to the next short step. A step
+# without a runner still starts when its reservation fits beside the memory
+# the waiting step needs, and a running step keeps running.
+declare -A RESERVED=() WORKERS_NOW=() MIN_SAID=()
 HELD_SAID=0
 MEM_SAID=0
 while :; do
@@ -1342,10 +1381,16 @@ while :; do
     for dep in ${AFTER[$name]}; do [ "${STATUS[$dep]}" = ended ] || ready=0; done
     [ "$ready" = 0 ] || ready_names+=("$name")
   done
-  # The runner steps first, then the steps without a runner, each kind in
-  # plan order.
+  # The runner steps first, those with workers= ahead of the others, then the
+  # steps without a runner, each kind in plan order.
+  ready_runners=()
   for name in ${ready_names[@]+"${ready_names[@]}"}; do
-    [ "${RUNNER[$name]}" != - ] || continue
+    [ "${RUNNER[$name]}" = - ] || [ -z "${WMIN[$name]+x}" ] || ready_runners+=("$name")
+  done
+  for name in ${ready_names[@]+"${ready_names[@]}"}; do
+    [ "${RUNNER[$name]}" = - ] || [ -n "${WMIN[$name]+x}" ] || ready_runners+=("$name")
+  done
+  for name in ${ready_runners[@]+"${ready_runners[@]}"}; do
     if [ "$runners" -ge "$TOKENS" ]; then
       held=$((held + 1))
       continue
@@ -1358,41 +1403,72 @@ while :; do
   done
   reserved=0
   active=0
+  used=0
   for name in "${NAMES[@]}"; do
     [ "${STATUS[$name]}" = running ] || continue
     reserved=$((reserved + RESERVED[$name]))
     active=$((active + 1))
+    [ "${RUNNER[$name]}" = - ] || used=$((used + WORKERS_NOW[$name]))
   done
   # A runner step whose wave ended starts its next wave before any step
   # starts: it already runs, and its files are the ones left. The wave gets
-  # the fair share, or what fits of it, and at least one worker.
+  # the fair share, or what fits of it, and at least one worker, or its
+  # workers= when it sets one.
   for name in "${NAMES[@]}"; do
     [ -n "${WAVE_NEXT[$name]+x}" ] || continue
     unset 'WAVE_NEXT[$name]'
+    min="$(min_workers "$name")"
     share="$(step_workers "$name" "$runners")"
+    [ "$share" -ge "$min" ] || share="$min"
     workers="$share"
     if [ -n "$BUDGET" ] && [ "$(step_reservation "$name" "$workers")" -gt $((BUDGET - reserved)) ]; then
       workers=0
       [ "$BUDGET" -le "$reserved" ] || workers=$(((BUDGET - reserved) / $(worker_memory "$name")))
       [ "$workers" -ge 1 ] || workers=1
+      [ "$workers" -ge "$min" ] || workers="$min"
     fi
     wave_take "$name" "$workers" "$share"
     [ "$workers" -le "$WAVE_TAKEN" ] || workers="$WAVE_TAKEN"
     need="$(step_reservation "$name" "$workers")"
     start_step "$name" "$workers" "$need" "$share"
     reserved=$((reserved + need))
+    used=$((used + workers))
   done
   mem_held=0
   mem_first=""
+  # The memory a waiting workers= step needs, which the steps without a
+  # runner after it leave free, and whether one waits.
+  kept=0
+  min_wait=0
   for name in ${starting[@]+"${starting[@]}"}; do
+    [ "$min_wait" = 0 ] || [ "${RUNNER[$name]}" = - ] || continue
     workers="$(step_workers "$name" "$runners")"
+    min=0
+    [ "${RUNNER[$name]}" = - ] || min="$(min_workers "$name")"
+    [ "$workers" -ge "$min" ] || workers="$min"
     share="$workers"
     need="$(step_reservation "$name" "$workers")"
-    if [ -n "$BUDGET" ] && [ "$need" -gt $((BUDGET - reserved)) ]; then
+    if [ "$min" -gt 0 ] && [ "$active" -gt 0 ] && {
+      [ $((used + min)) -gt "$TOKENS" ] \
+        || { [ -n "$BUDGET" ] && [ "$(step_reservation "$name" "$min")" -gt $((BUDGET - reserved)) ]; }
+    }; then
+      # It does not start this pass, and no runner step after it does.
+      min_wait=1
+      [ -z "$BUDGET" ] || kept="$(step_reservation "$name" "$min")"
+      if [ -z "${MIN_SAID[$name]+x}" ]; then
+        MIN_SAID[$name]=1
+        text="$name waits for $min workers: $((used < TOKENS ? TOKENS - used : 0)) of $TOKENS tokens free"
+        [ -z "$BUDGET" ] || text+=", $(gib $((reserved < BUDGET ? BUDGET - reserved : 0))) of $(gib "$BUDGET") memory free"
+        echo "$(stamp) $text"
+      fi
+      continue
+    fi
+    if [ -n "$BUDGET" ] && [ "$need" -gt $((BUDGET - reserved - kept)) ]; then
       fit=0
       [ "${RUNNER[$name]}" = - ] || [ "$BUDGET" -le "$reserved" ] || fit=$(((BUDGET - reserved) / $(worker_memory "$name")))
       if [ "$fit" -ge 1 ]; then
         workers="$fit"
+        [ "$workers" -ge "$min" ] || workers="$min"
         need="$(step_reservation "$name" "$workers")"
       elif [ "$active" -gt 0 ]; then
         mem_held=$((mem_held + 1))
@@ -1408,6 +1484,7 @@ while :; do
     start_step "$name" "$workers" "$need" "$share"
     reserved=$((reserved + need))
     active=$((active + 1))
+    [ "${RUNNER[$name]}" = - ] || used=$((used + workers))
   done
   if [ "$held" -gt 0 ] && [ "$HELD_SAID" = 0 ]; then
     HELD_SAID=1

@@ -7,7 +7,9 @@
 # client's now, and this is the one reader a script calls:
 #
 #   devbox result                         one line per step, then the verdict
-#   devbox result --failed-files [<step>] the failed test files, one per line
+#   devbox result --failed-files [<step>] the failed test files, one per line,
+#                                         then the unfinished ones with the
+#                                         suffix ` (unfinished)`
 #   devbox result --log <step>            the saved log section of one step
 #   devbox result --failed-steps          the failed steps, one per line
 #   devbox result --json                  the whole record as one JSON object
@@ -81,7 +83,14 @@ case "$mode" in
     devbox_record_summary "$record"
     ;;
   failed)
+    # The failed files print as they always did, one path per line, for the
+    # scripts that read them. The unfinished files follow with a suffix: a gate
+    # that a stop ended while they ran, or a worker crash in a file, names them
+    # as `open`, and their result is unknown. MEASURED: a gate stopped by a
+    # SIGTERM printed no file here, and an agent ran the whole gate again to
+    # read what had failed.
     devbox_record_failed_files "$run" "$step"
+    devbox_record_open_files "$run" "$step" | sed 's/$/ (unfinished)/'
     ;;
   failed-steps)
     # A step that reads pass beside a failed test file of its own is failed,
@@ -93,7 +102,9 @@ case "$mode" in
     ;;
   json)
     # One object on one line, built with the js() and num() of devbox-record.
-    # Each step lists its failed test files in record order.
+    # Each step lists its failed test files in record order. The unfinished
+    # files are a key of their own after the steps, each with its step: a gate
+    # that a stop ended has no line for the step that still ran.
     LC_ALL=C awk -F'\t' "$_DEVBOX_RECORD_AWK_JSON"'
       function hdr(k) { return (k in h) ? js(h[k]) : "null" }
       $1 == "run" || $1 == "client" || $1 == "branch" || $1 == "commit" || $1 == "target" || $1 == "scope" || $1 == "at" || $1 == "complete" { h[$1] = $2 }
@@ -105,11 +116,12 @@ case "$mode" in
         if ($2 in failed) failed[$2] = failed[$2] "," js($4)
         else failed[$2] = js($4)
       }
+      $1 == "file" && $5 == "open" { open = open (open == "" ? "" : ",") "{\"step\":" js($2) ",\"path\":" js($4) "}" }
       END {
         printf "{\"run\":%s,\"at\":%s,\"client\":%s,\"branch\":%s,\"commit\":%s,\"target\":%s,\"scope\":%s,\"complete\":%s,\"steps\":[",
           hdr("run"), num(h["at"]), hdr("client"), hdr("branch"), hdr("commit"), hdr("target"), hdr("scope"), (h["complete"] == "1" ? "true" : "false")
         for (i = 1; i <= n; i++) printf "%s%s,\"failed_files\":[%s]}", (i > 1 ? "," : ""), line[i], failed[name[i]]
-        printf "]}\n"
+        printf "],\"unfinished_files\":[%s]}\n", open
       }' "$record"
     ;;
   log)

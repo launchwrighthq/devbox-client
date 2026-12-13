@@ -200,8 +200,8 @@ _devbox_services_up() {
         # The host's shared broker, which ensure-workspace forwards to
         # 127.0.0.1:5672 and the management API to 127.0.0.1:15672. Every
         # workspace reached the same default vhost, and two runs that purge
-        # fixed queue names failed each other's tests (README.md, "One broker
-        # means one namespace"). The run's own vhost closes that. The PUT is
+        # fixed queue names failed each other's tests (docs/operating.md, "One
+        # broker means one namespace"). The run's own vhost closes that. The PUT is
         # the wait: it answers once the broker does.
         _devbox_services_wait rabbitmq _devbox_services_rabbit_api PUT "vhosts/$_devbox_services_vhost" || return 3
         if ! _devbox_services_rabbit_api PUT "permissions/$_devbox_services_vhost/guest" \

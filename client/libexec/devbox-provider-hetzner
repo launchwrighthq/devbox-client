@@ -1,0 +1,150 @@
+#!/bin/bash
+# The Hetzner adapter of the rented-target core, client/libexec/devbox-rented,
+# which sources it and calls its functions by name. devbox-status sources it for
+# the name rule and the server list.
+# shellcheck shell=bash
+#
+# A Hetzner server starts from Hetzner's plain debian-13 image and installs the
+# server half of this client's release itself (server/bin/devbox-vm-runtime), so
+# it runs the gate account, the pool, the watchdog and the release's workspace
+# image, and a gate reaches it through the gate transport like a deployed target.
+# The server deletes itself after DEVBOX_HETZNER_IDLE_SECONDS with no gate, because
+# a laptop that closes its lid cannot be the one that stops the bill.
+
+HZ_API=https://api.hetzner.cloud/v1
+
+hetzner_mode() { echo vm; }
+
+# The keys a new server reads. The server type is an ordered list, tried in turn
+# (rented_up): Hetzner refused a create with HTTP 412 resource_unavailable when a
+# type had no capacity in the location, MEASURED for cx43 and cx53 while ccx33
+# and ccx43 were available in the same location. A single
+# type therefore left a rental with no server whenever that type ran out. cx43
+# comes first as the cheapest of the three, then ccx33 and ccx43, dedicated vCPU,
+# ccx43 the closest Hetzner shape to the RunPod default of 16 vCPU. No gate is
+# measured on any of them yet. nbg1 is a German location that offers all three.
+# The idle time and its 8-hour ceiling are RunPod's.
+#
+# The ready time is 1200 s: a server now installs docker, pulls the release
+# image and installs the server half before it takes a gate, and no boot of that
+# install is measured yet. The 600 s a snapshot boot needed would delete a
+# server in the middle of its install.
+hetzner_settings() {
+  # A Hetzner Cloud token is 64 letters and digits. The check also keeps a quote or
+  # a newline out of the header file that carries it.
+  [[ "${HCLOUD_TOKEN:-}" =~ ^[A-Za-z0-9]{1,256}$ ]] || {
+    echo "devbox hetzner: set HCLOUD_TOKEN in ${DEVBOX_ENV:-.devbox.env} to an API token of a Hetzner Cloud project kept for devbox alone" >&2
+    return 2
+  }
+  : "${DEVBOX_HETZNER_SERVER_TYPE:=cx43,ccx33,ccx43}" "${DEVBOX_HETZNER_LOCATION:=nbg1}" "${DEVBOX_HETZNER_IDLE_SECONDS:=7200}"
+  [[ "$DEVBOX_HETZNER_SERVER_TYPE" =~ ^[a-z0-9-]{1,32}(,[a-z0-9-]{1,32}){0,15}$ ]] || {
+    echo "devbox hetzner: DEVBOX_HETZNER_SERVER_TYPE '$DEVBOX_HETZNER_SERVER_TYPE' is not a comma-separated list of Hetzner server types, tried in order, such as cx43,ccx33,ccx43" >&2; return 2; }
+  [[ "$DEVBOX_HETZNER_LOCATION" =~ ^[a-z0-9-]{1,16}$ ]] || {
+    echo "devbox hetzner: DEVBOX_HETZNER_LOCATION '$DEVBOX_HETZNER_LOCATION' is not a Hetzner location, such as nbg1" >&2; return 2; }
+  if ! [[ "$DEVBOX_HETZNER_IDLE_SECONDS" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$DEVBOX_HETZNER_IDLE_SECONDS" -gt 28800 ]; then
+    echo 'devbox hetzner: DEVBOX_HETZNER_IDLE_SECONDS must be between 1 and 28800' >&2; return 2
+  fi
+  # Environment knobs that shorten the waits, for tests/test-hetzner.sh.
+  [[ "${DEVBOX_HETZNER_POLL_SECONDS:-5}" =~ ^[0-9]{1,3}$ && "${DEVBOX_HETZNER_READY_SECONDS:-1200}" =~ ^[0-9]{1,5}$ &&
+     "${DEVBOX_HETZNER_LOCK_SECONDS:-900}" =~ ^[0-9]{1,5}$ ]] || {
+    echo 'devbox hetzner: DEVBOX_HETZNER_POLL_SECONDS, DEVBOX_HETZNER_READY_SECONDS and DEVBOX_HETZNER_LOCK_SECONDS are whole numbers of seconds' >&2
+    return 2
+  }
+  # shellcheck disable=SC2034  # read by the core in devbox-rented, which sources this file
+  RENTED_TOKEN="$HCLOUD_TOKEN" RENTED_TYPES="$DEVBOX_HETZNER_SERVER_TYPE" RENTED_WHERE="$DEVBOX_HETZNER_LOCATION" \
+    RENTED_IDLE="$DEVBOX_HETZNER_IDLE_SECONDS" RENTED_POLL="${DEVBOX_HETZNER_POLL_SECONDS:-5}" \
+    RENTED_READY="${DEVBOX_HETZNER_READY_SECONDS:-1200}" RENTED_LOCK_WAIT="${DEVBOX_HETZNER_LOCK_SECONDS:-900}" \
+    RENTED_WHAT="Hetzner server" RENTED_BRAND=Hetzner RENTED_TYPE_KEY=DEVBOX_HETZNER_SERVER_TYPE \
+    RENTED_NO_CAPACITY="HTTP 412 resource_unavailable"
+}
+
+# 8 random bytes, not RunPod's 16: Hetzner takes a server name as a hostname, and a
+# hostname label holds at most 63 characters.
+hetzner_name() { rented_name devbox-hz 8; }
+
+hetzner_owner_name() {
+  [[ "$1" =~ ^devbox-hz-[a-z0-9][a-z0-9-]{0,7}-[a-f0-9]{10}-[a-f0-9]{16}$ ]]
+}
+
+# The caller of devbox status sets RENTED_DIR to its own private directory for
+# the response file.
+hetzner_api() {
+  local method="$1" path="$2" body="${3:-}"
+  RENTED_HTTP_WHO="devbox hetzner" RENTED_HTTP_DIR="$RENTED_DIR" \
+    rented_http "$HCLOUD_TOKEN" "$method" "$HZ_API$path" "$path" "$body"
+}
+
+# The create JSON. The image is Hetzner's own debian-13: no snapshot, which went
+# stale at every protocol release and lived in one operator's project alone.
+hetzner_request_body() {
+  local name="$1" type="$2" ud="$3"
+  jq -n --arg name "$name" --arg type "$type" --arg location "$DEVBOX_HETZNER_LOCATION" --rawfile ud "$ud" \
+    '{name: $name, server_type: $type, location: $location, image: "debian-13", start_after_create: true,
+      labels: {devbox: "rented"}, public_net: {enable_ipv4: true, enable_ipv6: false}, user_data: $ud}'
+}
+
+# `<id> <address|-> <hourly|-> EUR`. Hetzner answers a type with no capacity in
+# the location with HTTP 412 resource_unavailable, which rented_http returns as 3.
+hetzner_create() {
+  local answer id ip hourly
+  answer=$(RENTED_HTTP_UNAVAILABLE=hetzner hetzner_api POST /servers "$1") || return
+  # The answer also carries a root password when no ssh key was named. It is never
+  # read: sshd on a devbox refuses root passwords (PermitRootLogin prohibit-password).
+  id=$(jq -er '.server.id | numbers' <<<"$answer") || { echo 'devbox hetzner: the create answer named no server id' >&2; return 1; }
+  ip=$(jq -r '.server.public_net.ipv4.ip // empty' <<<"$answer")
+  # The server type lists one price per location, and Hetzner bills the gross
+  # one. It is in EUR, which the record says, because RunPod's is in USD.
+  hourly=$(jq -r --arg location "$DEVBOX_HETZNER_LOCATION" \
+    '[.server.server_type.prices[]? | select(.location == $location) | .price_hourly.gross | tonumber?][0] // empty | . + 0' \
+    <<<"$answer" 2>/dev/null) || hourly=""
+  printf '%s %s %s EUR\n' "$id" "${ip:--}" "${hourly:--}"
+}
+
+hetzner_get() {
+  [[ "$1" =~ ^[0-9]{1,15}$ ]] || { echo "devbox hetzner: '$1' is not a Hetzner server id" >&2; return 1; }
+  hetzner_api GET "/servers/$1"
+}
+
+hetzner_state() {
+  case "$(jq -r '.server.status // empty' <<<"$1")" in
+    running) echo running ;;
+    initializing|starting) echo starting ;;
+    *) echo other ;;
+  esac
+}
+
+hetzner_endpoint() { jq -r '.server.public_net.ipv4.ip // empty' <<<"$1"; }
+
+hetzner_owned() {
+  jq -e --arg name "$2" '.server.name == $name and .server.labels.devbox == "rented"' <<<"$1" >/dev/null
+}
+
+# The server id of a record whose create answer was lost, found by its exact
+# name. Prints nothing when no such server exists.
+hetzner_find() {
+  local name="$1" found
+  found=$(hetzner_api GET "/servers?name=$name") || return 1
+  found=$(jq --arg name "$name" '[.servers[]? | select(.name == $name)]' <<<"$found") || return 1
+  [ "$(jq length <<<"$found")" -le 1 ] || { echo 'devbox hetzner: two servers carry this rental name; nothing deleted' >&2; return 1; }
+  jq -r '.[0].id // empty' <<<"$found"
+}
+
+hetzner_delete() {
+  [[ "$1" =~ ^[0-9]{1,15}$ ]] || { echo "devbox hetzner: '$1' is not a Hetzner server id" >&2; return 1; }
+  hetzner_api DELETE "/servers/$1"
+}
+
+# The disk of server type $1 in GB, or nothing when Hetzner lists no such type.
+hetzner_type_disk() {
+  local types
+  types=$(hetzner_api GET "/server_types?name=$1") || return 1
+  jq -r --arg name "$1" '[.server_types[]? | select(.name == $name) | .disk][0] // empty' <<<"$types"
+}
+
+# Every server of the token's project with the devbox label, as Hetzner answers.
+# 50 is the most one page holds. A laptop with more than 50 devbox servers has a
+# problem the status view would not hide: its sum row counts 50.
+hetzner_list_rentals() { hetzner_api GET '/servers?label_selector=devbox%3Drented&per_page=50'; }
+
+# Hetzner refuses user data over 32 KiB.
+hetzner_user_data_max() { echo 32768; }

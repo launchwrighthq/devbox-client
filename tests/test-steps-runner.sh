@@ -735,6 +735,140 @@ printf '8589934592\n' >"$CG8/memory.high"
 run_steps worker-mem "$TMP/worker-mem.plan" DEVBOX_TOKENS=12 DEVBOX_CGROUP_ROOT="$CG8"
 assert_eq "$(printf '%s\n' run --maxWorkers=4)" "$(argv_call 1)" "D4: memory=1G on a runner step sizes its workers as DEVBOX_WORKER_MEMORY=1G would"
 
+# ── workers=: the least number of workers a runner step starts with ──────────
+#
+# MEASURED: on a 6-token grant the longest runner step of a gate became ready
+# while five other runner steps ran, got 6 / 6 = 1 worker, and ran on that one
+# worker for 699 s, the critical path of the gate. The same step took 467 s on
+# 6 workers. A step with workers=<n> waits until n workers fit the tokens the
+# running runner steps leave and the memory budget, and the other steps go on.
+#
+# Here a holds 1 token and b 2 of a 6-token grant when play becomes ready
+# after prep. play waits until a ends, then starts with 4 workers beside b,
+# where 6 / 2 running runner steps would give it 3.
+workers_plan() {
+  plan_step a run vitest - "echo a:start >>$q_bud; sleep 0.8; echo a:end >>$q_bud; npx vitest run"
+  plan_test a src/a.test.ts
+  plan_step b run vitest - "echo b:start >>$q_bud; sleep 2; echo b:end >>$q_bud; npx vitest run"
+  plan_test b src/b1.test.ts
+  plan_test b src/b2.test.ts
+  plan_step prep run - - 'sleep 0.2'
+  plan_step play run vitest prep "echo play:start >>$q_bud; npx vitest run"
+  for i in 01 02 03 04 05 06 07 08; do plan_test play "src/p$i.test.ts"; done
+}
+{ workers_plan; printf 'workers\tplay\t4\n'; } >"$TMP/min-tokens.plan"
+: >"$BUD_EV"
+: >"$ARGV_LOG"
+: >"$ENV_LOG"
+run_steps min-tokens "$TMP/min-tokens.plan" DEVBOX_TOKENS=6
+assert_eq "0" "$RC" "workers=: the four steps pass: $ERR"
+assert_ok "workers=: play starts only after a ended and freed a token ($(tr '\n' ' ' <"$BUD_EV"))" \
+  test "$(line_of "$BUD_EV" play:start)" -gt "$(line_of "$BUD_EV" a:end)"
+assert_ok "workers=: and the other steps did not wait for it: play starts while b runs" \
+  test "$(line_of "$BUD_EV" play:start)" -lt "$(line_of "$BUD_EV" b:end)"
+assert_eq "1" "$(grep -cx -- '--maxWorkers=4' "$ARGV_LOG")" "workers=: play gets its 4 workers, more than 6 / 2 = 3"
+assert_ok "workers=: and its DEVBOX_WORKERS is 4" grep -qx "vitest pwd=$PROJ workers=4" "$ENV_LOG"
+assert_ok "workers=: a line says why play waits: the tokens and the memory left" \
+  grep -Eq '^\[[0-9]+ s\] play waits for 4 workers: 3 of 6 tokens free, 23\.5G of 28\.0G memory free$' <<<"$OUT"
+assert_eq "1" "$(grep -c ' waits for 4 workers' <<<"$OUT")" "workers=: the wait line is printed once"
+assert_eq "0" "$(grep -c ' wave ' <<<"$OUT")" "workers=: play runs in one go, not in waves"
+
+# The same plan without workers= starts play at once on 6 / 3 = 2 workers.
+workers_plan >"$TMP/min-none.plan"
+: >"$BUD_EV"
+: >"$ARGV_LOG"
+run_steps min-none "$TMP/min-none.plan" DEVBOX_TOKENS=6
+assert_ok "no workers=: play starts before a ends" \
+  test "$(line_of "$BUD_EV" play:start)" -lt "$(line_of "$BUD_EV" a:end)"
+assert_eq "0" "$(grep -c ' waits for ' <<<"$OUT")" "no workers=: no step waits for its workers"
+
+# A waiting workers= step holds back the runner steps after it, so the tokens
+# that free collect for it. MEASURED: 70 runner steps waited on a 6-token
+# grant, and each token that freed went to the next short step. Here h1, h2
+# and h3 hold 3 of 4 tokens when play (workers=3) and six short runner steps
+# become ready after prep. play starts when h2 ends and 3 tokens are free,
+# before any short step. doc, a step without a runner, starts at once: its
+# 2G fits outside the 4.5G play needs.
+{
+  plan_step h1 run vitest - "echo h1:start >>$q_bud; sleep 0.6; echo h1:end >>$q_bud; npx vitest run"
+  plan_step h2 run vitest - "echo h2:start >>$q_bud; sleep 1.0; echo h2:end >>$q_bud; npx vitest run"
+  plan_step h3 run vitest - "echo h3:start >>$q_bud; sleep 2.2; echo h3:end >>$q_bud; npx vitest run"
+  for s in h1 h2 h3; do plan_test "$s" "src/$s.test.ts"; done
+  plan_step prep run - - 'sleep 0.2'
+  for s in q1 q2 q3 q4 q5 q6; do
+    plan_step "$s" run vitest prep "echo $s:start >>$q_bud; sleep 0.3; echo $s:end >>$q_bud; npx vitest run"
+    plan_test "$s" "src/$s.test.ts"
+  done
+  plan_step doc run - prep "echo doc:start >>$q_bud"
+  plan_step play run vitest prep "echo play:start >>$q_bud; npx vitest run"
+  for i in 01 02 03 04 05 06 07 08; do plan_test play "src/p$i.test.ts"; done
+  printf 'workers\tplay\t3\n'
+} >"$TMP/min-queue.plan"
+: >"$BUD_EV"
+: >"$ARGV_LOG"
+run_steps min-queue "$TMP/min-queue.plan" DEVBOX_TOKENS=4
+assert_eq "0" "$RC" "workers= queue: every step passes: $ERR"
+assert_ok "workers= queue: play starts once h2 ended and 3 tokens are free ($(tr '\n' ' ' <"$BUD_EV"))" \
+  test "$(line_of "$BUD_EV" play:start)" -gt "$(line_of "$BUD_EV" h2:end)"
+assert_ok "workers= queue: and before h3 ends" \
+  test "$(line_of "$BUD_EV" play:start)" -lt "$(line_of "$BUD_EV" h3:end)"
+first_q="$(grep -n '^q[0-9]:start$' "$BUD_EV" | head -1 | cut -d: -f1)"
+assert_ok "workers= queue: no queued short step starts before play" test "$(line_of "$BUD_EV" play:start)" -lt "${first_q:-0}"
+assert_eq "6" "$(grep -c '^q[0-9]:end$' "$BUD_EV")" "workers= queue: every short step still runs"
+assert_ok "workers= queue: a step without a runner whose memory fits beside play's need starts while play waits" \
+  test "$(line_of "$BUD_EV" doc:start)" -lt "$(line_of "$BUD_EV" h1:end)"
+assert_eq "1" "$(grep -cx -- '--maxWorkers=3' "$ARGV_LOG")" "workers= queue: play gets its 3 workers"
+
+# The memory: build reserves 3G of a 6 GiB budget, which leaves 2 workers of
+# 1536M. suite asks for 3, so it waits for build, then starts with its fair
+# share of 4, where without workers= it starts at once with 2. lint, a 2G
+# step without a runner, fits the 3G build leaves, but not beside the 4.5G
+# suite waits for, so it starts only after suite.
+{
+  plan_step build run - - "echo build:start >>$q_bud; sleep 0.6; echo build:end >>$q_bud"
+  plan_step prep run - - 'true'
+  plan_step suite run vitest prep "echo suite:start >>$q_bud; npx vitest run"
+  for i in 01 02 03 04 05 06 07 08; do plan_test suite "src/t$i.test.ts"; done
+  plan_step lint run - prep "echo lint:start >>$q_bud"
+  printf 'memory\tbuild\t%s\n' 3221225472
+  printf 'memory\tprep\t1\n'
+  printf 'workers\tsuite\t3\n'
+} >"$TMP/min-memory.plan"
+: >"$BUD_EV"
+: >"$ARGV_LOG"
+run_steps min-memory "$TMP/min-memory.plan" DEVBOX_TOKENS=4 DEVBOX_CGROUP_ROOT="$CG10"
+assert_eq "0" "$RC" "workers= memory: the steps pass: $ERR"
+assert_eq "build:start build:end suite:start lint:start" "$(tr '\n' ' ' <"$BUD_EV" | sed 's/ $//')" \
+  "workers= memory: suite waits until build frees its 3G, and lint does not take the memory suite waits for"
+assert_eq "$(printf '%s\n' run --maxWorkers=4)" "$(argv_call 1)" "workers= memory: then suite starts with its fair share, 4, in one go"
+assert_ok "workers= memory: a line says suite waits for the memory of 3 workers" \
+  grep -Eq '^\[[0-9]+ s\] suite waits for 3 workers: 4 of 4 tokens free, 3\.0G of 6\.0G memory free$' <<<"$OUT"
+
+# The caps: a grant of fewer than n tokens gives the whole grant, a step never
+# gets more workers than files, and with no step running the memory budget
+# does not take a worker below n.
+{
+  plan_step suite run vitest - 'npx vitest run'
+  for i in 01 02 03 04 05 06 07 08; do plan_test suite "src/t$i.test.ts"; done
+  printf 'workers\tsuite\t3\n'
+} >"$TMP/min-alone.plan"
+: >"$ARGV_LOG"
+run_steps min-grant "$TMP/min-alone.plan" DEVBOX_TOKENS=2
+assert_eq "$(printf '%s\n' run --maxWorkers=2)" "$(argv_call 1)" "workers=3 on a 2-token grant gets the whole grant, 2"
+: >"$ARGV_LOG"
+run_steps min-budget "$TMP/min-alone.plan" DEVBOX_TOKENS=12 DEVBOX_CGROUP_ROOT="$CG8"
+assert_eq "$(printf '%s\n' run --maxWorkers=3)" "$(argv_call 1)" "workers=3 alone in a 4 GiB budget of 2 workers still gets 3"
+assert_eq "1" "$(grep -cx -- --end-- "$ARGV_LOG")" "and runs in one go"
+{
+  plan_step suite run vitest - 'npx vitest run'
+  plan_test suite src/t1.test.ts
+  plan_test suite src/t2.test.ts
+  printf 'workers\tsuite\t4\n'
+} >"$TMP/min-files.plan"
+: >"$ARGV_LOG"
+run_steps min-files "$TMP/min-files.plan" DEVBOX_TOKENS=12
+assert_eq "$(printf '%s\n' run --maxWorkers=2)" "$(argv_call 1)" "workers=4 on a step of 2 files gets 2"
+
 # ── row D6: a step may run in a subfolder ────────────────────────────────────
 
 mkdir -p "$PROJ/service/tests" "$PROJ/web"
@@ -854,7 +988,11 @@ refused "a select step with no runner" 2 'names no runner' "$(plan_step x select
 refused "a file that starts with -" 3 'starts with -' "$(plan_step x narrow vitest - 'npx vitest run'; plan_file x --reporter=json)"
 refused "a test file that starts with -" 3 'starts with -' "$(plan_step x run vitest - 'npx vitest run'; plan_test x -x)"
 refused "a file outside the dir of its step" 3 'is outside service/' "$(plan_step x narrow pytest - pytest service/; plan_file x tests/test_a.py)"
-refused "a line of another kind" 2 'starts with step, file, test, memory or cgroup' 'hello'
+refused "a line of another kind" 2 'starts with step, file, test, memory, cgroup or workers' 'hello'
+refused "a workers line before its step" 2 'no step line above it' "$(printf 'workers\tx\t2\n'; plan_step x run vitest - 'npx vitest run')"
+refused "a workers line for a step with no runner" 3 'names no runner' "$(plan_step x run - - true; printf 'workers\tx\t2\n')"
+refused "a workers count of 0" 3 'not a whole number from 1' "$(plan_step x run vitest - 'npx vitest run'; printf 'workers\tx\t0\n')"
+refused "workers given twice" 4 'given twice' "$(plan_step x run vitest - 'npx vitest run'; printf 'workers\tx\t2\nworkers\tx\t3\n')"
 refused "a memory line before its step" 2 'no step line above it' "$(printf 'memory\tx\t1024\n'; plan_step x run - - true)"
 refused "a memory that is not a byte count" 3 'not a byte count' "$(plan_step x run - - true; printf 'memory\tx\t2G\n')"
 refused "a memory given twice" 4 'given twice' "$(plan_step x run - - true; printf 'memory\tx\t1024\nmemory\tx\t2048\n')"

@@ -1,0 +1,447 @@
+#!/bin/bash
+# The runtime of a rented VM: a Hetzner server or a DigitalOcean droplet. The
+# client ships this file and devbox-rented-idle in the VM's cloud-init user data,
+# and cloud-init runs `boot` once. The VM starts from the provider's plain Debian
+# image, so `boot` installs the server half itself from the public release tag the
+# client names, then sets the gate password. `watch` is the idle watcher, and
+# `block` keeps workspaces away from the metadata service.
+#
+# The user data contract. The client writes these files with cloud-init's
+# write_files, and this runtime reads nothing else from it:
+#
+#   /etc/devbox/rented/provider        0644  `hetzner` or `digitalocean`, one line
+#   /etc/devbox/rented/token           0600  root:root, the provider's API token,
+#                                            one line of [A-Za-z0-9_.-], 1 to 512
+#   /etc/devbox/rented/gate-password   0600  root:root, `devbox-gate:<password>` and
+#                                            a newline, which chpasswd reads
+#   /etc/devbox/rented/owner           0644  the rental's name, `devbox-` then
+#                                            [a-z0-9-], 63 characters at most, one line
+#   /etc/devbox/rented/idle-seconds    0644  1 to 28800, one line
+#   /etc/devbox/rented/release-line    0644  `<tag> <sha> <image@digest>`, one line:
+#                                            vX.Y.Z, 40 hex, and a reference that ends
+#                                            in @sha256:<64 hex>
+#   /usr/local/libexec/devbox/devbox-vm-runtime    0755  this file
+#   /usr/local/libexec/devbox/devbox-rented-idle   0644  server/bin/devbox-rented-idle
+#   ssh_keys: ed25519_private and ed25519_public, the host key the client pins  # gitleaks:allow (field names, no key)
+#   runcmd: [["/bin/bash", "/usr/local/libexec/devbox/devbox-vm-runtime", "boot"]]
+#
+# The runtime files travel in the user data and are not fetched with the clone: a
+# clone that fails must still leave a watcher that deletes the VM.
+#
+# Neither provider has a token scoped to one VM. A Hetzner token can delete every
+# server of its project, and a DigitalOcean token every droplet of its team. So the
+# token lives in a root-only file, the runtime removes the copies cloud-init keeps,
+# and the workspace containers cannot reach 169.254.169.254, where the user data
+# stays readable for the life of the VM. A gate runs any code as `dev` in a
+# workspace, and without the block that code could read the token and the gate
+# password with one curl. docs/reference.md tells the user to keep a provider
+# project or team for devbox alone, so the worst a leaked token can delete is devbox.
+#
+# The idle rule is devbox-rented-idle's. gate-root takes its shared lock for every
+# gate verb, so a gate in progress, and the `lock` verb that a run holds from its
+# start to its end, keep this VM alive.
+# shellcheck source=server/bin/devbox-rented-idle
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/devbox-rented-idle"
+RENTED_WHAT="rented server"
+
+VM_METADATA=http://169.254.169.254
+VM_REPOSITORY=https://github.com/launchwrighthq/devbox.git
+# Every path below sits under VM_ROOT, so tests/test-vm-runtime.sh runs the real
+# steps in a directory. It is empty on a VM.
+VM_ROOT="${VM_ROOT:-}"
+VM_PROVIDER=""
+
+vm_log() { echo "devbox-vm-runtime: $*" >&2; }
+
+# One API request with the token's header file, which only root can read. Prints
+# the body, or `null` for 404.
+vm_request() {
+  local method="$1" url="$2" response code
+  response="$RENTED_STATE/response.$BASHPID"
+  code=$(curl --silent --show-error --connect-timeout 10 --max-time 30 \
+    --request "$method" --header "@$RENTED_STATE/headers" \
+    --output "$response" --write-out '%{http_code}' "$url") || { rm -f "$response"; return 1; }
+  case "$code" in
+    200|201|202|204) cat "$response" ;;
+    404) printf 'null\n' ;;
+    *) vm_log "$method $url: HTTP $code; will retry"; rm -f "$response"; return 1 ;;
+  esac
+  rm -f "$response"
+}
+
+vm_not_confirmed() {
+  vm_log "the API does not confirm this server as $(cat "$RENTED_STATE/owner"); nothing deleted"
+  return 1
+}
+
+# ── the provider functions: the own id, the identity, the delete ─────────────
+#
+# The identity: the VM the API knows by this id has the name this client gave it
+# and the label or tag it set. A token of another project, or an id the metadata
+# service did not give, deletes nothing.
+
+hetzner_instance_id() {
+  curl --silent --fail --max-time 5 "$VM_METADATA/hetzner/v1/metadata/instance-id"
+}
+hetzner_identity() {
+  local response
+  response=$(vm_request GET "https://api.hetzner.cloud/v1/servers/$(cat "$RENTED_STATE/server-id")") || return 1
+  jq -e --argjson id "$(cat "$RENTED_STATE/server-id")" --arg owner "$(cat "$RENTED_STATE/owner")" \
+    '.server.id == $id and .server.name == $owner and .server.labels.devbox == "rented"' <<<"$response" >/dev/null \
+    || vm_not_confirmed
+}
+hetzner_terminate() {
+  vm_request DELETE "https://api.hetzner.cloud/v1/servers/$(cat "$RENTED_STATE/server-id")" >/dev/null
+}
+
+digitalocean_instance_id() {
+  curl --silent --fail --max-time 5 "$VM_METADATA/metadata/v1/id"
+}
+digitalocean_identity() {
+  local response
+  response=$(vm_request GET "https://api.digitalocean.com/v2/droplets/$(cat "$RENTED_STATE/server-id")") || return 1
+  jq -e --argjson id "$(cat "$RENTED_STATE/server-id")" --arg owner "$(cat "$RENTED_STATE/owner")" \
+    '.droplet.id == $id and .droplet.name == $owner and any(.droplet.tags[]?; . == "devbox:rented")' <<<"$response" >/dev/null \
+    || vm_not_confirmed
+}
+digitalocean_terminate() {
+  vm_request DELETE "https://api.digitalocean.com/v2/droplets/$(cat "$RENTED_STATE/server-id")" >/dev/null
+}
+
+rented_identity() { "${VM_PROVIDER}_identity"; }
+rented_terminate() { "${VM_PROVIDER}_terminate"; }
+
+# The provider word picks three functions by name, so it is checked against the
+# two that exist before anything is called by it.
+vm_provider_ok() {
+  case "$1" in hetzner|digitalocean) return 0 ;; *) return 1 ;; esac
+}
+
+# ── the metadata block ───────────────────────────────────────────────────────
+#
+# Docker evaluates DOCKER-USER first for every packet it forwards from a container,
+# and a workspace runs on the devbox bridge network, so this one rule is the block.
+# dockerd keeps the rules in DOCKER-USER when it starts, and creates the chain only
+# when it is missing, so the chain is made here when docker is not up yet. Each
+# watch pass checks the rule again: a firewall reload that flushes it would
+# otherwise open the metadata service for the rest of the rental with no message.
+#
+# The rule lives only in the kernel, so a reboot (provider maintenance, a kernel
+# update) removes it. Workspaces run with `--restart unless-stopped`, and dockerd
+# starts them during its own startup. Code planted in a workspace's writable layer
+# then ran before the watcher's first pass, which waits for docker.service, and one
+# curl read the token, the gate password and the host key from the user data.
+# devbox-rented-block.service therefore runs `block` before docker.service, and
+# docker.service requires it, so dockerd does not start without the rule.
+vm_block_metadata() {
+  iptables -w -n -L DOCKER-USER >/dev/null 2>&1 || iptables -w -N DOCKER-USER || return 1
+  iptables -w -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null \
+    || iptables -w -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP
+}
+
+# A provider's plain Debian image carries neither iptables nor git, and the block
+# and the clone each need one before docker.io brings its own dependencies.
+vm_need() {
+  local command="$1" package="$2"
+  command -v "$command" >/dev/null 2>&1 && return 0
+  apt-get update -qq </dev/null && apt-get install -y -qq "$package" </dev/null
+}
+
+# ── the scrub ────────────────────────────────────────────────────────────────
+#
+# cloud-init keeps the user data, and the cloud-config parsed from it, in files
+# that root reads and nothing on this VM needs again. Each one holds the token, the
+# gate password and the host's private key. The runtime keeps the one copy it
+# needs, $VM_ROOT/etc/devbox/rented/token, and removes the rest, then every other
+# file under the two cloud-init directories that still holds the token, the
+# password or a line of the private host key. grep reads the patterns from the
+# files, so no value becomes an argument. The host key is the client's pin for
+# this VM: a copy left in /var/lib/cloud lets whoever reads it later answer as this
+# VM, at this address, with the key the client trusts.
+vm_scrub() {
+  local conf="$VM_ROOT/etc/devbox/rented" f patterns=()
+  local -a known=()
+  for f in "$VM_ROOT"/var/lib/cloud/instances/*/ "$VM_ROOT/var/lib/cloud/instance/"; do
+    [ -d "$f" ] || continue
+    known+=("${f}user-data.txt" "${f}user-data.txt.i" "${f}cloud-config.txt" "${f}obj.pkl" "${f}vendor-data.txt" "${f}vendor-data.txt.i")
+  done
+  known+=("$VM_ROOT/run/cloud-init/instance-data-sensitive.json")
+  rm -f "${known[@]}"
+  [ -s "$conf/token" ] && patterns+=(-f "$conf/token")
+  # The password alone, without the "devbox-gate:" that chpasswd reads: a copy that
+  # cloud-init escaped or split keeps the value and not that prefix.
+  if [ -s "$conf/gate-password" ]; then
+    cut -d: -f2- "$conf/gate-password" >"$RENTED_STATE/password.pattern"
+    patterns+=(-f "$RENTED_STATE/password.pattern")
+  fi
+  # The base64 lines of the key, without its BEGIN and END lines, which every
+  # OpenSSH key shares: a copy that cloud-init stored as JSON joins the lines with
+  # a literal \n, and keeps each line whole.
+  if [ -s "$VM_ROOT/etc/ssh/ssh_host_ed25519_key" ]; then
+    # grep exits 1 when every line is a BEGIN or END line; the empty file is then
+    # left out of the patterns below.
+    grep -v -e '^-----' -e '^$' "$VM_ROOT/etc/ssh/ssh_host_ed25519_key" >"$RENTED_STATE/hostkey.pattern" || true
+    [ ! -s "$RENTED_STATE/hostkey.pattern" ] || patterns+=(-f "$RENTED_STATE/hostkey.pattern")
+  fi
+  [ "${#patterns[@]}" -gt 0 ] || return 0
+  # grep exits 1 when no file holds a secret, and 2 for a directory cloud-init
+  # never made; neither leaves a copy to remove.
+  grep -rlF "${patterns[@]}" "$VM_ROOT/var/lib/cloud" "$VM_ROOT/run/cloud-init" 2>/dev/null \
+    | while IFS= read -r f; do rm -f "$f"; vm_log "removed $f, which held the rental's secrets"; done \
+    || true
+  rm -f "$RENTED_STATE/password.pattern" "$RENTED_STATE/hostkey.pattern"
+}
+
+# ── the units ────────────────────────────────────────────────────────────────
+#
+# Write the two units, enable both, and start the watcher. Restart=always is what
+# keeps the idle deletion alive: a watcher that died with nobody to restart it
+# would leave the VM running, and billed, until a person noticed. The block unit
+# is enabled and not started: boot inserts the rule itself, and the unit is for
+# every later boot (see vm_block_metadata).
+vm_unit() {
+  local runtime="$1" units="$VM_ROOT/etc/systemd/system" unit
+  unit="$units/devbox-rented-block.service"
+  cat >"$unit.tmp" <<EOF
+[Unit]
+Description=devbox: block workspaces from the metadata service before docker starts
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash $runtime block
+
+[Install]
+RequiredBy=docker.service
+WantedBy=multi-user.target
+EOF
+  mv "$unit.tmp" "$unit"
+  unit="$units/devbox-rented-idle.service"
+  cat >"$unit.tmp" <<EOF
+[Unit]
+Description=devbox: delete this rented server when it has been idle
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/bin/bash $runtime watch
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  mv "$unit.tmp" "$unit"
+  systemctl daemon-reload \
+    && systemctl enable devbox-rented-block.service \
+    && systemctl enable --now devbox-rented-idle.service
+}
+
+# ── a failed boot step ───────────────────────────────────────────────────────
+#
+# A VM whose install failed takes no gate, because the gate password is set last,
+# and without this it billed until its idle time ended, up to eight hours. So a
+# failed step asks the API for the delete at once. The `deleting` marker makes
+# gate-root answer 75 to any verb that still arrives. A delete the API does not
+# accept is left to the watcher, which already runs and retries on every pass.
+vm_delete_self() {
+  local tries
+  for tries in 1 2 3; do
+    if rented_identity; then
+      touch "$RENTED_STATE/deleting"
+      rented_terminate && return 0
+    fi
+    [ "$tries" = 3 ] || sleep 10
+  done
+  vm_log "the API did not accept the delete; the idle watcher deletes this server after $(cat "$RENTED_STATE/idle-seconds")s"
+  return 1
+}
+
+vm_fail() {
+  vm_log "boot step $1 failed: $2; deleting this server"
+  # The step failed whether or not the API took the delete, and vm_delete_self
+  # names a delete it could not send.
+  vm_delete_self || return 1
+  return 1
+}
+
+# ── the install, steps 4 to 12 ───────────────────────────────────────────────
+
+# The pins of release.args go into install.sh's environment. Each line is
+# KEY=value; a blank line or a # line is skipped. The file is data, never sourced:
+# a malformed line fails the step by name, and a missing file fails it too, so an
+# install never runs without the pins the release image was built with.
+vm_export_args() {
+  local file="$1" line
+  [ -r "$file" ] || { vm_log "no $file in the release"; return 1; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|'#'*) continue ;; esac
+    [[ "$line" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] \
+      || { vm_log "release.args holds a line that is not KEY=value: $line"; return 1; }
+    export "${BASH_REMATCH[1]}=${BASH_REMATCH[2]}"
+  done <"$file"
+}
+
+# The feature names of release.features, one space-separated line on stdout.
+vm_features() {
+  local file="$1" word list=""
+  [ -r "$file" ] || { vm_log "no $file in the release"; return 1; }
+  # Word splitting on the file's content is the parse: names hold no space.
+  # shellcheck disable=SC2013
+  for word in $(grep -v '^[[:space:]]*#' "$file"); do
+    [[ "$word" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { vm_log "release.features names '$word', which is no feature name"; return 1; }
+    list="$list${list:+ }$word"
+  done
+  [ -n "$list" ] || { vm_log "release.features names no feature"; return 1; }
+  printf '%s\n' "$list"
+}
+
+# Debian 13's docker.io only recommends docker-cli, so docker-cli is installed by
+# name when docker.io left no docker command. This is server/install.sh's
+# DOCKER_REMOTE, written once more because the pull of step 9 needs docker before
+# install.sh runs; tests/test-vm-runtime.sh holds the two texts equal. eval runs
+# the constant in this shell.
+VM_DOCKER_INSTALL='command -v docker >/dev/null || (apt-get update -qq && apt-get install -y -qq docker.io && { command -v docker >/dev/null || apt-get install -y -qq docker-cli; })'
+
+# Run under rented_activity, so the idle watcher cannot delete the VM while it
+# installs: the watcher deletes only when it takes activity.lock exclusively, and
+# this holds it shared from step 4 to step 12.
+vm_install() {
+  local conf="$VM_ROOT/etc/devbox/rented" dir="$VM_ROOT/opt/devbox" line tag sha image head features
+  # install.sh copies files out of the clone into /usr/local, and cp keeps the
+  # source's mode bits under the umask. Boot's 077 would make the library and the
+  # gate program unreadable to the devbox-gate account, and every gate would fail.
+  umask 022
+
+  # 4. The release line, checked before any word of it reaches an argv.
+  IFS= read -r line <"$conf/release-line" || [ -n "${line:-}" ] || line=""
+  [[ "$line" =~ ^(v[0-9]+\.[0-9]+\.[0-9]+)\ ([0-9a-f]{40})\ ([a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64})$ ]] \
+    || { vm_fail 4 "$conf/release-line is not one line '<tag> <40-hex sha> <image@sha256:digest>'"; return 1; }
+  tag="${BASH_REMATCH[1]}" sha="${BASH_REMATCH[2]}" image="${BASH_REMATCH[3]}"
+  { printf '%s\n' "$line" >"$conf/release.tmp" && mv "$conf/release.tmp" "$conf/release"; } \
+    || { vm_fail 4 "could not write $conf/release"; return 1; }
+
+  # 5. The token sits in cloud-init's copies while they exist, so they go before
+  # the long install.
+  vm_scrub || { vm_fail 5 "could not remove cloud-init's copies of the user data"; return 1; }
+
+  # 6. The sha, not the tag, is the trust anchor: a tag stays where it is only
+  # while a repository ruleset holds, and this clone runs as root.
+  vm_need git git || { vm_fail 6 "could not install git"; return 1; }
+  rm -rf "${dir:?}"
+  git clone --quiet --depth 1 --branch "$tag" -c advice.detachedHead=false "$VM_REPOSITORY" "$dir" \
+    || { vm_fail 6 "could not clone devbox $tag from $VM_REPOSITORY"; return 1; }
+  # A HEAD that does not resolve leaves head empty, which no sha equals.
+  head="$(git -C "$dir" rev-parse --verify --quiet HEAD)" || head=""
+  [ "$head" = "$sha" ] \
+    || { vm_fail 6 "devbox $tag is commit ${head:-unknown}, but the release line pins $sha"; return 1; }
+
+  # 7.
+  bash "$dir/infra/bootstrap.sh" --firewall=1 --ssh-port=22 \
+    || { vm_fail 7 "infra/bootstrap.sh --firewall=1 --ssh-port=22"; return 1; }
+
+  # 8.
+  eval "$VM_DOCKER_INSTALL" || { vm_fail 8 "could not install docker"; return 1; }
+
+  # 9.
+  docker pull --quiet "$image" >/dev/null || { vm_fail 9 "docker pull $image"; return 1; }
+
+  # 10. In a subshell, so the pins reach install.sh and nothing after it.
+  features="$(vm_features "$dir/server/workspace/release.features")" \
+    || { vm_fail 10 "server/workspace/release.features of $tag"; return 1; }
+  ( vm_export_args "$dir/server/workspace/release.args" \
+      && bash "$dir/server/install.sh" --local --workspace-image "$image" --features "$features" ) \
+    || { vm_fail 10 "server/install.sh --local"; return 1; }
+
+  # 11.
+  "$dir/server/bin/devbox-image-check" --local "$image" "$features" \
+    || { vm_fail 11 "devbox-image-check --local $image"; return 1; }
+
+  # 12. LAST: the client reads an accepted password as "ready".
+  if [ -f "$conf/gate-password" ]; then
+    chpasswd <"$conf/gate-password" || { vm_fail 12 "chpasswd for devbox-gate"; return 1; }
+    rm -f "$conf/gate-password"
+  fi
+}
+
+# Run once by cloud-init. The order is the security: the idle watcher first, so a
+# VM that fails a later step still deletes itself; the metadata block next; the
+# scrub before the long install; the gate password LAST. The client reads an
+# accepted password as "ready", so no gate reaches a workspace before the block
+# and the install are in place. The cloud-config chpasswd module would have set
+# the password before runcmd ran.
+vm_boot() {
+  local conf="$VM_ROOT/etc/devbox/rented" id="" provider="" owner="" idle="" token="" tries
+  umask 077
+  mkdir -p "$RENTED_STATE"
+  export DEBIAN_FRONTEND=noninteractive
+  read -r provider <"$conf/provider" || [ -n "$provider" ] || provider=""
+  read -r owner <"$conf/owner" || [ -n "$owner" ] || owner=""
+  read -r idle <"$conf/idle-seconds" || [ -n "$idle" ] || idle=""
+  read -r token <"$conf/token" || [ -n "$token" ] || token=""
+  vm_provider_ok "$provider" || { vm_log "no valid provider in $conf/provider"; return 2; }
+  [[ "$owner" =~ ^devbox-[a-z0-9-]{1,56}$ ]] || { vm_log "no valid owner name in $conf/owner"; return 2; }
+  if ! [[ "$idle" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$idle" -gt 28800 ]; then
+    vm_log "no valid idle time in $conf/idle-seconds"; return 2
+  fi
+  # The check also keeps a quote or a newline out of the header file.
+  [[ "$token" =~ ^[A-Za-z0-9_.-]{1,512}$ ]] || { vm_log "no valid token in $conf/token"; return 2; }
+  VM_PROVIDER="$provider"
+
+  # 1. Without the id nothing can delete this VM; the client's readiness wait
+  # ends and the client deletes it.
+  for tries in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    id=$("${provider}_instance_id") && [[ "$id" =~ ^[0-9]+$ ]] && break
+    id=""
+    [ "$tries" = 12 ] || sleep 5
+  done
+  [ -n "$id" ] || { vm_log "boot step 1 failed: the metadata service gave no server id"; return 1; }
+  printf '%s\n' "$id" >"$RENTED_STATE/server-id"
+  printf '%s\n' "$provider" >"$RENTED_STATE/provider"
+  printf '%s\n' "$owner" >"$RENTED_STATE/owner"
+  printf '%s\n' "$idle" >"$RENTED_STATE/idle-seconds"
+  printf 'Authorization: Bearer %s\n' "$token" >"$RENTED_STATE/headers"
+  unset token
+  # A restart of this step must not reset the clock of a VM that sat idle.
+  [ -s "$RENTED_STATE/idle-since" ] || rented_touch
+
+  # 2.
+  vm_unit "$(readlink -f "${BASH_SOURCE[0]}")" \
+    || { vm_fail 2 "could not start devbox-rented-idle.service"; return 1; }
+  # 3.
+  vm_need iptables iptables || { vm_fail 3 "could not install iptables"; return 1; }
+  vm_block_metadata \
+    || { vm_fail 3 "could not block the metadata service for workspaces; the gate password stays locked"; return 1; }
+  # 4 to 12.
+  rented_activity vm_install || return 1
+  echo "==> devbox: rented server $id ready; it deletes itself after ${idle}s with no gate"
+}
+
+# The watcher's pass before each idle check.
+rented_pass() {
+  vm_block_metadata || vm_log "could not restore the metadata block for workspaces"
+}
+
+vm_main() {
+  # Not under /run, a tmpfs: a VM that rebooted would lose its clock and its id,
+  # and a watcher that cannot read them never deletes the VM.
+  # gate-root reads the same directory.
+  RENTED_STATE="$VM_ROOT/var/lib/devbox-rented"
+  local action="${1:-}"
+  case "$action" in
+    boot) vm_boot ;;
+    watch)
+      read -r VM_PROVIDER <"$RENTED_STATE/provider" || VM_PROVIDER=""
+      vm_provider_ok "$VM_PROVIDER" || { vm_log "no valid provider in $RENTED_STATE/provider; boot has not run"; return 2; }
+      rented_watch ;;
+    block)
+      vm_block_metadata || { vm_log "could not block the metadata service for workspaces; docker.service does not start"; return 1; } ;;
+    *) vm_log 'use boot, watch or block'; return 2 ;;
+  esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  set -euo pipefail
+  vm_main "$@"
+fi

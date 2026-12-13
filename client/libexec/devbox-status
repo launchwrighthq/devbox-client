@@ -38,14 +38,16 @@ source "$_here/devbox-config"
 source "$_here/devbox-transport"
 # shellcheck source=client/libexec/devbox-targets
 source "$_here/devbox-targets"
-# The provider HTTP request and the RunPod name rule. Then
-# devbox-hetzner, which defines functions and runs nothing when sourced: the
-# Hetzner name rule, its API call, and hetzner_use, which points the transport
-# at the rented server as verify does.
+# The rented-target core: the provider HTTP request, the RunPod name rule, and
+# rented_use, which points the transport at a rented server as verify does.
+# Then the Hetzner and DigitalOcean adapters: their name rules and their VM
+# lists. All three define functions and run nothing when sourced.
 # shellcheck source=client/libexec/devbox-rented
 source "$_here/devbox-rented"
-# shellcheck source=client/libexec/devbox-hetzner
-source "$_here/devbox-hetzner"
+# shellcheck source=client/libexec/devbox-provider-hetzner
+source "$_here/devbox-provider-hetzner"
+# shellcheck source=client/libexec/devbox-provider-digitalocean
+source "$_here/devbox-provider-digitalocean"
 DEVBOX_GUARD_WHO="devbox status"
 
 USAGE="usage: devbox status [--watch] [--interval <seconds>] [--target <name>]"
@@ -139,6 +141,7 @@ PROVIDERS=()
 for p in ${DEVBOX_RENTED[@]+"${DEVBOX_RENTED[@]}"}; do PROVIDERS+=("$p"); done
 case " ${PROVIDERS[*]-} " in *" runpod "*) ;; *) [ -z "${RUNPOD_KEY:-}" ] || PROVIDERS+=(runpod) ;; esac
 case " ${PROVIDERS[*]-} " in *" hetzner "*) ;; *) [ -z "${HCLOUD_TOKEN:-}" ] || PROVIDERS+=(hetzner) ;; esac
+case " ${PROVIDERS[*]-} " in *" digitalocean "*) ;; *) [ -z "${DIGITALOCEAN_TOKEN:-}" ] || PROVIDERS+=(digitalocean) ;; esac
 if [ "${#DEVBOX_DEPLOYED[@]}" -eq 0 ] && [ "${#PROVIDERS[@]}" -eq 0 ]; then
   echo "devbox status: $NO_TARGET ($DEVBOX_ENV names neither)" >&2
   exit 2
@@ -149,7 +152,7 @@ if [ "$ONLY_GIVEN" = 1 ]; then
   case "$ONLY" in
     # A provider the file does not name still gets its block, which then says
     # it has no key: the developer asked for that provider by name.
-    runpod|hetzner) SHOWN=(); PROVIDERS=("$ONLY") ;;
+    runpod|hetzner|digitalocean) SHOWN=(); PROVIDERS=("$ONLY") ;;
     *)
       case " ${DEVBOX_DEPLOYED[*]-} " in
         *" $ONLY "*) SHOWN=("$ONLY"); PROVIDERS=() ;;
@@ -178,27 +181,43 @@ WORK="$(mktemp -d "$PRIV/status.XXXXXX")" || { echo "devbox status: cannot creat
 # Every target's master ends with this run, not 60 seconds after it.
 trap 'devbox_targets_close_all; rm -rf "$WORK"' EXIT
 
-# The rented Hetzner server runs the full server half, so
-# once it is ready it is a target, at DEVBOX_TARGET_HETZNER, as verify reaches
-# it. hetzner_use sets that address, the pin and the server's own gate
+# A rented VM, a Hetzner server or a DigitalOcean droplet, runs the full server
+# half, so once it is ready it is a target, at DEVBOX_TARGET_<PROVIDER>, as
+# verify reaches it. rented_use sets that address, the pin and the VM's own gate
 # password from this worktree's record. The record is read and never written:
-# its known_hosts file goes to this run's private dir. The server gets the
-# status verb only after the API says it runs, so a server that deleted
-# itself is a billing row and not an unreachable target.
-HZ_TARGET=0
-HZ_SELF=""
-HZ_RUNNING=0
-case " ${PROVIDERS[*]-} " in *" hetzner "*)
-  if [[ "${HCLOUD_TOKEN:-}" =~ ^[A-Za-z0-9]{1,256}$ ]] && command -v jq >/dev/null 2>&1 \
-     && command -v ssh-keygen >/dev/null 2>&1; then
-    HZ_STATE="$(git rev-parse --path-format=absolute --git-dir 2>/dev/null)/devbox-hetzner"
-    if hetzner_live && hetzner_use "$WORK/hetzner.known_hosts" 2>/dev/null; then
-      HZ_TARGET=1
-      HZ_SELF="$HZ_STATE"
+# its known_hosts file goes to this run's private dir. The VM gets the status
+# verb only after the API says it runs, so a VM that deleted itself is a billing
+# row and not an unreachable target.
+#
+# VMS lists the VM providers of the view, in PROVIDERS order. VM_TARGET[p] is 1
+# when this checkout's record names a live VM of p, VM_SELF[p] is that record's
+# directory, and VM_RUNNING[p] is 1 while the API says that VM runs.
+# The token rule of each VM adapter's settings: it also keeps a quote or a
+# newline out of the header file that carries the token.
+vm_token_ok() {
+  case "$1" in
+    hetzner) [[ "${HCLOUD_TOKEN:-}" =~ ^[A-Za-z0-9]{1,256}$ ]] ;;
+    digitalocean) [[ "${DIGITALOCEAN_TOKEN:-}" =~ ^[A-Za-z0-9_]{1,256}$ ]] ;;
+    *) return 1 ;;
+  esac
+}
+VMS=()
+declare -A VM_TARGET=() VM_SELF=() VM_RUNNING=()
+vm_any=0
+for p in ${PROVIDERS[@]+"${PROVIDERS[@]}"}; do
+  devbox_rented_vm "$p" || continue
+  VMS+=("$p")
+  VM_TARGET[$p]=0; VM_SELF[$p]=""; VM_RUNNING[$p]=0
+  if vm_token_ok "$p" && command -v jq >/dev/null 2>&1 && command -v ssh-keygen >/dev/null 2>&1; then
+    # rented_select fails outside a git checkout, which then has no record.
+    if rented_select "$p" 2>/dev/null && rented_live && rented_use "$WORK/$p.known_hosts" 2>/dev/null; then
+      VM_TARGET[$p]=1
+      VM_SELF[$p]="$RENTED_DIR"
+      vm_any=1
     fi
-  fi ;;
-esac
-if [ "${#SHOWN[@]}" -eq 0 ] && [ "$HZ_TARGET" = 1 ]; then
+  fi
+done
+if [ "${#SHOWN[@]}" -eq 0 ] && [ "$vm_any" = 1 ]; then
   devbox_probe_limits_ok || exit 2
 fi
 
@@ -415,11 +434,12 @@ done
 target_line() {  # $1 the name, $2 the rest, already painted
   printf '%-*s%s\n' "$COL" "$1" "$2"
 }
-# Each target's place in the target order, the rented Hetzner server last: the
-# table keeps that order within each of its groups.
+# Each target's place in the target order, the rented VMs last: the table keeps
+# that order within each of its groups.
 declare -A TIDX=()
-for name in ${SHOWN[@]+"${SHOWN[@]}"}; do TIDX[$name]=$((${#TIDX[@]} + 1)); done
-[ -n "${TIDX[hetzner]+x}" ] || TIDX[hetzner]=$((${#TIDX[@]} + 1))
+for name in ${SHOWN[@]+"${SHOWN[@]}"} ${VMS[@]+"${VMS[@]}"}; do
+  [ -n "${TIDX[$name]+x}" ] || TIDX[$name]=$((${#TIDX[@]} + 1))
+done
 # render_target fills these: the target line, or the failure line that takes
 # its place, and the table rows of that target.
 SRV_TEXT=""
@@ -1056,11 +1076,11 @@ no_task_line() {
 # the provider's account, joined on the rental name.
 #
 # Status sends GET alone and writes no record. `devbox runpod status` clears the
-# record of a gone pod through runpod_down, which can DELETE. A read-only view
+# record of a gone pod through the core's rented_down, which can DELETE. A read-only view
 # that sometimes deletes would make every watch refresh a possible delete, so
 # the view names the repair and leaves it to the developer.
 #
-# A provider job prints `<exit code> <1 when this checkout's Hetzner server
+# A provider job prints `<exit code> <1 when this checkout's rented VM
 # runs>` on its first line, then one row per line without the provider's name:
 # rent_compose puts the name in front of the first row, and an indent in front
 # of the rest.
@@ -1107,6 +1127,7 @@ rent_api_error() {
   m="$(tail -n 1 "$1" 2>/dev/null)" || true
   m="${m#devbox runpod: }"
   m="${m#devbox hetzner: }"
+  m="${m#devbox digitalocean: }"
   m="$(printable "$m")"
   printf '%s' "${m:-no answer}"
 }
@@ -1323,40 +1344,54 @@ rent_runpod() (
   rent_print
 )
 
-# Hetzner: the records of every worktree and one GET /servers
-# filtered to the devbox label. The first line says whether this checkout's own
-# server runs, which makes it a target.
-rent_hetzner() (
-  RENT_CUR='EUR '
+# A rented VM provider, Hetzner or DigitalOcean, $1: the records of every
+# worktree and one GET of the provider's VMs that carry the devbox label or
+# tag. The first line says whether this checkout's own VM runs, which makes it
+# a target. One function for both, because a second copy of these rows drifts
+# from the first, as devbox-gc's copy of the version parse once did.
+rent_vm() (
+  local p="$1"
   set +e
   local now errf api rc=0 tsv="" id name st typ cr wt dir line rtype created hourly running=0
+  local key token brand noun list filter
   local -a RNAMES=() RTEXT=() RCONT=() F=() order=()
   local -A S_ID=() S_STATUS=() S_TYPE=() S_CREATED=() KNOWN=()
   local RHEAD="" RSUM="" S_N=0 S_H=0 S_COST=0 S_UNPRICED=0
-  if [ -z "${HCLOUD_TOKEN:-}" ]; then printf '0 0\nno key in .devbox.env, not checked\n'; exit 0; fi
-  # The rule devbox-hetzner applies: it also keeps a quote or a newline out of
-  # the header file that carries the token.
-  if ! [[ "$HCLOUD_TOKEN" =~ ^[A-Za-z0-9]{1,256}$ ]]; then
-    printf '2 0\n%s\n' "$(paint red "HCLOUD_TOKEN in .devbox.env is not a Hetzner Cloud API token, not checked")"; exit 0
+  # Each provider's VMs as rows of id, name, status, type and creation epoch,
+  # the status `running` for a VM that runs: DigitalOcean says `active`.
+  # Hetzner bills in EUR and DigitalOcean in USD.
+  case "$p" in
+    hetzner)
+      RENT_CUR='EUR ' key=HCLOUD_TOKEN token="Hetzner Cloud API token" brand=Hetzner noun=server list=/servers
+      filter='(.servers // [])[] | select(type == "object" and .labels.devbox == "rented")
+        | [(.id // "" | tostring), (.name // "" | tostring), (.status // "" | tostring),
+           (.server_type.name // "" | tostring), ((.created | epoch) // "" | tostring)]' ;;
+    digitalocean)
+      RENT_CUR='$' key=DIGITALOCEAN_TOKEN token="DigitalOcean API token" brand=DigitalOcean noun=droplet list=/droplets
+      filter='(.droplets // [])[] | select(type == "object" and any(.tags[]?; . == "devbox:rented"))
+        | [(.id // "" | tostring), (.name // "" | tostring),
+           (if .status == "active" then "running" else (.status // "" | tostring) end),
+           (.size_slug // "" | tostring), ((.created_at | epoch) // "" | tostring)]' ;;
+    *) printf '1 0\n%s\n' "$(paint red "no VM provider $p")"; exit 0 ;;
+  esac
+  if [ -z "${!key:-}" ]; then printf '0 0\nno key in .devbox.env, not checked\n'; exit 0; fi
+  if ! vm_token_ok "$p"; then
+    printf '2 0\n%s\n' "$(paint red "$key in .devbox.env is not a $token, not checked")"; exit 0
   fi
   rent_tools_ok || exit 0
   now="$(date +%s)"
-  errf="$WORK/hetzner.err.$BASHPID"
-  # 50 is the most one page holds. A laptop with more than 50 devbox servers
-  # has a problem this view would not hide: the sum row counts 50.
-  api="$(HZ_STATE="$WORK" hetzner_api GET '/servers?label_selector=devbox%3Drented&per_page=50' 2>"$errf")" || rc=$?
+  errf="$WORK/$p.err.$BASHPID"
+  api="$(RENTED_DIR="$WORK" "${p}_list_rentals" 2>"$errf")" || rc=$?
   if [ "$rc" -eq 0 ]; then
-    tsv="$(jq -r "$RENT_EPOCH"' if type == "object" or . == null then (.servers // [])[] else error("not an object") end
-      | select(type == "object" and .labels.devbox == "rented")
-      | [(.id // "" | tostring), (.name // "" | tostring), (.status // "" | tostring),
-         (.server_type.name // "" | tostring), ((.created | epoch) // "" | tostring)] | @tsv' <<<"$api" 2>/dev/null)" \
-      || { rc=1; echo "GET /servers: an answer this client cannot read" >"$errf"; }
+    tsv="$(jq -r "$RENT_EPOCH"' if type == "object" or . == null then . else error("not an object") end
+      | '"$filter"' | @tsv' <<<"$api" 2>/dev/null)" \
+      || { rc=1; echo "GET $list: an answer this client cannot read" >"$errf"; }
   fi
   if [ "$rc" -ne 0 ]; then
-    RHEAD="$(paint red "the Hetzner API call failed: $(rent_api_error "$errf")")"
+    RHEAD="$(paint red "the $brand API call failed: $(rent_api_error "$errf")")"
   else
     while IFS=$'\t' read -r id name st typ cr; do
-      hetzner_owner_name "$name" || continue
+      "${p}_owner_name" "$name" || continue
       [[ "$id" =~ ^[0-9]{1,15}$ ]] || continue
       [[ "$st" =~ ^[a-z]{1,20}$ ]] || st="-"
       [[ "$typ" =~ ^[a-z0-9-]{1,32}$ ]] || typ="-"
@@ -1378,35 +1413,32 @@ rent_hetzner() (
     KNOWN[$name]=1
     RNAMES+=("$wt"); RCONT+=("")
     if [ "$rc" -ne 0 ]; then
-      RTEXT+=("record says server ${id:-with no id}, not checked")
+      RTEXT+=("record says $noun ${id:-with no id}, not checked")
     elif [ -z "${S_ID[$name]+x}" ]; then
-      RTEXT+=("$(paint yellow "record says server ${id:-with no id}, Hetzner has no such server: devbox hetzner down in that worktree clears the record")")
+      RTEXT+=("$(paint yellow "record says $noun ${id:-with no id}, $brand has no such $noun: devbox $p down in that worktree clears the record")")
     else
-      F=("server ${S_ID[$name]}" "$rtype")
+      F=("$noun ${S_ID[$name]}" "$rtype")
       [ "${S_STATUS[$name]}" = running ] || F+=("${S_STATUS[$name]}")
       rent_money_fields "$hourly" "$created" "$now"
       RTEXT+=("$(join_fields "${F[@]}")")
-      if [ "$dir" = "$HZ_SELF" ] && [ "${S_STATUS[$name]}" = running ]; then running=1; fi
+      if [ "$dir" = "${VM_SELF[$p]-}" ] && [ "${S_STATUS[$name]}" = running ]; then running=1; fi
     fi
-  done < <(rent_records devbox-hetzner server.json)
+  done < <(rent_records "devbox-$p" server.json)
   for name in ${order[@]+"${order[@]}"}; do
     [ -z "${KNOWN[$name]+x}" ] || continue
-    F=("server ${S_ID[$name]}" "$name" "${S_TYPE[$name]}")
+    F=("$noun ${S_ID[$name]}" "$name" "${S_TYPE[$name]}")
     [ "${S_STATUS[$name]}" = running ] || F+=("${S_STATUS[$name]}")
     # No record, so no price recorded at its creation.
     rent_money_fields "" "${S_CREATED[$name]}" "$now"
     RNAMES+=("not recorded"); RTEXT+=("$(join_fields "${F[@]}")"); RCONT+=("")
   done
-  rent_sum server
+  rent_sum "$noun"
   if [ "$rc" -eq 0 ]; then printf '0 %s\n' "$running"; else printf '1 0\n'; fi
   rent_print
 )
 
 rent_job() {
-  case "$1" in
-    runpod) rent_runpod ;;
-    hetzner) rent_hetzner ;;
-  esac
+  if [ "$1" = runpod ]; then rent_runpod; elif devbox_rented_vm "$1"; then rent_vm "$1"; fi
 }
 
 # The rows of a provider job's file, the first after the provider's name and
@@ -1556,10 +1588,9 @@ watch_collect() {
     case "$name" in
       *.rent)
         p="${name%.rent}"
-        # The rented Hetzner server is asked the status verb only while the
-        # API says it runs.
-        if [ "$p" = hetzner ]; then
-          if [ "${head#* }" = 1 ]; then HZ_RUNNING=1; else HZ_RUNNING=0; fi
+        # A rented VM is asked the status verb only while the API says it runs.
+        if devbox_rented_vm "$p"; then
+          if [ "${head#* }" = 1 ]; then VM_RUNNING[$p]=1; else VM_RUNNING[$p]=0; fi
         fi
         RENT_LEAD[$p]="$(rent_compose "$p" "$WORK/$name")"
         LOCAL_DIRTY=1 ;;
@@ -1604,10 +1635,13 @@ watch_refresh() {
 }
 
 # The targets whose line and rows the view shows now: every deployed target,
-# and the rented Hetzner server while the API says it runs.
+# and each rented VM of this checkout while the API says it runs.
 watch_targets() {
+  local p
   WT_LIST=(${SHOWN[@]+"${SHOWN[@]}"})
-  [ "$HZ_TARGET" != 1 ] || [ "$HZ_RUNNING" != 1 ] || WT_LIST+=(hetzner)
+  for p in ${VMS[@]+"${VMS[@]}"}; do
+    [ "${VM_TARGET[$p]}" != 1 ] || [ "${VM_RUNNING[$p]}" != 1 ] || WT_LIST+=("$p")
+  done
 }
 
 # The table from the newest answer of each target shown, and this laptop's
@@ -1773,28 +1807,28 @@ for name in ${SHOWN[@]+"${SHOWN[@]}"}; do
   status_one "$name" >"$WORK/$name" 2>/dev/null &
 done
 for p in ${PROVIDERS[@]+"${PROVIDERS[@]}"}; do
-  case "$p" in
-    hetzner)
-      {
-        rent_job hetzner >"$WORK/hetzner.rent" 2>/dev/null || true
-        hz_head=""
-        IFS= read -r hz_head <"$WORK/hetzner.rent" || true
-        if [ "$HZ_TARGET" = 1 ] && [ "${hz_head#* }" = 1 ]; then
-          status_one hetzner >"$WORK/hetzner" 2>/dev/null || true
-        fi
-      } & ;;
-    *) rent_job "$p" >"$WORK/$p.rent" 2>/dev/null & ;;
-  esac
+  if devbox_rented_vm "$p"; then
+    {
+      rent_job "$p" >"$WORK/$p.rent" 2>/dev/null || true
+      vm_head=""
+      IFS= read -r vm_head <"$WORK/$p.rent" || true
+      if [ "${VM_TARGET[$p]}" = 1 ] && [ "${vm_head#* }" = 1 ]; then
+        status_one "$p" >"$WORK/$p" 2>/dev/null || true
+      fi
+    } &
+  else
+    rent_job "$p" >"$WORK/$p.rent" 2>/dev/null &
+  fi
 done
 wait
 
-# The target lines in target order, the rented Hetzner server last, then the
-# table, then the rentals. The exit code is the first failure in that order.
+# The target lines in target order, the rented VMs last, then the table, then
+# the rentals. The exit code is the first failure in that order.
 build_project_names
 servers=""
 rows=""
-for name in ${SHOWN[@]+"${SHOWN[@]}"} hetzner; do
-  [ "$name" != hetzner ] || [ -e "$WORK/hetzner" ] || continue
+for name in ${SHOWN[@]+"${SHOWN[@]}"} ${VMS[@]+"${VMS[@]}"}; do
+  case " ${VMS[*]-} " in *" $name "*) [ -e "$WORK/$name" ] || continue ;; esac
   render_target "$name" "$WORK/$name" "${TIDX[$name]}"
   servers+="$SRV_TEXT"
   rows+="$ROW_TEXT"

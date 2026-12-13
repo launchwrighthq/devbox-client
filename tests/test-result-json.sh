@@ -80,6 +80,8 @@ assert_ok "a failed step carries outcome, seconds, code and its failed files" \
 assert_ok "a failed step with no failed file has an empty list" \
   grep -qF '{"name":"typecheck","key":"k-tc","outcome":"fail","seconds":9,"code":2,"mode":"full","failed_files":[]}' <<<"$json"
 assert_ok "a carried step is listed too" grep -qF '"name":"build","key":"k-b","outcome":"carried"' <<<"$json"
+assert_ok "the unfinished files are a key of their own after the steps, each with its step" \
+  grep -qF '"unfinished_files":[{"step":"test","path":"src/e.test.ts"}]}' <<<"$json"
 # A brace or bracket the printf left open is the commonest hand-built JSON bug.
 balance="$(printf '%s' "$json" | awk '{ o = gsub(/[{[]/, ""); c = gsub(/[]}]/, ""); print o - c }')"
 assert_eq 0 "$balance" "every brace and bracket closes (no string here holds one)"
@@ -89,6 +91,8 @@ if py_json 'len(d["steps"])' <<<"$json" >/dev/null 2>&1; then
   assert_eq "['src/a.test.ts', 'src/c d.test.ts']" "$(py_json 'd["steps"][1]["failed_files"]' <<<"$json")" \
     "and the failed files of test"
   assert_eq "True" "$(py_json 'd["complete"] is True' <<<"$json")" "and a boolean complete"
+  assert_eq "[{'step': 'test', 'path': 'src/e.test.ts'}]" "$(py_json 'd["unfinished_files"]' <<<"$json")" \
+    "and the unfinished files"
 else
   rc=0; py_json 1 </dev/null >/dev/null 2>&1 || rc=$?
   if [ "$rc" -eq 3 ]; then
@@ -114,6 +118,20 @@ if command -v python3 >/dev/null 2>&1; then
   assert_eq "tests/a\"quote.py|tests/back\\slash.py|tests/bell$(printf '\a')x.py" \
     "$(py_json '"|".join(d["steps"][0]["failed_files"])' <<<"$json")" "python3 reads every escaped path back byte for byte"
 fi
+
+echo "-- a stopped gate: a step with no line of its own"
+# A gate stopped by a SIGTERM records no step line for the step that still ran,
+# so its unfinished files are reachable only through the key of their own.
+new_repo stopped
+write_record "$R1" 0 "step|lint|k-lint|pass|4|0|full" "file|test|vitest|src/a.test.ts|fail" \
+  "file|test|vitest|src/c.test.ts|open"
+json="$(bash "$RESULT" --json)"
+assert_ok "the unfinished file of a step that did not end is listed" \
+  grep -qF '"unfinished_files":[{"step":"test","path":"src/c.test.ts"}]}' <<<"$json"
+new_repo stopped-none
+write_record "$R1" 1 "step|lint|k-lint|pass|4|0|full"
+assert_ok "a record with no unfinished file has an empty list" \
+  grep -qF '"unfinished_files":[]}' <<<"$(bash "$RESULT" --json)"
 
 echo "-- a green gate and no record"
 new_repo green

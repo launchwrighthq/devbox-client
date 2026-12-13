@@ -117,6 +117,20 @@ devbox_config_paths_ok() {
   done
 }
 
+# DEVBOX_RUNPOD_IMAGE is deprecated: a RunPod pod runs the release's workspace
+# image, so the value is ignored. Projects set it in their committed
+# .devbox/config.env, and a refusal would make every one of them change its
+# config within a minor, so a file that sets it still parses, with one line
+# that names the key and the release that removes it. One line per run: verify
+# reads both files, and two lines for one key read as two problems. $1 the file.
+DEVBOX_RUNPOD_IMAGE_NOTED=0
+devbox_runpod_image_note() {
+  case "$DEVBOX_KV_SEEN" in *" DEVBOX_RUNPOD_IMAGE "*) ;; *) return 0 ;; esac
+  [ "$DEVBOX_RUNPOD_IMAGE_NOTED" = 0 ] || return 0
+  DEVBOX_RUNPOD_IMAGE_NOTED=1
+  echo "devbox: $1 sets DEVBOX_RUNPOD_IMAGE, which is deprecated and ignored: a RunPod pod runs the release's workspace image. devbox 5.0.0 removes the key; delete the line." >&2
+}
+
 # shellcheck disable=SC2034  # DEVBOX_RERUN_CONFIG is read by devbox-verify
 devbox_config_parse() {
   local file="$1" image="${DEVBOX_RUNPOD_IMAGE:-}" key rc=0 rerun_file
@@ -131,6 +145,7 @@ devbox_config_parse() {
   rerun_file="${DEVBOX_RERUN-}"
   if [ -n "$rerun_env_set" ]; then DEVBOX_RERUN="$rerun_env"; else unset DEVBOX_RERUN; fi
   [ "$rc" = 0 ] || return 2
+  devbox_runpod_image_note "$file"
   # The image is a default: a developer's .devbox.env, read first, may pick another.
   [ -z "$image" ] || DEVBOX_RUNPOD_IMAGE="$image"
   DEVBOX_SETUP_DEFAULT=0
@@ -448,10 +463,21 @@ devbox_config_load() {
 # DEVBOX_TARGET_<NAME>_HOSTKEY. A target name holds no underscore, so the
 # second can never be read as the address of a target named <NAME>_HOSTKEY.
 DEVBOX_ENV_KEYS=" DEVBOX_TARGETS DEVBOX_GATE_PASSWORD DEVBOX_RENT RUNPOD_KEY HCLOUD_TOKEN \
+DIGITALOCEAN_TOKEN \
 DEVBOX_MAX_QUEUE_WAIT DEVBOX_QUEUE_FULL_ACTION DEVBOX_RUNPOD_IMAGE DEVBOX_RUNPOD_CPUS \
 DEVBOX_RUNPOD_IDLE_SECONDS DEVBOX_RUNPOD_MAX_HOURLY DEVBOX_RUNPOD_REGIONS \
 DEVBOX_HETZNER_SERVER_TYPE DEVBOX_HETZNER_LOCATION DEVBOX_HETZNER_IDLE_SECONDS \
+DEVBOX_DIGITALOCEAN_SIZE DEVBOX_DIGITALOCEAN_REGION DEVBOX_DIGITALOCEAN_IDLE_SECONDS \
 DEVBOX_AFFINITY_GRACE DEVBOX_REJOIN_SECONDS "
+
+# The rented providers whose rental is a VM that runs the server half, which a
+# gate reaches through the gate transport like a deployed target. RunPod's pod is
+# the workspace itself. verify, status and doctor share this one list, because a
+# provider added to one copy and not another would rent a VM that status cannot
+# show.
+devbox_rented_vm() {
+  case "${1-}" in hetzner|digitalocean) return 0 ;; *) return 1 ;; esac
+}
 DEVBOX_ENV_TARGET_RE='^DEVBOX_TARGET_[A-Z0-9]+(_HOSTKEY)?$'
 
 # A host key pin: the SHA256 fingerprint of an ed25519 host key, exactly as
@@ -524,6 +550,7 @@ devbox_env_load() {
   DEVBOX_DEPLOYED=()
   DEVBOX_RENTED=()
   devbox_kv_parse "$file" "$DEVBOX_ENV_KEYS" "$DEVBOX_ENV_TARGET_RE" devbox_env_removed_key || return 2
+  devbox_runpod_image_note "$file"
   # DEVBOX_STRICT=1 lets the environment win. devbox-verify fills
   # DEVBOX_ENV_KEEP with NAME=value for each DEVBOX_* key of this list that the
   # environment set, because a test driver names its target for one call, and
@@ -554,7 +581,7 @@ devbox_env_load() {
       fi
       # A deployed target named like a rented one, or like the laptop, would
       # make `--target runpod` mean two things.
-      case "$name" in runpod|hetzner|local)
+      case "$name" in runpod|hetzner|digitalocean|local)
         echo "devbox: $file: DEVBOX_TARGETS may not name '$name', which names a rented target or the laptop" >&2
         return 2 ;;
       esac
@@ -612,8 +639,11 @@ devbox_env_load() {
         hetzner)
           [ -n "${HCLOUD_TOKEN:-}" ] || [ "${2-}" = keyless-rent ] || {
             echo "devbox: $file: DEVBOX_RENT names hetzner, and HCLOUD_TOKEN is missing from the file" >&2; return 2; } ;;
+        digitalocean)
+          [ -n "${DIGITALOCEAN_TOKEN:-}" ] || [ "${2-}" = keyless-rent ] || {
+            echo "devbox: $file: DEVBOX_RENT names digitalocean, and DIGITALOCEAN_TOKEN is missing from the file" >&2; return 2; } ;;
         *)
-          echo "devbox: $file: DEVBOX_RENT holds '$name'. Write runpod or hetzner, separated by commas, with no spaces." >&2
+          echo "devbox: $file: DEVBOX_RENT holds '$name'. Write runpod, hetzner or digitalocean, separated by commas, with no spaces." >&2
           return 2 ;;
       esac
       case "$rent" in *" $name "*)

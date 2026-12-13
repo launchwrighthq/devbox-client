@@ -185,10 +185,11 @@ source "$_here/devbox-cancel"
 # shell, the ssh login shell or devbox-pool before the workspace bash reads it.
 #
 # `--target <name>` forces one target: a deployed one from DEVBOX_TARGETS,
-# `runpod` or `hetzner`. `devbox runpod up|status|down` arrives as
+# `runpod`, `hetzner` or `digitalocean`. `devbox runpod up|status|down` arrives as
 # `--runpod-action <action>`, which manages the rental and forces the runpod
-# target, and `devbox hetzner up|status|down` arrives as `--hetzner-action
-# <action>` in the same way. `--runpod` was an older
+# target, and `devbox hetzner|digitalocean up|status|down` arrives as
+# `--hetzner-action <action>` or `--digitalocean-action <action>` in the same
+# way, into VM_ACTION, with the provider in FORCE_TARGET. `--runpod` was an older
 # spelling of that target, and it is refused by name rather than read as an
 # unknown word, so a script that still passes it is told what replaced it.
 #
@@ -209,7 +210,7 @@ source "$_here/devbox-cancel"
 # starts this script again with them (refuse_prep_limit).
 DEVBOX_VERIFY_ARGS=("$@")
 RUNPOD_ACTION=""
-HETZNER_ACTION=""
+VM_ACTION=""
 RUN_MODE=0
 RUN_SCRIPT=""
 LOCAL_ONLY=0
@@ -255,10 +256,10 @@ while [ "$#" -gt 0 ]; do
       RUNPOD_ACTION="${2:-status}"
       FORCE_TARGET=runpod
       shift; [ "$#" -eq 0 ] || shift ;;
-    --hetzner-action)
-      HETZNER_ACTION="${2:-status}"
-      case "$HETZNER_ACTION" in up|status|down) ;; *) refuse_args "devbox hetzner: use up, status or down" ;; esac
-      FORCE_TARGET=hetzner
+    --hetzner-action|--digitalocean-action)
+      FORCE_TARGET="${1#--}"; FORCE_TARGET="${FORCE_TARGET%-action}"
+      VM_ACTION="${2:-status}"
+      case "$VM_ACTION" in up|status|down) ;; *) refuse_args "devbox $FORCE_TARGET: use up, status or down" ;; esac
       shift; [ "$#" -eq 0 ] || shift ;;
     --runpod)
       refuse_args "--runpod is no longer read. Run 'devbox verify --target runpod', or 'devbox runpod up|status|down' to manage the rental." ;;
@@ -267,11 +268,11 @@ while [ "$#" -gt 0 ]; do
     --no-setup) setup_flag 0; shift ;;
     --fresh) FRESH=1; rerun_flag full --fresh; shift ;;
     --target)
-      [ -n "${2:-}" ] || refuse_args "--target needs a name: a target in DEVBOX_TARGETS, runpod or hetzner"
+      [ -n "${2:-}" ] || refuse_args "--target needs a name: a target in DEVBOX_TARGETS, runpod, hetzner or digitalocean"
       FORCE_TARGET="$2"; shift 2 ;;
     --target=*)
       FORCE_TARGET="${1#--target=}"
-      [ -n "$FORCE_TARGET" ] || refuse_args "--target needs a name: a target in DEVBOX_TARGETS, runpod or hetzner"
+      [ -n "$FORCE_TARGET" ] || refuse_args "--target needs a name: a target in DEVBOX_TARGETS, runpod, hetzner or digitalocean"
       shift ;;
     --) shift; break ;;
     *)
@@ -314,9 +315,9 @@ else
     || refuse_args "--setup and --no-setup choose the setup of a gate on this machine, so they need --local; a gate on a target runs the setup on every run"
   SETUP_FLAG=0
 fi
-# `devbox runpod|hetzner up|status|down` manage a rental and run no gate, so
-# they keep no run file for devbox status, and neither does `devbox cancel`.
-[ -z "$RUNPOD_ACTION$HETZNER_ACTION" ] || DEVBOX_RUNFILE_OFF=1
+# `devbox runpod|hetzner|digitalocean up|status|down` manage a rental and run no
+# gate, so they keep no run file for devbox status, and neither does `devbox cancel`.
+[ -z "$RUNPOD_ACTION$VM_ACTION" ] || DEVBOX_RUNFILE_OFF=1
 [ "$CANCEL_MODE" = 0 ] || DEVBOX_RUNFILE_OFF=1
 RUNFILE_MODE=verify
 [ "$RUN_MODE" = "0" ] || RUNFILE_MODE=run
@@ -471,6 +472,9 @@ steps_on_term() {
   devbox_cancel_on_term "$HISTORY_SLUG" || rc=$?
   stop="stopped by SIGTERM"
   [ "$rc" != 14 ] || stop="$DEVBOX_CANCEL_REASON"
+  # Guarded, because a TERM can come before ledger_after_term is defined. A
+  # cancel (14) fetches nothing: the newer gate that sent it reads the marker.
+  [ "$rc" = 14 ] || ! declare -F ledger_after_term >/dev/null || ledger_after_term
   [ -z "$STEPS_RAW" ] || steps_record_finish "$STEPS_RAW" 0 0 "$stop"
   [ "$rc" != 14 ] || devbox_die 14
   GATE_OWNS_EXIT=1
@@ -813,7 +817,7 @@ steps_record_finish() {
   fi
   [ "$verdict" = 0 ] && return 0
   # 13 means: every step passed, and the synced files changed while the gate
-  # ran (README "Exit codes"). A failed step keeps its code. The line goes
+  # ran (docs/reference.md "Exit codes"). A failed step keeps its code. The line goes
   # first, so the verdict stays the last line.
   if [ "$STRICT_TREE" = 1 ] && [ "$STEPS_GATE_CODE" = 0 ] && [ "$reason" = "files changed while it ran" ]; then
     STEPS_GATE_CODE=13
@@ -823,7 +827,7 @@ steps_record_finish() {
   printf '%s\n' "$line"
   # The code follows the verdict. A step whose result line said pass while a
   # test file of it failed reads red, and a red gate that exited 0 would pass
-  # every script that reads the code, as README "Exit codes" tells it to.
+  # every script that reads the code, as docs/reference.md "Exit codes" tells it to.
   # MEASURED: a resumed gate recorded its step pass beside two failed files.
   # 1 is the code of a failed gate whose own step gave none.
   # After a red verdict, the failures line a landing script reads, on every
@@ -1035,8 +1039,8 @@ fi
 # In strict mode the environment wins over .devbox.env, for each DEVBOX_* key
 # of the file's list and each DEVBOX_TARGET_<NAME>. devbox_env_load reads the
 # pairs after the file and checks them like its lines. A key only the file sets
-# still comes from the file. RUNPOD_KEY and HCLOUD_TOKEN are not DEVBOX_* names,
-# so they come only from the file, in both modes.
+# still comes from the file. RUNPOD_KEY, HCLOUD_TOKEN and DIGITALOCEAN_TOKEN are
+# not DEVBOX_* names, so they come only from the file, in both modes.
 DEVBOX_ENV_KEEP=()
 if [ "$STRICT" = 1 ]; then
   devbox_env_keep_from_environment
@@ -1053,18 +1057,21 @@ case "$FORCE_TARGET" in
     [ -n "${RUNPOD_KEY:-}" ] || { echo "devbox runpod: RUNPOD_KEY is missing from $DEVBOX_ENV; nothing ran" >&2; devbox_die 2; } ;;
   hetzner)
     [ -n "${HCLOUD_TOKEN:-}" ] || { echo "devbox hetzner: HCLOUD_TOKEN is missing from $DEVBOX_ENV; nothing ran" >&2; devbox_die 2; } ;;
+  digitalocean)
+    [ -n "${DIGITALOCEAN_TOKEN:-}" ] || { echo "devbox digitalocean: DIGITALOCEAN_TOKEN is missing from $DEVBOX_ENV; nothing ran" >&2; devbox_die 2; } ;;
   *)
     case " ${DEVBOX_DEPLOYED[*]} " in *" $FORCE_TARGET "*) ;; *)
-      echo "devbox verify: --target $FORCE_TARGET: $DEVBOX_ENV lists no such target. Its DEVBOX_TARGETS are: ${DEVBOX_DEPLOYED[*]:-none}; runpod and hetzner are the rented ones; nothing ran" >&2
+      echo "devbox verify: --target $FORCE_TARGET: $DEVBOX_ENV lists no such target. Its DEVBOX_TARGETS are: ${DEVBOX_DEPLOYED[*]:-none}; runpod, hetzner and digitalocean are the rented ones; nothing ran" >&2
       devbox_die 2 ;;
     esac ;;
 esac
-if [ "$FORCE_TARGET" = runpod ] || [ "$FORCE_TARGET" = hetzner ] || [ "${#DEVBOX_RENTED[@]}" -gt 0 ]; then
+if [ "$FORCE_TARGET" = runpod ] || devbox_rented_vm "$FORCE_TARGET" || [ "${#DEVBOX_RENTED[@]}" -gt 0 ]; then
   # A rental key is read only from this file, and it reaches no child: the
   # loader set it without export, and readonly keeps a later line from
   # replacing it.
   [ -z "${RUNPOD_KEY:-}" ] || readonly RUNPOD_KEY
   [ -z "${HCLOUD_TOKEN:-}" ] || readonly HCLOUD_TOKEN
+  [ -z "${DIGITALOCEAN_TOKEN:-}" ] || readonly DIGITALOCEAN_TOKEN
 fi
 # devbox_config_load refuses a bad config.env with `return 2`, which ends this
 # script through set -e. The flag makes that 2 devbox's own config code.
@@ -1086,17 +1093,21 @@ if [ "$RUNPOD_ACTION" = down ] || [ "$RUNPOD_ACTION" = status ]; then
   source "$_here/devbox-runpod"
   devbox_die "$?"
 fi
-# The rented Hetzner server is a target this run reaches with the gate
-# transport, so devbox-hetzner defines functions and runs nothing when sourced.
-# `status` and `down` need only the API.
-if [ "$FORCE_TARGET" = hetzner ] || [[ " ${DEVBOX_RENTED[*]-} " == *" hetzner "* ]]; then
-  # shellcheck source=client/libexec/devbox-hetzner
-  source "$_here/devbox-hetzner"
+# A rented VM, a Hetzner server or a DigitalOcean droplet, is a target this
+# run reaches with the gate transport, so the rented-target core defines
+# functions and runs nothing when sourced. `status` and `down` need only the API.
+rent_vm=0
+for rent_p in "$FORCE_TARGET" ${DEVBOX_RENTED[@]+"${DEVBOX_RENTED[@]}"}; do
+  if devbox_rented_vm "$rent_p"; then rent_vm=1; fi
+done
+if [ "$rent_vm" = 1 ]; then
+  # shellcheck source=client/libexec/devbox-rented
+  declare -F rented_ready >/dev/null || source "$_here/devbox-rented"
 fi
-if [ "$HETZNER_ACTION" = down ] || [ "$HETZNER_ACTION" = status ]; then
-  hetzner_rc=0
-  hetzner_action "$HETZNER_ACTION" || hetzner_rc=$?
-  devbox_die "$hetzner_rc"
+if [ "$VM_ACTION" = down ] || [ "$VM_ACTION" = status ]; then
+  vm_rc=0
+  rented_action "$FORCE_TARGET" "$VM_ACTION" || vm_rc=$?
+  devbox_die "$vm_rc"
 fi
 
 # ── a client older than the checkout's pin ──────────────────────────────────
@@ -1392,7 +1403,7 @@ queue_fallback() {
 # every step carries asks no host, and the older gate of this checkout is
 # cancelled before this one joins a queue. A rental's up, status or down runs
 # no gate, so it plans nothing.
-if [ -z "$RUNPOD_ACTION$HETZNER_ACTION" ]; then
+if [ -z "$RUNPOD_ACTION$VM_ACTION" ]; then
   steps_prepare
   steps_cancel_older
 fi
@@ -1865,9 +1876,9 @@ REJOIN_DIR=""
 declare -A REJOIN_TEXT=()
 
 # The skipped targets of SELECTION that a later probe may find eligible. None
-# for a forced target or the rented Hetzner server, which a run joins alone.
+# for a forced target or a rented VM, which a run joins alone.
 rejoin_arm() {
-  if [ "$REJOIN_SECONDS" -eq 0 ] || [ -n "$FORCE_TARGET" ] || [ "${SELECT_TARGETS[*]}" = hetzner ]; then
+  if [ "$REJOIN_SECONDS" -eq 0 ] || [ -n "$FORCE_TARGET" ] || devbox_rented_vm "${SELECT_TARGETS[*]}"; then
     REJOIN_PENDING=()
     return 0
   fi
@@ -2009,8 +2020,8 @@ rejoin_stop() {
 # HEALTH_WAIT_SECONDS, the hour of DEVBOX_POOL_DEADLINE's default, which ends a
 # queued run with no ceiling on a host: a target whose watchdog never writes
 # again would otherwise hold the run for good. DEVBOX_REJOIN_SECONDS=0
-# turns the probe while waiting off, and this wait with it. The rented Hetzner
-# server is left out, as rejoin_arm leaves it out.
+# turns the probe while waiting off, and this wait with it. A rented VM is left
+# out, as rejoin_arm leaves it out.
 #
 # Returns 0 with the first join started, or 1 when the run has nothing to
 # wait for, nothing left to probe, or the ceiling ran out.
@@ -2018,7 +2029,7 @@ HEALTH_WAIT_SECONDS=3600
 health_wait() {
   local kind name class text unhealthy=0 why="" ceiling targets last=""
   [ "$REJOIN_SECONDS" -gt 0 ] || return 1
-  [ "${SELECT_TARGETS[*]}" != hetzner ] || return 1
+  ! devbox_rented_vm "${SELECT_TARGETS[*]}" || return 1
   while read -r kind name class text; do
     [ "$kind" = skip ] || continue
     [ "$class" != unhealthy ] || unhealthy=1
@@ -2073,7 +2084,7 @@ health_wait() {
 # the run then waits in the queue of every one of them and takes the first
 # grant (the joins further down). The ceiling counts from the first join.
 PROBE_DIR="$(mktemp -d)" || { echo "devbox verify: mktemp -d failed; refusing to probe without a directory for the answers" >&2; devbox_die 1; }
-# A Hetzner server this run created and never saw ready is deleted here too.
+# A rented server this run created and never saw ready is deleted here too.
 # Every join ends first: its lane lock, its place in a queue, or its held grant.
 # shellcheck disable=SC2317  # reached through the EXIT trap below, never by name
 cleanup_probe() {
@@ -2083,7 +2094,9 @@ cleanup_probe() {
   rejoin_stop
   devbox_targets_close_all
   rm -rf "$PROBE_DIR"
-  if declare -F hetzner_cleanup >/dev/null; then hetzner_cleanup || true; fi
+  # rented_cleanup names a delete it could not confirm, and the exit code is the
+  # gate's: a cleanup failure must not replace it.
+  if declare -F rented_cleanup >/dev/null; then rented_cleanup || true; fi
 }
 # Through devbox_on_exit, because a second `trap ... EXIT` replaces the first,
 # and the strict map at the top must still run beside this cleanup.
@@ -2132,7 +2145,7 @@ forced_target_hint() {
   [ -n "$FORCE_TARGET" ] && [ "$d_kind" = pick ] && [ "$d_name" = "$FORCE_TARGET" ] || return 0
   read -r _ _ _ verdict secs _ <<<"$DECISION"
   [ "$verdict" != now ] || return 0
-  # A deployed target only: the rented Hetzner server is this checkout's own.
+  # A deployed target only: a rented VM is this checkout's own.
   for name in ${DEVBOX_DEPLOYED[@]+"${DEVBOX_DEPLOYED[@]}"}; do
     if [ "$name" = "$FORCE_TARGET" ]; then deployed=1; else others+=("$name"); fi
   done
@@ -2151,18 +2164,18 @@ forced_target_hint() {
   [ "$verdict" != wait ] || estimate="wait ${secs}s"
   echo "devbox: --target $FORCE_TARGET queues (estimate $estimate); $b_name would start now. Drop --target to let devbox choose." >&2
 }
-# The rented Hetzner server becomes a target once it answers, and the choice then
+# A rented VM, provider $1, becomes a target once it answers, and the choice then
 # runs on it alone: rules 1, 2, 3, 5 and 6, as for any forced target. The probe
 # proves its handshake, its health, DEVBOX_REQUIRES and its queue, like a deployed
 # target's. A rented target is never recorded for affinity.
-hetzner_target() {
-  devbox_runfile_phase rent hetzner "$SLUG" "$ROOT" "$RUNFILE_MODE"
-  hetzner_ready || devbox_die "$?"
-  if [ "$HETZNER_ACTION" = up ]; then
-    echo "==> devbox: the Hetzner server of this checkout is up; no gate ran"
+vm_target() {
+  devbox_runfile_phase rent "$1" "$SLUG" "$ROOT" "$RUNFILE_MODE"
+  rented_ready "$1" || devbox_die "$?"
+  if [ "$VM_ACTION" = up ]; then
+    echo "==> devbox: the $RENTED_WHAT of this checkout is up; no gate ran"
     devbox_die 0
   fi
-  SELECT_TARGETS=(hetzner); SELECT_RENT=(); SELECT_AFFINITY=""; use_cache=0
+  SELECT_TARGETS=("$1"); SELECT_RENT=(); SELECT_AFFINITY=""; use_cache=0
 }
 
 # One line per skipped target, never a silent skip. The same lines
@@ -2197,11 +2210,12 @@ admission_facts() {
     esac
   done <<<"$1"
 }
-# How the server half of one target is brought up to this client. A rented
-# Hetzner server is a snapshot, so its repair is a new snapshot and a new server.
+# How the server half of one target is brought up to this client. A rented VM
+# installs the release of the client that created it, so its repair is a new
+# VM from this client.
 repair_hint() {
-  if [ "$1" = hetzner ]; then
-    printf "The Hetzner snapshot is older than this client: the operator of the server half rebuilds it, then 'devbox hetzner down' deletes this checkout's server so that the next run creates one from it."
+  if devbox_rented_vm "$1"; then
+    printf "This checkout's %s runs the server half of another client release: 'devbox %s down' deletes it, so that the next run creates one that installs this client's release." "$RENTED_WHAT" "$1"
   else
     printf "Run 'devbox server install' for %s (%s)." "$1" "$(target_addr "$1")"
   fi
@@ -2355,7 +2369,9 @@ fi
 # workspace. This client keeps a marker per worktree, <private dir>/ledgers/
 # <lane-1 slug>.open, from `go` until the gate returns its own exit code. A
 # marker that remains names a gate that never returned: a watchdog stop (10),
-# a memory kill (7), or a client that died or lost its session. Each line of
+# a memory kill (7), a SIGTERM that was not a cancel (143), or a client that
+# died or lost its session. A cancel by a newer gate (14) leaves it to that
+# newer gate. Each line of
 # the marker is a name, a tab and a value:
 #
 #   target <name>      the target that ran the gate
@@ -2655,6 +2671,24 @@ ledger_after_stop() {
   exec bash "$_here/devbox-verify" ${again[@]+"${again[@]}"}
 }
 
+# After a SIGTERM that is not a cancel by a newer gate (exit 143), from the TERM
+# trap: the gate did not return its own code, so the marker stays and the next
+# `devbox verify` on the same files resumes it, as after exit 10 or 7. No resume
+# starts here: the signal asked this process to end. The ledger is fetched now,
+# so the record of the stop names the failed and the unfinished test files.
+# MEASURED: a landing that wrapped the gate in its own time limit stopped it
+# with SIGTERM, each record named no file, and the agent ran the whole gate
+# again to read its output. A fetch that fails keeps the marker unfetched, and
+# the next run fetches the ledger itself.
+# shellcheck disable=SC2317  # reached through the TERM trap, never by name
+ledger_after_term() {
+  [ "$LEDGER_MARKED" = 1 ] || return 0
+  devbox_target_use "$TARGET" >/dev/null 2>&1 || return 0
+  ledger_fetch "$TARGET" "$SLUG" "the record of this stop names no test file" || return 0
+  STEPS_LEDGER="$LEDGER_COPY"
+  printf 'fetched\n' >>"$LEDGER_MARK"
+}
+
 # After the gate returned its own code: fetch the ledger once and warn when it
 # holds no `step` and no `file` record (spec section 7, release 1). The code
 # stays the gate's. A fetch that fails says nothing here: the gate is over, and
@@ -2809,7 +2843,7 @@ JOIN_MAXWAIT=0
 join_start_target() {
   local name="$1" why="" verdict secs tokens jobs queued state pool fits="this ask fits now"
   [ -z "$FORCE_TARGET" ] || why=" (--target $FORCE_TARGET)"
-  [ "$name" != hetzner ] || why=" (the rented Hetzner server of this checkout)"
+  ! devbox_rented_vm "$name" || why=" (the rented $RENTED_WHAT of this checkout)"
   [ -n "$why" ] || [ "$name" != "$SELECT_AFFINITY" ] || why=" (the last run of this worktree was here)"
   read -r verdict secs tokens jobs queued <<<"${JOIN_FACT[$name]-}"
   # The pool's state is printed as it was answered, so the reader sees the
@@ -2951,8 +2985,8 @@ queue_ceiling() {
   join_release_all
   if [ "${#SELECT_RENT[@]}" -gt 0 ]; then
     echo "==> devbox: renting ${SELECT_RENT[0]}: no target granted this gate within your DEVBOX_MAX_QUEUE_WAIT of ${QUEUE_WAIT}s"
-    if [ "${SELECT_RENT[0]}" = hetzner ]; then
-      hetzner_target
+    if devbox_rented_vm "${SELECT_RENT[0]}"; then
+      vm_target "${SELECT_RENT[0]}"
       choose_target
       decide
     else
@@ -3077,13 +3111,13 @@ decide() {
   esac
 }
 
-[ "$FORCE_TARGET" != hetzner ] || hetzner_target
+! devbox_rented_vm "$FORCE_TARGET" || vm_target "$FORCE_TARGET"
 choose_target
 forced_target_hint
-if [ "$d_kind" = rent ] && [ "$d_name" = hetzner ]; then
+if [ "$d_kind" = rent ] && devbox_rented_vm "$d_name"; then
   skip_lines "==> devbox: "
-  echo "==> devbox: renting hetzner: no deployed target can take this gate"
-  hetzner_target
+  echo "==> devbox: renting $d_name: no deployed target can take this gate"
+  vm_target "$d_name"
   choose_target
 fi
 decide
@@ -3170,7 +3204,7 @@ esac
 # gate still records where its warm workspace is. The record names the target,
 # not the lane: every lane of a worktree there shares its history.
 # A rented target is never recorded: it is gone after its idle time.
-if [ "$TARGET" != hetzner ]; then
+if ! devbox_rented_vm "$TARGET"; then
   devbox_affinity_write "$TARGET" || echo "devbox verify: could not record $TARGET as this worktree's last target; the next run may choose another" >&2
 fi
 held_or_die
@@ -3186,7 +3220,7 @@ held_or_die
 # A seed never fails the gate. Every outcome is one `==> seed:` line, and the
 # run prepares as before. A host older than the verb refuses it with exit 2 and
 # `unknown verb`. Any other failure, exit 1 for a host fault among them, reads
-# as cold, and the host's own stderr follows. The rented Hetzner server holds
+# as cold, and the host's own stderr follows. A rented VM holds
 # one workspace, so it has no sibling to copy, and the RunPod path never
 # reaches this point.
 seed_workspace() {
@@ -3202,7 +3236,7 @@ seed_workspace() {
     [ ! -s "$err" ] || sed 's/^/devbox verify: seed: /' "$err" >&2
   fi
 }
-if [ "$TARGET" != hetzner ]; then
+if ! devbox_rented_vm "$TARGET"; then
   seed_workspace
   held_or_die
 fi
