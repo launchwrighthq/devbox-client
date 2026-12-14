@@ -25,10 +25,10 @@ hetzner_mode() { echo vm; }
 # measured on any of them yet. nbg1 is a German location that offers all three.
 # The idle time and its 8-hour ceiling are RunPod's.
 #
-# The ready time is 1200 s: a server now installs docker, pulls the release
-# image and installs the server half before it takes a gate, and no boot of that
-# install is measured yet. The 600 s a snapshot boot needed would delete a
-# server in the middle of its install.
+# The ready time is 660 s, twice the measured boot rounded up to a minute: a
+# ccx33 in nbg1 installed docker, pulled the release image, installed the server
+# half and took its password 304 s after the create, MEASURED. A boot that hangs
+# then bills 11 minutes, not 20.
 hetzner_settings() {
   # A Hetzner Cloud token is 64 letters and digits. The check also keeps a quote or
   # a newline out of the header file that carries it.
@@ -45,7 +45,7 @@ hetzner_settings() {
     echo 'devbox hetzner: DEVBOX_HETZNER_IDLE_SECONDS must be between 1 and 28800' >&2; return 2
   fi
   # Environment knobs that shorten the waits, for tests/test-hetzner.sh.
-  [[ "${DEVBOX_HETZNER_POLL_SECONDS:-5}" =~ ^[0-9]{1,3}$ && "${DEVBOX_HETZNER_READY_SECONDS:-1200}" =~ ^[0-9]{1,5}$ &&
+  [[ "${DEVBOX_HETZNER_POLL_SECONDS:-5}" =~ ^[0-9]{1,3}$ && "${DEVBOX_HETZNER_READY_SECONDS:-660}" =~ ^[0-9]{1,5}$ &&
      "${DEVBOX_HETZNER_LOCK_SECONDS:-900}" =~ ^[0-9]{1,5}$ ]] || {
     echo 'devbox hetzner: DEVBOX_HETZNER_POLL_SECONDS, DEVBOX_HETZNER_READY_SECONDS and DEVBOX_HETZNER_LOCK_SECONDS are whole numbers of seconds' >&2
     return 2
@@ -53,7 +53,7 @@ hetzner_settings() {
   # shellcheck disable=SC2034  # read by the core in devbox-rented, which sources this file
   RENTED_TOKEN="$HCLOUD_TOKEN" RENTED_TYPES="$DEVBOX_HETZNER_SERVER_TYPE" RENTED_WHERE="$DEVBOX_HETZNER_LOCATION" \
     RENTED_IDLE="$DEVBOX_HETZNER_IDLE_SECONDS" RENTED_POLL="${DEVBOX_HETZNER_POLL_SECONDS:-5}" \
-    RENTED_READY="${DEVBOX_HETZNER_READY_SECONDS:-1200}" RENTED_LOCK_WAIT="${DEVBOX_HETZNER_LOCK_SECONDS:-900}" \
+    RENTED_READY="${DEVBOX_HETZNER_READY_SECONDS:-660}" RENTED_LOCK_WAIT="${DEVBOX_HETZNER_LOCK_SECONDS:-900}" \
     RENTED_WHAT="Hetzner server" RENTED_BRAND=Hetzner RENTED_TYPE_KEY=DEVBOX_HETZNER_SERVER_TYPE \
     RENTED_NO_CAPACITY="HTTP 412 resource_unavailable"
 }

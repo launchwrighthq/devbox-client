@@ -16,7 +16,7 @@ mkdir -p "$TMP/bin" "$TMP/state"
 export ARGV_LOG="$TMP/argv" STDIN_LOG="$TMP/stdin" INSTALL_LOG="$TMP/install"
 # Every stub records its argv. runuser also records its stdin, where the SQL travels, and
 # install the files it writes from stdin.
-for tool in apt-get curl pg_createcluster pg_ctlcluster pg_isready; do
+for tool in apt-get curl pg_createcluster pg_ctlcluster pg_isready pg_dropcluster; do
   # The stub's own shell expands "$*" and $ARGV_LOG, not this one.
   # shellcheck disable=SC2016
   printf '#!/bin/sh\nprintf "%%s %%s\\n" %s "$*" >>"$ARGV_LOG"\n' "$tool" >"$TMP/bin/$tool"
@@ -31,6 +31,17 @@ cat >"$TMP/bin/install" <<'STUB'
 printf 'install %s\n' "$*" >>"$ARGV_LOG"
 for last; do :; done
 case "$*" in *" /dev/stdin "*) cat >>"$INSTALL_LOG" ;; *" -d "*|-d*) ;; *) : >"$last" ;; esac
+STUB
+cat >"$TMP/bin/tee" <<'STUB'
+#!/bin/sh
+printf 'tee %s\n' "$*" >>"$ARGV_LOG"
+cat >>"$INSTALL_LOG"
+STUB
+# pg_lsclusters lists the clusters that $CLUSTERS holds, one "<version> <name>" per line.
+cat >"$TMP/bin/pg_lsclusters" <<'STUB'
+#!/bin/sh
+printf 'pg_lsclusters %s\n' "$*" >>"$ARGV_LOG"
+[ -z "${CLUSTERS:-}" ] || printf '%s 5435 down postgres /var/lib/postgresql /var/log/postgresql.log\n' "$CLUSTERS"
 STUB
 chmod +x "$TMP/bin"/*
 
@@ -61,10 +72,22 @@ assert_ok "the cluster is Postgres 16 on port 5435 with the server's connection 
 assert_ok "pg_createcluster gets the connection cap and no listen address" \
   contains "pg_createcluster 16 devbox --port 5435 -o max_connections=300 -- --encoding=UTF8 --locale=C.UTF-8" "$argv"
 assert_eq "listen_addresses = '127.0.0.1'" "$(grep listen_addresses "$INSTALL_LOG")" \
-  "the listen address is a quoted string in the cluster's conf.d"
+  "the listen address is a quoted string"
+# The release image's createcluster.conf leaves out Debian's add_include_dir, so a new
+# cluster has no conf.d, and a write there failed on a real pod.
+assert_ok "appended to the cluster's postgresql.conf, which needs no conf.d" \
+  contains "tee -a /etc/postgresql/16/devbox/postgresql.conf" "$argv"
+assert_fail "and nothing is written into conf.d" contains "conf.d" "$argv"
 line_of() { grep -n -m1 -F -- "$1" "$ARGV_LOG" | cut -d: -f1; }
 assert_ok "written there before the first start" \
-  test "$(line_of conf.d/devbox.conf)" -lt "$(line_of 'pg_ctlcluster 16 devbox start')"
+  test "$(line_of 'tee -a')" -lt "$(line_of 'pg_ctlcluster 16 devbox start')"
+assert_ok "PGDG is pinned below the image's own packages" \
+  grep -q -x 'Pin-Priority: 100' "$INSTALL_LOG"
+assert_ok "and lets through the Postgres 16 server" \
+  grep -q -x 'Package: postgresql-16 postgresql-client-16 postgresql-16-pgvector libpq5' "$INSTALL_LOG"
+assert_ok "the pin is written before the install that reads it" \
+  test "$(line_of /etc/apt/preferences.d/pgdg)" -lt "$(line_of 'postgresql-16-pgvector')"
+assert_fail "a pod with no cluster drops none" contains "pg_dropcluster" "$argv"
 assert_ok "vector is in template1, so every worker database carries it" \
   contains "-d template1 -c CREATE EXTENSION IF NOT EXISTS vector" "$argv"
 assert_ok "pgvector is installed beside Postgres" contains "postgresql-16-pgvector" "$argv"
@@ -80,6 +103,18 @@ assert_eq 0 "$rc" "a second run on the same pod succeeds"
 assert_fail "and installs nothing again" contains "apt-get" "$(cat "$ARGV_LOG")"
 assert_ok "but still proves the server answers" contains "pg_isready" "$(cat "$ARGV_LOG")"
 assert_eq "$dsn" "$(cat "$TMP/dsn")" "and keeps the URL it wrote"
+
+# A gate that stopped after pg_createcluster left a cluster and no ready marker. The next
+# gate of that pod once stopped at "cluster configuration already exists".
+rm -f "$TMP/state/.devbox-postgres-ready"
+: >"$ARGV_LOG"
+rc=0
+CLUSTERS="16 devbox" run >/dev/null 2>&1 || rc=$?
+assert_eq 0 "$rc" "a run after a half-made cluster succeeds"
+argv="$(cat "$ARGV_LOG")"
+assert_ok "and drops that cluster" contains "pg_dropcluster --stop 16 devbox" "$argv"
+assert_ok "before it creates the cluster again" \
+  test "$(line_of 'pg_dropcluster')" -lt "$(line_of 'pg_createcluster')"
 
 rc=0
 err="$(PATH="$TMP/bin:$PATH" DEVBOX_POD_STATE="$TMP/other" bash "$SCRIPT" 2>&1)" || rc=$?

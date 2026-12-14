@@ -347,15 +347,18 @@ vm_install() {
   # 9.
   docker pull --quiet "$image" >/dev/null || { vm_fail 9 "docker pull $image"; return 1; }
 
-  # 10. In a subshell, so the pins reach install.sh and nothing after it.
+  # 10. In a subshell, so the pins reach install.sh and the image check alone.
   features="$(vm_features "$dir/server/workspace/release.features")" \
     || { vm_fail 10 "server/workspace/release.features of $tag"; return 1; }
   ( vm_export_args "$dir/server/workspace/release.args" \
       && bash "$dir/server/install.sh" --local --workspace-image "$image" --features "$features" ) \
     || { vm_fail 10 "server/install.sh --local"; return 1; }
 
-  # 11.
-  "$dir/server/bin/devbox-image-check" --local "$image" "$features" \
+  # 11. The probes compare the image with the same pins: without them every real VM
+  # failed here with "feature pnpm needs DEVBOX_PNPM_VERSION", MEASURED, and deleted
+  # itself after a healthy install.
+  ( vm_export_args "$dir/server/workspace/release.args" \
+      && "$dir/server/bin/devbox-image-check" --local "$image" "$features" ) \
     || { vm_fail 11 "devbox-image-check --local $image"; return 1; }
 
   # 12. LAST: the client reads an accepted password as "ready".

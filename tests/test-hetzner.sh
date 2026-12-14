@@ -227,7 +227,7 @@ GET /server_types"
   # shellcheck disable=SC2034  # read by hetzner_settings in the sourced adapter, which the linter does not follow here
   HCLOUD_TOKEN="$TOKEN"
   hetzner_settings
-  assert_eq 1200 "$RENTED_READY" "the ready wait is 1200 s when DEVBOX_HETZNER_READY_SECONDS is unset"
+  assert_eq 660 "$RENTED_READY" "the ready wait is 660 s when DEVBOX_HETZNER_READY_SECONDS is unset"
   assert_eq 32768 "$(hetzner_user_data_max)" "Hetzner's user-data limit is 32 KiB"
   printf '%d %d\n' "$TESTS_RUN" "$TESTS_FAILED" >"$TMP/sub.counts"
 )

@@ -24,18 +24,33 @@ if [ ! -f "$state/.devbox-postgres-ready" ]; then
   codename="$(. /etc/os-release && printf '%s' "$VERSION_CODENAME")"
   printf 'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt %s-pgdg main\n' \
     "$codename" | install -m 644 /dev/stdin /etc/apt/sources.list.d/pgdg.list
+  # Without a pin, the PGDG source upgraded the image's postgresql-common and its
+  # postgresql-client to 19 on a pod's second gate, MEASURED. PGDG stays below the
+  # image's own packages, and lets through only what this server needs.
+  printf '%s\n' 'Package: *' 'Pin: origin apt.postgresql.org' 'Pin-Priority: 100' '' \
+    'Package: postgresql-16 postgresql-client-16 postgresql-16-pgvector libpq5' \
+    'Pin: origin apt.postgresql.org' 'Pin-Priority: 500' | install -m 644 /dev/stdin /etc/apt/preferences.d/pgdg
   apt-get update -qq
   apt-get install -y -qq --no-install-recommends postgresql-16 postgresql-16-pgvector
+  # A cluster with no ready marker is the half-made one of a gate that stopped here. A pod's
+  # second gate stopped at "cluster configuration already exists", MEASURED, so every later
+  # gate of that pod failed until its idle deletion.
+  if pg_lsclusters -h | awk '$1 == "16" && $2 == "devbox" { found = 1 } END { exit !found }'; then
+    pg_dropcluster --stop 16 devbox
+  fi
   # 300 matches the cap of a deployed target; a pod serves one gate.
   pg_createcluster 16 devbox --port "$port" -o max_connections=300 \
     -- --encoding=UTF8 --locale=C.UTF-8
-  # The address goes in conf.d, never in an -o. pg_createcluster writes an -o value bare
-  # when it matches ^-?[\d.]+$, and 127.0.0.1 does: a pod's first gate stopped before it
-  # started, because Postgres refused `listen_addresses = 127.0.0.1` with "syntax error near
-  # token .0". Any other value it quotes, quotes included, so -o "listen_addresses='127.0.0.1'"
-  # gave '''127.0.0.1''', a host name that does not resolve. Proven against postgresql-16 on
-  # bookworm. The cluster's postgresql.conf includes conf.d last, so this line wins.
-  printf "listen_addresses = '127.0.0.1'\n" | install -m 644 /dev/stdin /etc/postgresql/16/devbox/conf.d/devbox.conf
+  # The address is never an -o. pg_createcluster writes an -o value bare when it matches
+  # ^-?[\d.]+$, and 127.0.0.1 does: a pod's first gate stopped before it started, because
+  # Postgres refused `listen_addresses = 127.0.0.1` with "syntax error near token .0". Any
+  # other value it quotes, quotes included, so -o "listen_addresses='127.0.0.1'" gave
+  # '''127.0.0.1''', a host name that does not resolve. Proven against postgresql-16 on
+  # bookworm. It is not a conf.d file either: the release image's createcluster.conf, which
+  # turns off the main cluster, replaces Debian's, whose add_include_dir made conf.d, and the
+  # write into conf.d failed with "No such file or directory", MEASURED. The last setting of
+  # postgresql.conf wins, so the line goes at its end.
+  printf "listen_addresses = '127.0.0.1'\n" | tee -a /etc/postgresql/16/devbox/postgresql.conf >/dev/null
   pg_ctlcluster 16 devbox start
   pw="$(head -c 24 /dev/urandom | base64 | tr -d /+=)"
   # The password crosses on stdin only: an argument is readable by every user through ps.

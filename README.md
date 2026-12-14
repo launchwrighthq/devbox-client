@@ -36,7 +36,7 @@ the release that matches the server half you use.
 ```json
 {
   "devDependencies": {
-    "@launchwrighthq/devbox-client": "github:launchwrighthq/devbox-client#v4.11.0"
+    "@launchwrighthq/devbox-client": "github:launchwrighthq/devbox-client#v4.11.1"
   }
 }
 ```
@@ -45,11 +45,11 @@ the release that matches the server half you use.
 
 ```toml
 [dependency-groups]
-dev = ["devbox-client @ git+https://github.com/launchwrighthq/devbox-client@v4.11.0"]
+dev = ["devbox-client @ git+https://github.com/launchwrighthq/devbox-client@v4.11.1"]
 ```
 
 ```sh
-uv pip install "devbox-client @ git+https://github.com/launchwrighthq/devbox-client@v4.11.0"
+uv pip install "devbox-client @ git+https://github.com/launchwrighthq/devbox-client@v4.11.1"
 ```
 
 **A vendored copy.** A project in neither ecosystem clones a tag into `vendor/devbox`. The
@@ -57,7 +57,7 @@ command is then `vendor/devbox/client/bin/devbox`. Remove `vendor/devbox/.git` i
 the copy. The sync never sends `vendor/devbox/` to the remote machine.
 
 ```sh
-git clone --depth 1 --branch v4.11.0 https://github.com/launchwrighthq/devbox-client vendor/devbox
+git clone --depth 1 --branch v4.11.1 https://github.com/launchwrighthq/devbox-client vendor/devbox
 ```
 
 Each executable finds `lib/devbox-lib.sh` through its real path, so a symlink to
@@ -624,7 +624,7 @@ DEVBOX_HETZNER_IDLE_SECONDS=7200
 |---|---|
 | `DEVBOX_RENT` | `hetzner` rents a server when no deployed target can take the gate |
 | `HCLOUD_TOKEN` | a Read & Write API token of the Hetzner project; read from this file only |
-| `DEVBOX_HETZNER_SERVER_TYPE` | the server types, comma-separated and tried in order; default `cx43,ccx33,ccx43`, not measured yet. A type with no capacity in the location (HTTP 412 `resource_unavailable`) passes to the next, and a type whose disk cannot hold the release image and 40 GB is skipped |
+| `DEVBOX_HETZNER_SERVER_TYPE` | the server types, comma-separated and tried in order; default `cx43,ccx33,ccx43`; on a measured day `cx43` had no capacity and `ccx33` ran the gate. A type with no capacity in the location (HTTP 412 `resource_unavailable`) passes to the next, and a type whose disk cannot hold the release image and 40 GB is skipped |
 | `DEVBOX_HETZNER_LOCATION` | the location; default `nbg1` |
 | `DEVBOX_HETZNER_IDLE_SECONDS` | idle time before the server deletes itself; default `7200`, at most `28800` |
 
@@ -658,7 +658,7 @@ devbox always deletes a droplet and never powers it off.
 DEVBOX_RENT=digitalocean
 DIGITALOCEAN_TOKEN=
 DEVBOX_DIGITALOCEAN_SIZE=c-8,c-16
-DEVBOX_DIGITALOCEAN_REGION=fra1
+DEVBOX_DIGITALOCEAN_REGION=lon1
 DEVBOX_DIGITALOCEAN_IDLE_SECONDS=7200
 ```
 
@@ -666,8 +666,8 @@ DEVBOX_DIGITALOCEAN_IDLE_SECONDS=7200
 |---|---|
 | `DEVBOX_RENT` | `digitalocean` rents a droplet when no deployed target can take the gate |
 | `DIGITALOCEAN_TOKEN` | a custom-scoped API token with `droplet:create`, `droplet:read` and `droplet:delete`; read from this file only |
-| `DEVBOX_DIGITALOCEAN_SIZE` | the size slugs, comma-separated and tried in order; default `c-8,c-16`, not measured yet. A size DigitalOcean refuses as unavailable (HTTP 422) passes to the next |
-| `DEVBOX_DIGITALOCEAN_REGION` | the region; default `fra1` |
+| `DEVBOX_DIGITALOCEAN_SIZE` | the size slugs, comma-separated and tried in order; default `c-8,c-16`; a `c-8` ran a real gate. A size DigitalOcean refuses as unavailable (HTTP 422) passes to the next |
+| `DEVBOX_DIGITALOCEAN_REGION` | the region; default `lon1`, because `fra1` offers neither default size |
 | `DEVBOX_DIGITALOCEAN_IDLE_SECONDS` | idle time before the droplet deletes itself; default `7200`, at most `28800` |
 
 **Use a DigitalOcean team for devbox alone.** A token cannot be scoped to one droplet, so each
