@@ -277,6 +277,29 @@ for key in DEVBOX_SETUP_INPUTS DEVBOX_SHARED_INPUTS; do
   done
 done
 
+# DEVBOX_VITEST_MAIN_FILES holds patterns, so `*` is allowed there alone. ENV_MAIN
+# stands in for an exported value.
+mainfiles() {  # $1 the file content; prints DEVBOX_VITEST_MAIN_FILES after the parse
+  printf '%s\n' "$1" >"$TMP/config.env"
+  (
+    [ -z "${ENV_MAIN+x}" ] || export DEVBOX_VITEST_MAIN_FILES="$ENV_MAIN"
+    devbox_config_parse "$TMP/config.env" || exit
+    printf '%s' "$DEVBOX_VITEST_MAIN_FILES"
+  )
+}
+assert_eq "**/tests/vitest.plugins.mts web/*.setup.mts" \
+  "$(mainfiles "$BASE"$'\nDEVBOX_VITEST_MAIN_FILES="**/tests/vitest.plugins.mts web/*.setup.mts"')" \
+  "DEVBOX_VITEST_MAIN_FILES is read as space-separated patterns with * and **"
+assert_eq "" "$(ENV_MAIN='**/x.mts' mainfiles "$BASE")" \
+  "and an exported DEVBOX_VITEST_MAIN_FILES does not stand in for a key the file does not set"
+for bad in ../x '/**/x' '-x' 'a/../b' "a'b" 'a?b'; do
+  rc=0
+  err="$(mainfiles "$BASE"$'\n'"DEVBOX_VITEST_MAIN_FILES=\"ok.mts $bad\"" 2>&1)" || rc=$?
+  assert_eq "2" "$rc" "DEVBOX_VITEST_MAIN_FILES holding '$bad' is refused"
+  assert_ok "naming the key, the pattern and the rule with *" \
+    contains "$TMP/config.env: refusing DEVBOX_VITEST_MAIN_FILES '$bad': write paths relative to the checkout root, separated by spaces, with no '..', no leading '/' or '-', and only letters, digits and . _ + @ / - *" "$err"
+done
+
 for v in always ci never; do
   assert_eq "|<unset>/<unset>|||$v" "$(newkeys "$BASE"$'\n'"DEVBOX_LOCAL_GATE=$v")" "DEVBOX_LOCAL_GATE=$v is read"
 done

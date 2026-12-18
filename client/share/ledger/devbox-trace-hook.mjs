@@ -495,7 +495,7 @@ function record(kind, target) {
   // selected it (4.0.1 D3b).
   if (c.kind === 'read' && /^\.git(-common)?(\/|$)/.test(c.rel)) return;
   if (c.kind === 'setup') {
-    w.trace.write(formatTraceLine('setup', cur.owner));
+    w.trace.write(formatTraceLine('setup', cur.owner, c.root));
     return;
   }
   // vitest 2 and 3 stat the test file itself in the worker. A runner step's

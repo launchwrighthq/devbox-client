@@ -260,7 +260,7 @@ class Tracer:
         self.broken = False
         self.window = None
         self.reads = {}
-        self.setup = set()
+        self.setup = {}
         self.partial = {}
         self.children = {}
         self.edges = {}
@@ -341,6 +341,25 @@ class Tracer:
             self.kinds[path] = result
         return result
 
+    def setup_root(self, full):
+        """The folder of a read under a setup output, by the rule of setupRoot
+        in ledger-core.mjs: through the last node_modules and its package name,
+        else the .venv folder, else the virtual environment. The client selects
+        by this folder when a lock file changes. A library's own imports mark
+        nothing, so a Python package is never named: the .venv folder stands
+        for all of them."""
+        parts = full.split(os.sep)
+        if "node_modules" in parts:
+            i = len(parts) - 1 - parts[::-1].index("node_modules")
+            name = parts[i + 1] if i + 1 < len(parts) else ""
+            end = i + 1 + (2 if name.startswith("@") else 1)
+            if not name or name.startswith(".") or end > len(parts):
+                return os.sep.join(parts[: i + 1])
+            return os.sep.join(parts[:end])
+        if ".venv" in parts:
+            return os.sep.join(parts[: parts.index(".venv") + 1])
+        return self.venv
+
     def owner(self, frame):
         while frame is not None:
             code = frame.f_code
@@ -419,7 +438,7 @@ class Tracer:
             return
         owner = self.owner(frame)
         if pkind == SETUP:
-            self.setup.add(owner)
+            self.setup.setdefault(owner, set()).add(self.setup_root(full))
         else:
             self.reads.setdefault(owner, set()).add((kind, full))
 
@@ -440,13 +459,13 @@ class Tracer:
             # A library's import of a repository module is the owner's edge. Its
             # imports of other libraries mark nothing: every test reaches some.
             owner = self.owner(frame)
-            setup = False
+            setup = ()
         else:
             return
         if owner is None:
             return
-        if setup:
-            self.setup.add(owner)
+        for root in setup:
+            self.setup.setdefault(owner, set()).add(root)
         for target in traced:
             if target != owner:
                 self.edges.setdefault(owner, set()).add(target)
@@ -478,7 +497,7 @@ class Tracer:
             if found is not None:
                 modules.append(found)
         traced = set()
-        setup = False
+        setup = set()
         for found in modules:
             filename = getattr(found, "__file__", None)
             if not isinstance(filename, str):
@@ -487,8 +506,8 @@ class Tracer:
             if kind == TRACED:
                 traced.add(full)
             elif kind == SETUP:
-                setup = True
-        return (tuple(sorted(traced)), setup)
+                setup.add(self.setup_root(full))
+        return (tuple(sorted(traced)), tuple(sorted(setup)))
 
     def closure(self, test_file):
         """The nodes a test file reaches: itself, the conftest.py files pytest
@@ -555,8 +574,12 @@ class Tracer:
                 path = rel(full)
                 if path is not None:
                     add(label, kind, path + "/" if kind == "list" else path)
-            if node in self.setup:
-                out.add("setup\t%s\n" % label)
+            for root in self.setup.get(node, ()):
+                path = rel(root) if root else None
+                if path is None or path == "." or not valid_unit(path):
+                    out.add("setup\t%s\n" % label)
+                else:
+                    out.add("setup\t%s\t%s/\n" % (label, path))
             for reason in self.partial.get(node, ()):
                 out.add("partial\t%s\t%s\n" % (label, reason))
             for reason, program, cwd, words in self.children.get(node, ()):

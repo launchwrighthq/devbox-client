@@ -4,10 +4,10 @@
 #
 # `.git-common/` holds thousands of files that exist under no laptop's checkout,
 # so without an exclude the workspace's tree is one a project's tooling was
-# never written against. MEASURED on a devbox host: thousands of untracked
-# files against a handful on the laptop. A project tool that reads every
-# untracked file grew past the workspace memory cap and was killed, twice, on an
-# idle box, while locally it used a few MB.
+# never written against. MEASURED on a devbox host: far more untracked files
+# than on the laptop. A tool that reads every untracked file grew past the
+# workspace memory cap and was killed on an idle box, while locally it used a
+# small fraction of that memory.
 #
 # Read from the shipped library rather than driven, because the step runs
 # inside a workspace. tests/test-sync.sh drives the same script against a real

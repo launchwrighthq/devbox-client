@@ -36,7 +36,7 @@ the release that matches the server half you use.
 ```json
 {
   "devDependencies": {
-    "@launchwrighthq/devbox-client": "github:launchwrighthq/devbox-client#v4.11.1"
+    "@launchwrighthq/devbox-client": "github:launchwrighthq/devbox-client#v4.12.0"
   }
 }
 ```
@@ -45,11 +45,11 @@ the release that matches the server half you use.
 
 ```toml
 [dependency-groups]
-dev = ["devbox-client @ git+https://github.com/launchwrighthq/devbox-client@v4.11.1"]
+dev = ["devbox-client @ git+https://github.com/launchwrighthq/devbox-client@v4.12.0"]
 ```
 
 ```sh
-uv pip install "devbox-client @ git+https://github.com/launchwrighthq/devbox-client@v4.11.1"
+uv pip install "devbox-client @ git+https://github.com/launchwrighthq/devbox-client@v4.12.0"
 ```
 
 **A vendored copy.** A project in neither ecosystem clones a tag into `vendor/devbox`. The
@@ -57,7 +57,7 @@ command is then `vendor/devbox/client/bin/devbox`. Remove `vendor/devbox/.git` i
 the copy. The sync never sends `vendor/devbox/` to the remote machine.
 
 ```sh
-git clone --depth 1 --branch v4.11.1 https://github.com/launchwrighthq/devbox-client vendor/devbox
+git clone --depth 1 --branch v4.12.0 https://github.com/launchwrighthq/devbox-client vendor/devbox
 ```
 
 Each executable finds `lib/devbox-lib.sh` through its real path, so a symlink to
@@ -522,8 +522,8 @@ its gate password, its host key, its protocol, its image or a `never` verdict is
 again.
 
 When no target is eligible and one was skipped as unhealthy, the run waits rather than exit 8
-at once. A degraded disk, swap past its limit or a broker restart clears by itself: two hosts
-once degraded in the same minute, were healthy within 4 minutes, and every gate started in
+at once. A degraded disk, swap past its limit or a broker restart clears by itself: hosts
+once degraded in the same minute, were healthy again minutes later, and every gate started in
 between exited 8. The run probes the targets skipped as unhealthy or unreachable every
 `DEVBOX_REJOIN_SECONDS` and joins the first that turns eligible. A target skipped for a reason
 that does not pass within a run is named and not probed again, so one target that lacks a

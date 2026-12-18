@@ -181,25 +181,44 @@ export function traceRoot(runnerRoot) {
   return path.resolve(env || findProjectRoot(runnerRoot));
 }
 
+// The folder of the package a path under a setup output belongs to, from its
+// segments: through the last `node_modules` and the package name after it,
+// `@scope/name` for a scoped one, so a pnpm store path names its package too.
+// A name that starts with a dot, such as `.bin` or `.vite`, or a file directly
+// in `node_modules`, names no package and gives that `node_modules` folder. A
+// path under `.venv` with no `node_modules` gives the `.venv` folder: the
+// pytest trace names no Python package. The client selects by this folder
+// when a lock file changes.
+export function setupRoot(parts) {
+  const i = parts.lastIndexOf('node_modules');
+  if (i < 0) return parts.slice(0, parts.indexOf('.venv') + 1).join('/');
+  const name = parts[i + 1] ?? '';
+  const end = i + 1 + (name.startsWith('@') ? 2 : 1);
+  if (name === '' || name.startsWith('.') || end > parts.length) return parts.slice(0, i + 1).join('/');
+  return parts.slice(0, end).join('/');
+}
+
 // One absolute path classified against root: { kind: 'read', rel } for a
-// repository path, { kind: 'setup' } for one under a setup output, and null
-// for a path outside the repository, which the trace drops. The root itself
-// is `.`.
+// repository path, { kind: 'setup', root } for one under a setup output, with
+// the folder of setupRoot, and null for a path outside the repository, which
+// the trace drops. The root itself is `.`.
 export function classifyPath(root, absPath) {
   const rel = path.relative(root, absPath);
   if (rel === '') return { kind: 'read', rel: '.' };
   if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
   const parts = rel.split(path.sep);
-  if (parts.some((p) => SETUP_SEGMENTS.has(p))) return { kind: 'setup' };
+  if (parts.some((p) => SETUP_SEGMENTS.has(p))) return { kind: 'setup', root: setupRoot(parts) };
   return { kind: 'read', rel: parts.join('/') };
 }
 
 // One trace line, or null when a field holds a tab or a newline: such a field
 // would split into other fields or forge a second line, so the caller marks
-// the owner partial instead. A `list` path ends in `/`.
+// the owner partial instead. A `list` path ends in `/`, and so does the
+// folder of a `setup` line. A `setup` line with no folder reads anything
+// under a setup output.
 export function formatTraceLine(kind, owner, field) {
   if (!validUnit(owner)) return null;
-  if (kind === 'setup') return `setup\t${owner}\n`;
+  if (kind === 'setup') return field && validUnit(field) ? `setup\t${owner}\t${field}/\n` : `setup\t${owner}\n`;
   if (!validUnit(field)) return null;
   return kind === 'list' ? `list\t${owner}\t${field}/\n` : `${kind}\t${owner}\t${field}\n`;
 }
@@ -233,10 +252,9 @@ export class TraceWriter {
 }
 
 // Appends lines in blocks of about 1 MiB, for the reporter's graph, which
-// writes once, after the run. MEASURED: the graph of a suite of a few
-// thousand test files is millions of lines, and one write per line plus a set
-// of every line written kept vitest alive for over an hour after its summary,
-// past the gate's time limit. The caller gives each line once. A writer that adds nothing creates
+// writes once, after the run. MEASURED: the graph of a large suite is very
+// many lines, and one write per line plus a set of every line written kept
+// vitest alive long after its summary, past the gate's time limit. The caller gives each line once. A writer that adds nothing creates
 // no file, as TraceWriter does.
 export class TraceBlockWriter {
   constructor(file) {
@@ -332,7 +350,7 @@ export function graphTraceLines({ root, testFile, entries, importedOf, moduleRea
     const c = classifyPath(root, abs);
     if (!c) continue;
     if (c.kind === 'setup') {
-      lines.add(formatTraceLine('setup', owner.rel));
+      lines.add(formatTraceLine('setup', owner.rel, c.root));
       continue;
     }
     if (abs !== testFile) lines.add(formatTraceLine('read', owner.rel, c.rel));

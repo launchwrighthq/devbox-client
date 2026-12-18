@@ -92,7 +92,8 @@ tests/test_b.py" "$(devbox_map_step_inputs test "$C1")" \
 assert_ok "a read under .venv marks the setup key" devbox_map_reads_setup test "$C1"
 assert_eq "base1 setup1" "$(devbox_map_context test "$C1")" "the map keeps the context it was traced under"
 assert_eq "$run1" "$(devbox_map_step_run test "$C1")" "a run updates the step's last full trace"
-assert_fail "no map path leaves the checkout" grep -q 'outside\|/usr/lib\|\.venv' "$MAP"
+assert_fail "no map path leaves the checkout" grep -q 'outside\|/usr/lib\|\.venv/.' "$MAP"
+assert_ok "a read under .venv keeps its setup folder, .venv/, which no package names" grep -qP '^dir\t\d+\t\.venv/$' "$MAP"
 
 echo "-- select: what a change reaches"
 manifest
@@ -389,8 +390,8 @@ assert_eq 2 "$rc" "a run id that breaks the rule is refused"
 
 echo "-- gate overload D8 and D8a: one map per step and context"
 # MEASURED: one map per step held one context, and worktrees of one checkout
-# on three client versions reset each other's run ids on every gate, so about
-# 4 in 10 runs of a project's test steps ran in full.
+# on different client versions reset each other's run ids on every gate, so
+# many runs of the test steps ran in full.
 rm -f "$MAPS"/test.*.map
 printf '%s\n' $'read\ttests/test_a.py\tsrc/a.py' $'read\ttests/test_b.py\tsrc/b.py' $'read\t-\tpytest.ini' >"$T"
 record pass tests/test_a.py:pass tests/test_b.py:pass
@@ -458,5 +459,59 @@ assert_ok "D9: a step whose name starts with this one keeps its map, byte for by
 assert_ok "D9: a name that is no context id stays" cmp -s "$TMP/upper" "$MAPS/test.0123456789ABCDEF.map"
 assert_ok "D10: the legacy map is byte-identical after 10 writes" cmp -s "$TMP/legacy" "$MAPS/test.map"
 assert_eq "$RUN" "$(devbox_map_step_run test "${ctx[10]}")" "D10: the run's map holds this run, not the legacy map's pass"
+
+echo "-- setup folders, and the lock and quiet lines of devbox-plan"
+rm -f "$MAPS"/*.map
+CS="$(devbox_map_ctx base1 setupA)"
+printf '%s\n' $'read\ttests/test_a.py\tsrc/a.py' $'setup\ttests/test_a.py\tnode_modules/pkg-a/' \
+  $'setup\ttests/test_a.py\t./node_modules/@s/n/lib/' \
+  $'read\ttests/test_b.py\tsrc/b.py' $'setup\ttests/test_b.py' $'partial\ttests/test_b.py\tsubprocess python' >"$T"
+record pass tests/test_a.py:pass tests/test_b.py:pass
+devbox_map_update test "$RUN" "$T" run "$CS" base1 setupA
+MAPS_FILE="$MAPS/test.$CS.map"
+assert_eq "dir node_modules/@s/n/
+dir node_modules/pkg-a/" "$(awk -F'\t' '$1 == "dir" && $3 ~ /^node_modules\/./ { print $1 " " $3 }' "$MAPS_FILE" | LC_ALL=C sort)" \
+  "a setup line keeps the folder of its package, through the package name"
+assert_eq ".venv/ node_modules/" "$(awk -F'\t' '$1 == "dir" && ($3 == ".venv/" || $3 == "node_modules/") { print $3 }' "$MAPS_FILE" | LC_ALL=C sort | xargs)" \
+  "a setup line with no folder, which can be any package, gets the folder of each kind of lock file"
+assert_eq "src/a.py
+src/b.py
+tests/test_a.py
+tests/test_b.py" "$(devbox_map_step_inputs test "$CS")" "a setup folder is no input of the step's key"
+manifest
+assert_eq "tests/test_b.py	partial" "$(devbox_map_select test "$M" "$CS" base1 setupA "")" \
+  "without the info of devbox-plan, a partial file runs"
+assert_eq "" "$(devbox_map_select test "$M" "$CS" base1 setupA "" $'quiet\t'"$RUN"$'\n')" \
+  "a partial file whose pass is quiet, with no lock file change, does not"
+info=$'quiet\t'"$RUN"$'\nlock\t'"$RUN"$'\tnode\tpackage-lock.json\npkg\t'"$RUN"$'\tpkg-a\n'
+assert_eq "tests/test_a.py	lock pkg-a
+tests/test_b.py	partial" "$(devbox_map_select test "$M" "$CS" base1 setupB "" "$info")" \
+  "a node lock change selects the reader of the changed package and the partial file, under another setup key"
+info=$'lock\t'"$RUN"$'\tpython\tuv.lock\n'
+assert_eq "tests/test_b.py	partial" "$(devbox_map_select test "$M" "$CS" base1 setupB "" "$info")" \
+  "a uv.lock change leaves a reader of node packages alone"
+sed -i 's/^\(file\ttests\/test_b.py\t[^\t]*\t\)partial\t.*$/\1complete\tsetup/' "$MAPS_FILE"
+assert_eq "tests/test_b.py	lock uv.lock" "$(devbox_map_select test "$M" "$CS" base1 setupB "" "$info")" \
+  "the word setup with no folder, which an older client wrote, can be any package"
+info=$'lock\t'"$RUN"$'\tnode\tpackage-lock.json\npkg\t'"$RUN"$'\tvitest\nown\tnode_modules/vitest/\n'
+assert_eq "tests/test_a.py	lock vitest
+tests/test_b.py	lock package-lock.json" "$(devbox_map_select test "$M" "$CS" base1 setupB "" "$info")" \
+  "the runner's own package counts for every test file"
+rc=0; devbox_map_select test "$M" "$CS" base1 setupB >/dev/null || rc=$?
+assert_eq 3 "$rc" "without the info, another setup key is still another context"
+CT="$(devbox_map_ctx base1 setupB)"
+assert_eq "$CS" "$(devbox_map_find_base test base1)" "the map of a map base is found from another setup key"
+assert_eq "" "$(devbox_map_find_base test base9)" "and no map of another map base"
+printf '%s\n' $'read\ttests/test_a.py\tsrc/a.py' >"$T"
+record pass tests/test_a.py:pass
+cp "$MAPS_FILE" "$TMP/map-s"
+devbox_map_update test "$RUN" "$T" select "$CT" base1 setupB - "$CS"
+assert_ok "an update from another context writes its own map" test -f "$MAPS/test.$CT.map"
+assert_ok "and leaves the map it read as it was" cmp -s "$TMP/map-s" "$MAPS_FILE"
+assert_ok "a selection keeps the pass of a file it did not run across a setup key" \
+  grep -q $'^file\ttests/test_b.py\t'"$(awk -F'\t' '$1 == "file" && $2 == "tests/test_b.py" { print $3 }' "$MAPS_FILE")" "$MAPS/test.$CT.map"
+rm -f "$MAPS/test.$CT.map"
+devbox_map_update test "$RUN" "$T" narrow "$CT" base1 setupB - "$CS"
+assert_ok "another mode clears it" grep -q $'^file\ttests/test_b.py\t-\t' "$MAPS/test.$CT.map"
 
 printf '%d %d\n' "$TESTS_RUN" "$TESTS_FAILED"

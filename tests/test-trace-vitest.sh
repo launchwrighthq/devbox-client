@@ -111,7 +111,8 @@ assert_ok "D1: a helper that reads a data file when it loads gives the read to t
 assert_ok "a directory a test lists is a list line ending in /" has_line "$T1" $'list\tsrc/a.test.mjs\tfixtures/'
 assert_ok "a stat of a missing file counts, because the test depends on its absence" has_line "$T1" $'read\tsrc/a.test.mjs\tmissing.txt'
 assert_ok "fs.promises reads are traced" has_line "$T1" $'read\tsrc/a.test.mjs\tfixtures/one.txt'
-assert_ok "a read under node_modules is a setup line with no path" has_line "$T1" $'setup\tsrc/a.test.mjs'
+assert_ok "a read under node_modules is a setup line with the folder of its package" \
+  has_line "$T1" $'setup\tsrc/a.test.mjs\tnode_modules/dep/'
 assert_fail "a file opened only to write is no read" grep -qF 'written.txt' <<<"$T1"
 assert_fail "a path outside the repository is dropped" grep -qF 'outside' <<<"$T1"
 assert_fail "a read with no test file running is no line" grep -qP '^read\t-\t' <<<"$T1"
@@ -121,8 +122,23 @@ assert_fail "the hook gives b no read of its own: the cache served the helper" g
 assert_ok "the hook writes the helper's read to the modules file for the reporter" \
   grep -qxF $'read\tsrc/helper.mjs\tdata/data.json' "$TR"/*.modules
 assert_eq "1" "$(find "$TR" -name 'vitest-*.trace' | wc -l)" "one process writes one trace file, named vitest-<pid>.trace"
-assert_eq "0" "$(awk -F'\t' 'NF < 2 || NF > 3 || ($1 == "setup") != (NF == 2)' "$TR"/*.trace | wc -l)" \
-  "a setup line has 2 tab-separated fields and every other line 3"
+assert_eq "0" "$(awk -F'\t' 'NF < 2 || NF > 3 || ($1 != "setup" && NF != 3) || ($1 == "setup" && NF == 3 && $3 !~ /\/$/)' "$TR"/*.trace | wc -l)" \
+  "a setup line has 2 tab-separated fields, or 3 with a folder, and every other line 3"
+roots="$(node --input-type=module -e "
+const { setupRoot } = await import(process.argv[1]);
+for (const p of process.argv.slice(2)) console.log(setupRoot(p.split('/')));
+" "$TOOLS/ledger-core.mjs" node_modules/foo/lib/x.js node_modules/@s/n/index.js \
+  node_modules/a/node_modules/b/x.js node_modules/.pnpm/b@1.0.0/node_modules/b/x.js node_modules/.bin/tool \
+  node_modules/.package-lock.json node_modules/@s web/node_modules/foo .venv/lib/python3.12/site-packages/yaml/x.py 2>&1)"
+assert_eq "node_modules/foo
+node_modules/@s/n
+node_modules/a/node_modules/b
+node_modules/.pnpm/b@1.0.0/node_modules/b
+node_modules
+node_modules
+node_modules
+web/node_modules/foo
+.venv" "$roots" "the setup folder is the package after the last node_modules, else the node_modules or .venv folder"
 assert_eq "wrapped=true" "$(grep '^wrapped=' <<<"$out")" "with DEVBOX_TRACE_DIR set the hook wraps fs.readFileSync"
 
 out="$(NODE_OPTIONS="--import=$HOOK" node "$TMP/worker-driver.mjs" "$PROJ" "$TMP/outside.txt" 2>&1)"; rc=$?
@@ -624,8 +640,8 @@ cp "$TMP/g2/vitest-1.modules" "$TMP/g2/vitest-2.modules"
 cp "$TMP/g2/vitest-1.modules" "$TMP/g2/vitest-3.modules"
 cp "$TMP/g2/vitest-"*.modules "$TMP/g3/"
 # MEASURED: kept once per .modules file, a helper's reads were expanded again
-# for every test file, and the reporter of a suite of a few thousand files
-# ran over an hour after vitest's summary. Each read is kept once, whatever the number of files.
+# for every test file, and the reporter of a large suite ran long after
+# vitest's summary. Each read is kept once, whatever the number of files.
 reads="$(node --input-type=module -e "
 const core = await import(process.argv[1]);
 const m = core.readModuleReads(process.argv[2]);
@@ -645,7 +661,8 @@ for shape in 2 3; do
     has_line "$G" $'read\tsrc/b.test.ts\tdata/data.json'
   assert_ok "D1 $label: and the first importer gets it too" has_line "$G" $'read\tsrc/a.test.ts\tdata/data.json'
   assert_ok "$label: a module's directory listing reaches its importers" has_line "$G" $'list\tsrc/b.test.ts\tfixtures/'
-  assert_ok "$label: an import under node_modules is a setup line" has_line "$G" $'setup\tsrc/a.test.ts'
+  assert_ok "$label: an import under node_modules is a setup line with the folder of its package" \
+    has_line "$G" $'setup\tsrc/a.test.ts\tnode_modules/dep/'
   assert_ok "$label: the project's config is a read of every test file" has_line "$G" $'read\tsrc/b.test.ts\tvitest.config.ts'
   assert_ok "$label: a file the config imported is a read of every test file" has_line "$G" $'read\tsrc/b.test.ts\tbase.config.ts'
   assert_ok "$label: a setup file and its imports are reads of every test file" has_line "$G" $'read\tsrc/b.test.ts\tsrc/setup-helper.ts'

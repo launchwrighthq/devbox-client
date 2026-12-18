@@ -1351,12 +1351,12 @@ finish_step() {
 # A runner step with workers=<n> waits until n workers fit: the tokens the
 # running runner steps' workers leave of the grant, and n times its worker
 # memory in the budget. It starts with its fair share or n, whichever is
-# more. MEASURED: on a 6-token grant the longest runner step of a gate became
-# ready while five other runner steps ran, got 6 / 6 = 1 worker, and ran 699 s
-# on it, the critical path of the gate; on 6 workers it took 467 s. The runner
+# more. MEASURED: the longest runner step of a gate became ready while other
+# runner steps ran, got a fair share of one worker, and ran on it as the
+# critical path of the gate, far longer than on the whole grant. The runner
 # steps with workers= come first in a pass, and with no step running such a
 # step starts at once. While it waits, no runner step after it starts, so the
-# tokens and the memory that free collect for it: 70 runner steps waited in
+# tokens and the memory that free collect for it: many runner steps waited in
 # that gate, and each freed token would go to the next short step. A step
 # without a runner still starts when its reservation fits beside the memory
 # the waiting step needs, and a running step keeps running.

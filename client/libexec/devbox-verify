@@ -409,6 +409,10 @@ steps_prepare() {
     STEPS_NO_MANIFEST=1
     rerun=full
   fi
+  if [ "$LOCAL_ONLY" = 1 ] && [ "$PLAN_ONLY" = 0 ] && [ -n "$PLAN_SHARD" ]; then
+    read -r step _ <<<"$PLAN_SHARD"
+    [ "${STEP_RUNNER[$step]-}" != pytest ] || steps_collect_local "$step"
+  fi
   devbox_plan_build "$rerun" "$STEPS_DIR/manifest" ${STEPS_ASKED[@]+"${STEPS_ASKED[@]}"} >"$STEPS_DIR/plan" || rc=$?
   [ "$rc" = 0 ] || devbox_die "$rc"
   STEPS_ACTIVE=1
@@ -876,6 +880,60 @@ steps_setup_local() {
   devbox_setup_local "devbox verify" || exit
 }
 
+# What a gate on this laptop needs before its first pytest runs, once: the
+# setup when SETUP_FLAG asks for it, then the declared services in docker,
+# which stop at the exit, as a workspace's do (learned-selection spec, D8 and
+# D10). devbox_services_load
+# sources devbox-services. devbox_services_local_up exports each service's
+# URL, which the gate and a collection inherit, and sets
+# DEVBOX_SERVICES_LOCAL=1, so the hooks start no workspace service. Its
+# refusal names itself: 2 when docker is absent, 3 when a service did not
+# answer, 1 for another docker failure, and that code is this run's.
+STEPS_LOCAL_READY=0
+steps_local_ready() {
+  [ "$STEPS_LOCAL_READY" = 0 ] || return 0
+  STEPS_LOCAL_READY=1
+  [ "$SETUP_FLAG" = 0 ] || steps_setup_local
+  if [ -n "${DEVBOX_SERVICES:-}" ] && declare -F devbox_services_load >/dev/null; then
+    devbox_services_load || devbox_die 1
+    STEPS_SERVICES_UP=1
+    devbox_services_local_up "$RUN_ID" || devbox_die "$?"
+  fi
+}
+
+# Set PLAN_COLLECTED to the test files the pytest of step $1 collects, for its
+# shard under --local, or end the run with 1. The step's own command runs with
+# `--collect-only --verbosity=-1` and no file, in its folder, after the setup,
+# the services and DEVBOX_ENVIRONMENT. It runs from a script file, as the
+# runner runs a step, so a variable the environment sets and does not export
+# reaches the collection no more than the step. No ledger plug-in and no -n:
+# neither changes what pytest collects. `--verbosity=-1` and not `-q`: an
+# addopts `-v` and a `-q` add up to 0, where pytest prints its collection as a
+# tree, MEASURED with pytest 9.2.
+#
+# A collection that fails ends the run before any step, with pytest's last
+# lines. The unsharded step stops on the same collection error, and a shard of
+# the name rule's list would run the files the project leaves out, the
+# failure this collection exists to prevent.
+steps_collect_local() {
+  local step="$1" hooks rc=0 i n
+  read -r _ i n <<<"$PLAN_SHARD"
+  steps_local_ready
+  hooks="$(DEVBOX_STEPS_HOOKS='' DEVBOX_SERVICES='' DEVBOX_HOOKS_TARGET=local devbox_hooks_script)" \
+    || { echo "devbox verify: could not build the hooks that run DEVBOX_ENVIRONMENT, so pytest could not list the test files of step $step and no step ran" >&2; devbox_die 1; }
+  printf '%s --collect-only --verbosity=-1\n' "${STEP_CMD[$step]}" >"$STEPS_DIR/collect.sh" \
+    || { echo "devbox verify: could not write $STEPS_DIR/collect.sh, so pytest could not list the test files of step $step and no step ran" >&2; devbox_die 1; }
+  # shellcheck disable=SC2016  # expanded by the bash that runs the collection, never here
+  bash -c "$hooks"$'\n''devbox_environment && cd "./$1" && exec bash "$2"' collect "${STEP_DIR[$step]-}" "$STEPS_DIR/collect.sh" \
+    </dev/null >"$STEPS_DIR/collect.out" 2>&1 || rc=$?
+  devbox_plan_collected "$step" "$rc" "$STEPS_DIR/collect.out" && return 0
+  {
+    echo "devbox verify: pytest could not list the test files of step $step for shard $i/$n: $PLAN_COLLECT_WHY, so no step ran. \`${STEP_CMD[$step]} --collect-only --verbosity=-1\` in ./${STEP_DIR[$step]-} printed last:"
+    tail -n 20 "$STEPS_DIR/collect.out" | sed 's/^/  /'
+  } >&2
+  devbox_die 1
+}
+
 # The gate on this laptop: the same steps, the same runner and the same record
 # as a remote gate (R3), its logs in the private dir and the ledger of
 # ledger_local. It runs as a background job, so a TERM reaches the trap at once:
@@ -885,21 +943,10 @@ steps_run_local() {
   local priv root_sum hooks fpid ofd rc=0 n=0
   priv="$(devbox_gate_private_dir)" || devbox_die 1
   root_sum="$(printf '%s' "$ROOT" | sha256sum)" || { echo "devbox verify: sha256sum failed, so the gate has no log directory and did not run" >&2; devbox_die 1; }
-  [ "$SETUP_FLAG" = 0 ] || steps_setup_local
+  # The setup, then the services, before the hooks script; done already when
+  # a pytest shard collected its files before the plan.
+  steps_local_ready
   DEVBOX_STEPS_HOOKS="$(devbox_steps_hooks local "$priv/steps/local-${root_sum:0:16}" "$STEPS_DIR/plan" "$RUN_ID")"
-  # The declared services start in docker before the first step and stop at
-  # the exit, as a workspace's do (learned-selection spec, D8 and D10).
-  # devbox_services_load sources devbox-services. Before the hooks script:
-  # devbox_services_local_up exports each service's URL, which the gate below
-  # inherits, and sets DEVBOX_SERVICES_LOCAL=1, so the hooks start no
-  # workspace service. Its refusal names itself: 2 when docker is absent, 3
-  # when a service did not answer, 1 for another docker failure, and that code
-  # is this run's.
-  if [ -n "${DEVBOX_SERVICES:-}" ] && declare -F devbox_services_load >/dev/null; then
-    devbox_services_load || devbox_die 1
-    STEPS_SERVICES_UP=1
-    devbox_services_local_up "$RUN_ID" || devbox_die "$?"
-  fi
   hooks="$(DEVBOX_HOOKS_TARGET=local devbox_hooks_script)" || { echo "devbox verify: could not build the hooks of the gate, so it did not run" >&2; devbox_die 1; }
   STEPS_TARGET=local
   STEPS_RAW="$STEPS_DIR/local.out"
@@ -1995,10 +2042,10 @@ rejoin_stop() {
 
 # ── the wait for a target to clear ───────────────────────────────────────────
 #
-# A selection with no eligible target exited 8 at once. MEASURED: two hosts
-# of one list crossed their disk collector's trigger in the same minute, and
-# each watchdog wrote `degraded disk` while the collector ran. Both were
-# healthy again within 4 minutes, and every gate started in that window
+# A selection with no eligible target exited 8 at once. MEASURED: hosts of
+# one list crossed their disk collector's trigger in the same minute, and
+# each watchdog wrote `degraded disk` while the collector ran. They were
+# healthy again minutes later, and every gate started in that window
 # exited 8 with no wait, which the agents that ran them read as a failure.
 #
 # So a `fail 8 none` whose skips include an unhealthy target waits: the
@@ -2359,8 +2406,8 @@ fi
 # ── the ledger: resume a gate that did not return its own code ──────────────
 #
 # A gate the watchdog stopped at DEVBOX_GATE_MAX_SECONDS kept nothing. MEASURED:
-# one project's full gate was stopped at its limit several times in one day,
-# each time with its type check, lint and builds passed and only the test suite
+# a full gate was stopped at its limit again and again, each time with its
+# type check, lint and builds passed and only the test suite
 # unfinished, and each rerun repeated all of it. A landing that wrapped the gate
 # in its own time limit lost the same work when that limit killed the client.
 # docs/specs/2026-11-13-resumable-gates-design.md holds the design.

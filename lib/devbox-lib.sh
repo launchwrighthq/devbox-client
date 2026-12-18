@@ -734,10 +734,10 @@ require_safe_token() {
 # beside its index.
 #
 # The copy lands INSIDE the checkout, so git counts every file under it as
-# untracked. MEASURED: a workspace reported thousands of untracked files
-# against a handful on the laptop. A project tool that reads every untracked
-# file grew past the workspace memory cap and was killed, twice, on an idle box,
-# while locally it used a few MB.
+# untracked. MEASURED: a workspace reported far more untracked files than
+# the laptop. A tool that reads every untracked file grew past the workspace
+# memory cap and was killed on an idle box, while locally it used a small
+# fraction of that memory.
 #
 # info/exclude rather than .gitignore, because .gitignore is the PROJECT'S
 # committed file and this directory is the devbox's own artefact: a sync must
@@ -911,7 +911,7 @@ grant_go_epoch() {
 # that much sooner than the limit its project set.
 #
 # ONE copy for reconcile and `devbox-pool status`. MEASURED: the status line
-# applied the host cap alone and read STALE twice, past the host cap and well
+# applied the host cap alone and read STALE, past the host cap and well
 # inside the longer limit the gate's project set, while reconcile and the watchdog judged it
 # inside its limit, and the gate finished normally.
 # shellcheck disable=SC2034  # every GRANT_CAP variable is read by the caller

@@ -75,7 +75,7 @@ hetzner_api() {
 }
 
 # The create JSON. The image is Hetzner's own debian-13: no snapshot, which went
-# stale at every protocol release and lived in one operator's project alone.
+# stale at every protocol release and lived in the one Hetzner project that made it.
 hetzner_request_body() {
   local name="$1" type="$2" ud="$3"
   jq -n --arg name "$name" --arg type "$type" --arg location "$DEVBOX_HETZNER_LOCATION" --rawfile ud "$ud" \

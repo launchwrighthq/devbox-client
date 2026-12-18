@@ -259,6 +259,15 @@ assert_ok "with the form it takes" contains "--shard takes <i>/<n> with 1 <= i <
 verify --local --step lint --shard 1/2
 assert_eq 2 "$rc" "--shard of a step with no runner is refused"
 assert_ok "and says so" contains "step lint has no runner=" "$out"
+# Under --local a pytest shard asks the step's command for its collection
+# (tests/test-shard-collect.sh), so the command answers --collect-only as
+# pytest does.
+cat >"$TMP/pytest-stub" <<EOF
+#!/bin/bash
+case " \$* " in *" --collect-only "*) printf 'tests/test_a.py::t\ntests/test_b.py::t\n\n2 tests collected\n'; exit 0 ;; esac
+echo test >>"$TMP/ran"
+EOF
+sed -i "s|^test runner=pytest requires=cmd:fixture-tool -- .*|test runner=pytest requires=cmd:fixture-tool -- bash $TMP/pytest-stub|" "$CO/.devbox/steps"
 verify --local --full --step test --shard 2/2
 assert_eq 0 "$rc" "shard 2 of 2 runs"
 assert_ok "with the second half of the test files" grep -qx 'file test tests/test_b.py' "$TMP/runner.log"

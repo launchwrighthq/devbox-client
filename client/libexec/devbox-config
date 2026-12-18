@@ -76,7 +76,8 @@ DEVBOX_CONFIG_KEYS=" DEVBOX_PROJECT DEVBOX_WANT_TOKENS DEVBOX_MIN_TOKENS DEVBOX_
 DEVBOX_FORWARD_ENV DEVBOX_RUNPOD_IMAGE \
 DEVBOX_ENVIRONMENT DEVBOX_PROVISION DEVBOX_SETUP DEVBOX_GATE_MAX_SECONDS DEVBOX_LANES \
 DEVBOX_MAX_RESUMES DEVBOX_RERUN DEVBOX_SETUP_INPUTS DEVBOX_SETUP_OUTPUTS DEVBOX_SHARED_INPUTS \
-DEVBOX_LOCAL_GATE DEVBOX_SERVICES DEVBOX_SERVICE_ENV DEVBOX_WORKER_MEMORY DEVBOX_STEP_MEMORY "
+DEVBOX_VITEST_MAIN_FILES DEVBOX_LOCAL_GATE DEVBOX_SERVICES DEVBOX_SERVICE_ENV DEVBOX_WORKER_MEMORY \
+DEVBOX_STEP_MEMORY "
 
 # The replacement of each key that release 4.0 removed from .devbox/config.env
 # (docs/specs/2026-11-14-learned-selection-design.md, section 11). Each is
@@ -94,24 +95,28 @@ devbox_config_removed_key() {
   esac
 }
 
-# A path of DEVBOX_SETUP_INPUTS, DEVBOX_SETUP_OUTPUTS or DEVBOX_SHARED_INPUTS,
-# relative to the checkout root. The laptop hashes each one, and the steps hand
-# them to other tools, so a path that leaves the checkout, starts with a dash,
-# or holds a glob, a quote or a space is refused here, once, before anything
-# reads it. A DEVBOX_SETUP_OUTPUTS path may also start with `~/`: a setup that
+# A path of DEVBOX_SETUP_INPUTS, DEVBOX_SETUP_OUTPUTS, DEVBOX_SHARED_INPUTS or
+# DEVBOX_VITEST_MAIN_FILES, relative to the checkout root. The laptop hashes
+# each one, and the steps hand them to other tools, so a path that leaves the
+# checkout, starts with a dash, or holds a glob, a quote or a space is refused
+# here, once, before anything reads it. A DEVBOX_SETUP_OUTPUTS path may also start with `~/`: a setup that
 # fills a browser or a download cache writes it under the home directory.
+# A DEVBOX_VITEST_MAIN_FILES pattern may also hold `*`: devbox-plan matches it
+# against the synced paths itself, so no shell expands it.
 # `devbox ci cache` prints each path as written, so no path may hold a
 # character that needs a JSON escape.
 devbox_config_paths_ok() {
-  local key="$1" value="$2" file="$3" path rel home=""
+  local key="$1" value="$2" file="$3" path rel home="" glob="" re
   local -a paths=()
   [ "$key" != DEVBOX_SETUP_OUTPUTS ] || home=" or to '~/'"
+  [ "$key" != DEVBOX_VITEST_MAIN_FILES ] || glob='*'
+  re="^[A-Za-z0-9._+@$glob][A-Za-z0-9._+@/$glob-]*\$"
   read -r -a paths <<<"$value"
   for path in ${paths[@]+"${paths[@]}"}; do
     rel="$path"
     [ -z "$home" ] || rel="${path#\~/}"
-    if [[ ! "$rel" =~ ^[A-Za-z0-9._+@][A-Za-z0-9._+@/-]*$ ]] || [[ "/$rel/" == */../* ]]; then
-      echo "devbox: $file: refusing $key '$path': write paths relative to the checkout root$home, separated by spaces, with no '..', no leading '/' or '-', and only letters, digits and . _ + @ / -" >&2
+    if [[ ! "$rel" =~ $re ]] || [[ "/$rel/" == */../* ]]; then
+      echo "devbox: $file: refusing $key '$path': write paths relative to the checkout root$home, separated by spaces, with no '..', no leading '/' or '-', and only letters, digits and . _ + @ / -${glob:+ *}" >&2
       return 2
     fi
   done
@@ -206,13 +211,15 @@ devbox_config_parse() {
       esac ;;
     *) DEVBOX_RERUN_CONFIG="" ;;
   esac
-  # The three path lists and the local gate rule come from the committed file
+  # The four path lists and the local gate rule come from the committed file
   # alone, as DEVBOX_LANES does: an exported DEVBOX_SETUP_INPUTS would skip a
   # setup the project's lock files say must run, an exported
   # DEVBOX_SETUP_OUTPUTS would let a CI cache restore a skip record without
-  # the outputs the setup makes, and an exported DEVBOX_LOCAL_GATE would run a
-  # gate on a laptop the project refused (D11).
-  for key in DEVBOX_SETUP_INPUTS DEVBOX_SETUP_OUTPUTS DEVBOX_SHARED_INPUTS; do
+  # the outputs the setup makes, an exported DEVBOX_VITEST_MAIN_FILES would
+  # select by trace a step whose main process loads a changed package, and an
+  # exported DEVBOX_LOCAL_GATE would run a gate on a laptop the project
+  # refused (D11).
+  for key in DEVBOX_SETUP_INPUTS DEVBOX_SETUP_OUTPUTS DEVBOX_SHARED_INPUTS DEVBOX_VITEST_MAIN_FILES; do
     case "$DEVBOX_KV_SEEN" in
       *" $key "*) devbox_config_paths_ok "$key" "${!key}" "$file" || return 2 ;;
       *) printf -v "$key" '%s' "" ;;

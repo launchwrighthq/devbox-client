@@ -240,9 +240,9 @@ proc_stat_writer() {
 # ── fixture gates that end with their test ───────────────────────────────────
 #
 # The pool tests run fake pool runs in the background, each around a gate that
-# loops until a stop file exists. MEASURED: hundreds of such gate loops and dozens
-# of fake pool runs outlived their test files, the oldest by almost two days,
-# and their load made timing tests on the same machine fail. Three
+# loops until a stop file exists. MEASURED: such gate loops and fake pool runs
+# outlived their test files and piled up, and their load made timing tests on
+# the same machine fail. Three
 # faults combined. The EXIT trap created the stop file and removed the temp
 # directory a few milliseconds later, so a gate that polls every 0.1 s missed
 # the file and then polled a deleted directory forever. A pool runs a gate

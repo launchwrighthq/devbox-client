@@ -20,6 +20,8 @@
 #   DEVBOX_FORWARD_ENV     the forwarded names, separated by spaces
 #   DEVBOX_SHARED_INPUTS   the shared input paths, separated by spaces
 #   DEVBOX_SETUP_INPUTS    the files the setup installs from, separated by spaces
+#   DEVBOX_VITEST_MAIN_FILES  the patterns of the files the main vitest
+#                          process loads, separated by spaces
 #   RERUN_FLAG             `full` or `changed` from --full, --fresh or --changed
 #   DEVBOX_RERUN_ENV       DEVBOX_RERUN as the environment held it when the
 #                          process started, read before the config parser
@@ -27,6 +29,9 @@
 #   DEVBOX_RERUN_CONFIG    DEVBOX_RERUN as .devbox/config.env sets it
 #   PLAN_SHARD             `<step> <i> <n>` for `--step <step> --shard <i>/<n>`,
 #                          or empty
+#   PLAN_COLLECTED         for a pytest step under PLAN_SHARD, the test files
+#                          pytest collected (devbox_plan_collected); unset when
+#                          pytest was not asked
 
 # shellcheck source=client/libexec/devbox-record
 declare -F devbox_record_find_pass >/dev/null || source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/devbox-record"
@@ -302,11 +307,11 @@ _devbox_plan_map_setup_line() {
 # MEASURED: a project pins the devbox client in package.json or pyproject.toml,
 # so each client release it adopts rewrites its lock file. The map context of
 # each runner step held the setup key, so every worktree that merged the bump
-# found no map and ran every test file of every runner step: six client bumps
-# in two days ran the whole suites of several projects again and again, 60 to
-# 90 minutes each on a busy fleet. The client is no test's dependency. The
-# setup skip still keys on the whole lock file, so a client bump still runs the
-# setup, and so does a step's key after a read under a setup output (D4a).
+# found no map and ran every test file of every runner step: each client bump
+# ran the whole suite again in every worktree that merged it. The client is no
+# test's dependency. The setup skip still keys on the whole lock file, so a
+# client bump still runs the setup, and so does a step's key after a read under
+# a setup output (D4a).
 _devbox_plan_map_setup_key() {
   local lines line sum text=$'setup\n'
   lines="$(_devbox_plan_setup_lines "$1")" || return 1
@@ -317,6 +322,749 @@ _devbox_plan_map_setup_key() {
   done <<<"$lines"
   sum="$(printf '%s' "$text" | sha256sum)" || return 1
   printf '%s\n' "${sum%% *}"
+}
+
+# The most lock file copies devbox_plan_store_locks keeps, the newest by
+# mtime, when the passes of the maps name more. A pass whose copy is gone
+# runs its step in full on the next lock file edit.
+DEVBOX_LOCK_MAX=64
+
+# Print <git common dir>/devbox/locks.
+_devbox_plan_lock_dir() {
+  local d
+  d="$(devbox_record_dir)" || return 1
+  printf '%s/locks\n' "${d%/records}"
+}
+
+# devbox_plan_store_locks <manifest>
+# Keep a gzip copy of each package-lock.json, pnpm-lock.yaml, yarn.lock and
+# uv.lock of the setup inputs of <manifest>, as <lock dir>/<sha256>.gz, by
+# rename, read from the checkout in $PWD after a complete gate. A copy that
+# exists has its mtime renewed. The lock file selection reads the copy of
+# each pass's lock file, because a manifest holds a hash and no content. A
+# copy that cannot be written costs a full run of the next lock file edit,
+# and it names itself.
+#
+# It then removes each copy that no pass of a map names (_devbox_plan_lock_refs).
+# devbox_plan_learn calls it after its map writes, so a gate of another
+# worktree finds this run's passes before this run's copies. Past
+# DEVBOX_LOCK_MAX copies it removes the oldest, never one of this manifest. MEASURED: a bound of the 16 newest
+# copies removed the copies that passes of older maps still named, and each
+# next lock file edit ran those steps in full.
+devbox_plan_store_locks() {
+  local lines line sha path dir f oldest i refs total=0
+  local -a copies=()
+  local -A mine=() keep=()
+  lines="$(_devbox_plan_setup_lines "$1")" && dir="$(_devbox_plan_lock_dir)" || return 0
+  while IFS= read -r line; do
+    [[ "$line" =~ ^([0-9a-f]{64})\ \ (.+)$ ]] || continue
+    sha="${BASH_REMATCH[1]}" path="${BASH_REMATCH[2]}"
+    case "${path##*/}" in package-lock.json|pnpm-lock.yaml|yarn.lock|uv.lock) ;; *) continue ;; esac
+    f="$dir/$sha.gz"
+    mine[$f]=1
+    if [ -e "$f" ]; then touch -- "$f" || :; continue; fi
+    # A lock file that changed since the manifest is not the content it names.
+    [ "$(sha256sum <"$path" 2>/dev/null | cut -c1-64)" = "$sha" ] || continue
+    { mkdir -p -- "$dir" && gzip -cn -- "$path" >"$dir/.$sha.gz.$$" && mv -f -- "$dir/.$sha.gz.$$" "$f"; } || {
+      rm -f -- "$dir/.$sha.gz.$$"
+      echo "devbox verify: could not keep a copy of $path in $dir, so its next edit runs the steps that read under a setup output in full" >&2
+    }
+  done <<<"$lines"
+  [ -d "$dir" ] || return 0
+  if refs="$(_devbox_plan_lock_refs)"; then
+    while IFS= read -r sha; do [ -z "$sha" ] || keep[$dir/$sha.gz]=1; done <<<"$refs"
+    for f in "$dir"/*.gz; do
+      { [ ! -f "$f" ] || [ -n "${mine[$f]+x}${keep[$f]+x}" ]; } && continue
+      rm -f -- "$f" || { echo "devbox verify: could not remove the lock file copy $f, which no pass names" >&2; return 0; }
+    done
+  else
+    echo "devbox verify: could not read which lock file copies the passes of the maps name, so only the copies past the $DEVBOX_LOCK_MAX newest were removed" >&2
+  fi
+  for f in "$dir"/*.gz; do
+    [ -f "$f" ] || continue
+    total=$((total + 1))
+    [ -n "${mine[$f]+x}" ] || copies+=("$f")
+  done
+  while [ "$total" -gt "$DEVBOX_LOCK_MAX" ] && [ "${#copies[@]}" -gt 0 ]; do
+    oldest=0
+    for i in "${!copies[@]}"; do
+      if [ "${copies[$i]}" -ot "${copies[$oldest]}" ]; then oldest="$i"; fi
+    done
+    rm -f -- "${copies[$oldest]}" || { echo "devbox verify: could not remove the old lock file copy ${copies[$oldest]}" >&2; return 0; }
+    unset 'copies[$oldest]'
+    copies=("${copies[@]}")
+    total=$((total - 1))
+  done
+}
+
+# Print the sha256 of each package-lock.json, pnpm-lock.yaml, yarn.lock and
+# uv.lock in the record manifest of a run that a pass of a map names, the map
+# of any step and context, once each. Returns 1 when a map or a manifest
+# cannot be read. A run whose manifest was pruned names no copy: the plan
+# cannot compare its lock files anyway.
+_devbox_plan_lock_refs() {
+  local mdir rdir f run runs out
+  local -a maps=() mans=()
+  mdir="$(devbox_map_dir)" && rdir="$(devbox_record_dir)" || return 1
+  for f in "$mdir"/*.map; do [ ! -e "$f" ] || maps+=("$f"); done
+  [ "${#maps[@]}" -gt 0 ] || return 0
+  runs="$(awk -F'\t' '$1 == "file" && $3 ~ /^[0-9a-f]+\.[0-9]+$/ { print $3 }' "${maps[@]}")" || return 1
+  while IFS= read -r run; do
+    [ -z "$run" ] || [ ! -e "$rdir/$run.files" ] || mans+=("$rdir/$run.files")
+  done < <(printf '%s\n' "$runs" | LC_ALL=C sort -u)
+  [ "${#mans[@]}" -gt 0 ] || return 0
+  out="$(awk "$_DEVBOX_PLAN_AWK_PATH"'
+    substr($0, 65, 2) == "  " && substr($0, 1, 64) !~ /[^0-9a-f]/ {
+      n = split(path_of($0), c, "/")
+      if (c[n] == "package-lock.json" || c[n] == "pnpm-lock.yaml" || c[n] == "yarn.lock" || c[n] == "uv.lock") print substr($0, 1, 64)
+    }' "${mans[@]}")" || return 1
+  [ -z "$out" ] || printf '%s\n' "$out" | LC_ALL=C sort -u
+}
+
+# The awk programs that print what changed between two forms of one lock file,
+# the copy a pass read (phase=old) and this tree's (phase=new), each with the
+# devbox client's entries left out (_DEVBOX_PLAN_SANS_CLIENT_*). They print
+# `name <package>` for each package whose entry was added, removed or changed,
+# and for each package that depends on one of them, at any depth: a test trace
+# names the package a test imports, and the packages that package imports
+# are its dependencies. `header` says a line outside the package entries changed, and
+# `bad <reason>` that the file is not in the form the program reads. A
+# package's entry is its own lines, compared after the indent.
+#
+# A package whose name starts with `@types/` holds type declarations alone,
+# which no test loads as a module, so it is the source of no edge. A file
+# that reads one has it in its trace. MEASURED: a bump of @types/node, an
+# optional peer of vitest, changed vitest's pnpm entry and named vitest, which
+# every test file of a vitest step reads, so the whole step ran.
+#
+# package-lock.json, lockfileVersion 2 and 3: the entries of the "packages"
+# object whose key holds `node_modules/`. The root entry "" and a workspace
+# entry describe this repository, whose files the sync hashes. The header is
+# "lockfileVersion". The edges are the keys of each "*dependencies" object of
+# an entry, peerDependencies too: an entry names no resolved peer elsewhere,
+# and a test that imports react-dom through node's ESM loader has no read of
+# react, its peer, in its trace. Braces inside a string do not count.
+# shellcheck disable=SC2016  # an awk program: awk expands its $0, never bash
+_DEVBOX_PLAN_LOCK_JSON='
+function pkg_of(k,   i) { i = match(k, /node_modules\/[^\/]*$|node_modules\/@[^\/]*\/[^\/]*$/); return i ? substr(k, i + 13) : "" }
+phase != side { d = 0; inpk = 0; cur = ""; side = phase }
+{
+  t = $0; gsub(/"([^"\\]|\\.)*"/, "\"\"", t)
+  key = ""; hk = 0
+  if (match($0, /^[ \t]*"([^"\\]|\\.)*"[ \t]*:/)) { hk = 1; key = substr($0, RSTART, RLENGTH); sub(/^[ \t]*"/, "", key); sub(/"[ \t]*:$/, "", key) }
+  if (d == 1 && key == "lockfileVersion") hdr[side] = $0
+  if (d == 1 && key == "packages") seen[side] = 1
+  if (inpk && d == 2 && hk && pkg_of(key) != "") { cur = key; all[cur] = 1; body[side, cur] = "" }
+  if (cur != "") {
+    l = $0; sub(/^[ \t]+/, "", l); sub(/[ \t,]+$/, "", l)
+    body[side, cur] = body[side, cur] "\n" l
+    if (d == 3) dsec = (key ~ /[dD]ependencies$/)
+    else if (d == 4 && dsec && key != "" && !types_only(key)) rev[key] = rev[key] SUBSEP pkg_of(cur)
+  }
+  o = gsub(/[{[]/, "", t); c = gsub(/[]}]/, "", t)
+  if (d == 1 && key == "packages" && o > c) inpk = 1
+  d += o - c
+  if (d <= 2) cur = ""
+  if (d <= 1) inpk = 0
+}
+END {
+  if (!seen["old"] || !seen["new"]) { print "bad it holds no \"packages\" object, as lockfileVersion 1 writes"; exit }
+  if (hdr["old"] != hdr["new"]) print "header"
+  for (k in all) if (!(("old", k) in body) || !(("new", k) in body) || body["old", k] != body["new", k]) chg[pkg_of(k)] = 1
+  closure()
+}'
+# pnpm-lock.yaml, lockfileVersion 6 and later: the entries of the `packages:`
+# and `snapshots:` sections, a key at indent 2 with its deeper lines, and the
+# dependency entries of each importer, a key at indent 6 under a
+# `*dependencies:` line with its deeper lines. An importer is a package of
+# this repository.
+# Every other line of an importer, and every other top-level section, such
+# as `lockfileVersion:`, `settings:` or `overrides:`, is the header. The
+# edges are the keys at indent 6 under a `*dependencies:` line of an entry.
+# The package of a key such as `/foo@1.0.0` or `@s/n@1.0.0(peer@2)` is `foo`
+# or `@s/n`. MEASURED: an edit of one importer's version of a package, with
+# its packages and snapshots entries already there for another importer,
+# changed no entry the program read, so every test file carried.
+#
+# A key and a version are compared with each peer suffix `(<name>@<version>)`
+# left out, nested ones too, because a snapshot lists each resolved peer in
+# its dependencies, and so changes when one does. A `(patch_hash=...)` group
+# stays. The dependency line of a type-only package is left out of an entry.
+# lockfileVersion 5 joins the peers to the version with `_`, as in
+# `/foo/1.0.0_react@18.2.0`, which no rule here takes apart, so it is bad.
+# shellcheck disable=SC2016  # an awk program: awk expands its $0, never bash
+_DEVBOX_PLAN_LOCK_YAML='
+function key_of(l,   q, i) {
+  q = substr(l, 1, 1)
+  if (q == "\"" || q == "\047") { i = index(substr(l, 2), q); return i ? substr(l, 2, i - 1) : "" }
+  i = match(l, /:( |$)/)
+  return i ? substr(l, 1, i - 1) : ""
+}
+function pkg_of(k,   s, p) {
+  sub(/^\//, "", k)
+  s = substr(k, 1, 1) == "@" ? 2 : 1
+  p = index(substr(k, s), "@")
+  if (p > 1) return substr(k, 1, s + p - 2)
+  sub(/\/[^\/]*$/, "", k)
+  return k
+}
+function sans_peers(s,   out, g, i, c, n) {
+  if (index(s, "(") == 0) return s
+  out = ""; g = ""; n = 0
+  for (i = 1; i <= length(s); i++) {
+    c = substr(s, i, 1)
+    if (n == 0 && c != "(") { out = out c; continue }
+    g = g c
+    if (c == "(") n++
+    else if (c == ")" && --n == 0) { if (g ~ /^\(patch_hash=/) out = out g; g = "" }
+  }
+  return out g
+}
+function importer_line(i, l,   x) {
+  if (i == 2) { imp = key_of(l); isec = 0; idep = ""; return }
+  if (i == 4) { isec = (l ~ /[dD]ependencies:$/); idep = ""; if (isec) return }
+  else if (i == 6 && isec) {
+    idep = key_of(l)
+    if (idep != "") { x = imp SUBSEP idep; idkeys[x] = idep; ibody[side, x] = ibody[side, x] "\n" sans_peers(l); return }
+  } else if (i > 6 && isec && idep != "") { x = imp SUBSEP idep; ibody[side, x] = ibody[side, x] "\n" i " " sans_peers(l); return }
+  irest[side, imp] = irest[side, imp] "\n" i " " l; irkeys[imp] = 1
+}
+phase != side { sec = ""; cur = ""; imp = ""; side = phase }
+/^[ \t]*(#.*)?$/ { next }
+{
+  match($0, /^ */); i = RLENGTH
+  l = substr($0, i + 1); sub(/[ \t]+$/, "", l)
+  if (i == 0) {
+    sec = key_of(l); cur = ""; imp = ""
+    if (sec == "lockfileVersion") { v = substr(l, 17); gsub(/[ \t"\047]/, "", v); ver[side] = v }
+    if (sec != "importers" && sec != "packages" && sec != "snapshots") hdr[side] = hdr[side] "\n" l
+    next
+  }
+  if (sec == "importers") { importer_line(i, l); next }
+  if (sec != "packages" && sec != "snapshots") { hdr[side] = hdr[side] "\n" i " " l; next }
+  if (i == 2) {
+    k = key_of(l); cur = sec "|" sans_peers(k); all[cur] = 1; name[cur] = pkg_of(k)
+    body[side, cur] = body[side, cur] "\n" sans_peers(l); dsec = 0; tdep = 0; next
+  }
+  if (cur == "") next
+  if (i == 4) { dsec = (l ~ /[dD]ependencies:$/); tdep = 0 }
+  else if (i == 6 && dsec) { x = key_of(l); tdep = types_only(x); if (x != "" && !tdep) rev[x] = rev[x] SUBSEP name[cur] }
+  if (tdep) next
+  body[side, cur] = body[side, cur] "\n" i " " sans_peers(l)
+}
+END {
+  v = ver["old"] + 0 < 6 ? ver["old"] : ver["new"]
+  if (ver["old"] + 0 < 6 || ver["new"] + 0 < 6) {
+    print "bad its lockfileVersion is " (v == "" ? "missing" : v) ", and the client reads the keys of lockfileVersion 6 and later"
+    exit
+  }
+  h = hdr["old"] != hdr["new"]
+  for (k in irkeys) if (irest["old", k] != irest["new", k]) h = 1
+  if (h) print "header"
+  for (k in all) if (!(("old", k) in body) || !(("new", k) in body) || body["old", k] != body["new", k]) chg[name[k]] = 1
+  for (k in idkeys) if (ibody["old", k] != ibody["new", k]) chg[idkeys[k]] = 1
+  closure()
+}'
+# The closure both programs end with: every package that depends on a changed
+# one, through the reverse edges rev[<dependency>], is changed too.
+# shellcheck disable=SC2016  # an awk program: awk expands its $0, never bash
+_DEVBOX_PLAN_LOCK_CLOSURE='
+function types_only(n) { return substr(n, 1, 7) == "@types/" }
+function closure(   n, i, j, m, a, x, q) {
+  n = 0
+  for (x in chg) if (x != "") q[++n] = x
+  for (i = 1; i <= n; i++) {
+    m = split(rev[q[i]], a, SUBSEP)
+    for (j = 2; j <= m; j++) if (a[j] != "" && !(a[j] in chg)) { chg[a[j]] = 1; q[++n] = a[j] }
+  }
+  for (i = 1; i <= n; i++) print "name " q[i]
+}'
+
+# _devbox_plan_lock_diff <path> <old sha256>
+# Print what changed in the lock file <path> of this tree since the copy of
+# content <old sha256> (devbox_plan_store_locks): the `name` lines of the
+# programs above, or `changed` for a uv.lock whose content
+# changed, and nothing when only the devbox client's entries changed. Returns
+# 3 with one line, the reason, for a change it cannot map to packages: a
+# setup input that is no lock file, a yarn.lock, whose entries it does not
+# read, a missing copy, or a file not in the form it reads. A uv.lock names
+# no package, because the pytest trace names none (setupRoot). MEASURED with
+# pytest 9 and its plugin autoload: the pytest process itself, before any
+# test file, read the .dist-info folder of every installed distribution and
+# listed site-packages. Its reads count for every test file, so a trace by
+# package would still select every file for any uv.lock change.
+_devbox_plan_lock_diff() {
+  local path="$1" sha="$2" copy oldtext out sans prog o n
+  case "${path##*/}" in
+    package-lock.json) sans="$_DEVBOX_PLAN_SANS_CLIENT_JSON" prog="$_DEVBOX_PLAN_LOCK_JSON" ;;
+    pnpm-lock.yaml) sans="$_DEVBOX_PLAN_SANS_CLIENT_YAML" prog="$_DEVBOX_PLAN_LOCK_YAML" ;;
+    yarn.lock) sans="$_DEVBOX_PLAN_SANS_CLIENT_YAML" prog=yarn ;;
+    uv.lock) sans="$_DEVBOX_PLAN_SANS_CLIENT_TOML" prog=uv ;;
+    *) printf '%s, a setup input, changed, and it is no lock file\n' "$path"; return 3 ;;
+  esac
+  copy="$(_devbox_plan_lock_dir)/$sha.gz" || return 1
+  [ -r "$copy" ] || { printf 'no copy of %s as its last pass read it\n' "$path"; return 3; }
+  oldtext="$(gzip -dc -- "$copy")" || { printf 'the copy %s could not be read\n' "$copy"; return 3; }
+  if ! o="$(set -o pipefail; printf '%s\n' "$oldtext" | awk "$sans" | sha256sum)" \
+    || ! n="$(set -o pipefail; awk "$sans" "$path" | sha256sum)"; then
+    printf 'could not read %s\n' "$path"
+    return 3
+  fi
+  [ "$o" != "$n" ] || return 0
+  case "$prog" in
+    uv) echo changed; return 0 ;;
+    yarn) printf '%s changed, and the client reads no package entry of yarn.lock\n' "$path"; return 3 ;;
+  esac
+  out="$(awk "$prog$_DEVBOX_PLAN_LOCK_CLOSURE" phase=old <(printf '%s\n' "$oldtext" | awk "$sans") \
+    phase=new <(awk "$sans" "$path"))" || { printf 'could not read %s\n' "$path"; return 3; }
+  case $'\n'"$out" in
+    *$'\n'bad\ *) printf '%s: %s\n' "$path" "$(sed -n 's/^bad //p' <<<"$out" | head -n 1)"; return 3 ;;
+    *$'\n'header*) printf '%s: a line outside its package entries changed\n' "$path"; return 3 ;;
+  esac
+  [ -z "$out" ] || printf '%s\n' "$out"
+}
+
+# Print the manifest lines $1 with each line of the file $2 in place of the
+# line of its path: the devbox_map_unpinned lines of one tree.
+_devbox_plan_unpin() {
+  awk "$_DEVBOX_PLAN_AWK_PATH"'
+    phase == "un" { if ($0 != "") u[path_of($0)] = $0; next }
+    substr($0, 1, 5) != "list\t" && (path_of($0) in u) { print u[path_of($0)]; next }
+    { print }' phase=un "$2" phase=in "$1"
+}
+
+# The main vitest process loads the config file, the files it imports, the
+# globalSetup files and the reporters, and no trace holds those reads: the
+# trace hook records a read only while a test file runs, and node's ESM loader
+# and esbuild read files past the fs functions it wraps. MEASURED: a rule that
+# ran a vitest step in full for every changed direct dependency that no test
+# read ran each vitest step in full for a package that only another step's
+# tests read, and for an eslint plugin that the vitest process never loads.
+# So the client reads those files itself, on this laptop, from the synced
+# tree, and a changed package runs the step in full only when one of them
+# imports it.
+
+# The config files of vitest's own search, in its order. It takes the first
+# that exists in the step's folder, then in each folder above it.
+_DEVBOX_PLAN_VITEST_CONFIGS=(vitest.config.{ts,mts,cts,js,mjs,cjs} vite.config.{ts,mts,cts,js,mjs,cjs})
+_DEVBOX_PLAN_VITEST_WORKSPACES=(vitest.workspace.{ts,mts,cts,js,mjs,cjs,json})
+# The reporters vitest holds itself, which load no package.
+_DEVBOX_PLAN_VITEST_REPORTERS=" default basic verbose dot json junit tap tap-flat hanging-process github-actions html blob tree "
+
+# Print the path $1 with each `.` and `..` part resolved, relative to the
+# checkout root. Returns 1 for a path that leaves the checkout.
+_devbox_plan_norm() {
+  local IFS=/ part
+  local -a parts=() out=()
+  read -ra parts <<<"$1"
+  for part in "${parts[@]}"; do
+    case "$part" in
+      ''|.) ;;
+      ..) [ "${#out[@]}" -gt 0 ] || return 1; unset 'out[-1]' ;;
+      *) out+=("$part") ;;
+    esac
+  done
+  printf '%s\n' "${out[*]}"
+}
+
+# _devbox_plan_resolve <folder> <relative specifier>
+# Print the file that a relative import of a file in <folder> (empty for the
+# root, else with its `/`) loads, by node's and esbuild's rules: the path, the
+# path with a script extension, the TypeScript source of a `.js` path, then an
+# index file. Returns 1 when no file of the checkout matches.
+_devbox_plan_resolve() {
+  local base c e
+  local -a cands=()
+  base="$(_devbox_plan_norm "$1$2")" && [ -n "$base" ] || return 1
+  cands=("$base")
+  for e in .ts .mts .cts .js .mjs .cjs .tsx .jsx .json; do cands+=("$base$e"); done
+  case "$base" in
+    *.js) cands+=("${base%.js}.ts" "${base%.js}.tsx") ;;
+    *.mjs) cands+=("${base%.mjs}.mts") ;;
+    *.cjs) cands+=("${base%.cjs}.cts") ;;
+  esac
+  for e in .ts .mts .cts .js .mjs .cjs .tsx .jsx; do cands+=("$base/index$e"); done
+  for c in "${cands[@]}"; do
+    [ ! -f "$c" ] || { printf '%s\n' "$c"; return 0; }
+  done
+  return 1
+}
+
+# Print the package name of a bare specifier: `@s/n` of `@s/n/sub`, `x` of `x/sub`.
+_devbox_plan_pkg_name() {
+  local rest
+  case "$1" in
+    @*/*) rest="${1#*/}"; printf '%s/%s\n' "${1%%/*}" "${rest%%/*}" ;;
+    *) printf '%s\n' "${1%%/*}" ;;
+  esac
+}
+
+# The awk program that reads the script files it is given and prints, per
+# file, `<file>\t<kind>\t<value>`: `local <specifier>` for a relative import,
+# `url <path>` for `new URL('./x', import.meta.url)`, which may name a folder
+# or a file a script imports by its URL, `bare <specifier>` for a bare import
+# (import ... from, import(), require()), `setup <string>` for each string of
+# a `globalSetup:` value, `bad globalSetup` for such a value with no string,
+# `coverage` for a `coverage:` key and `projects` for a `projects:` or
+# `workspace:` key. A match inside a comment counts, which only runs more.
+# shellcheck disable=SC2016  # an awk program: awk expands its $0, never bash
+_DEVBOX_PLAN_JS_SCAN='
+BEGIN {
+  sq = sprintf("%c", 39); qc = "[\"" sq "]"; ws = "[ \t\r\n]*"
+  re_imp = "(from|import|require|URL)" ws "[(]?" ws qc "[^\"" sq "\n]+" qc
+  re_gs = "(^|[^A-Za-z0-9_$])globalSetup" ws ":"
+}
+function setup_value(s,   i, c, L, d, n, j) {
+  d = 0; n = 0; L = length(s)
+  for (i = 1; i <= L; i++) {
+    c = substr(s, i, 1)
+    if (c == "\"" || c == sq) {
+      j = index(substr(s, i + 1), c)
+      if (!j) break
+      print f "\tsetup\t" substr(s, i + 1, j - 1); n++; i += j; continue
+    }
+    if (c == "`") return 0
+    if (c == "(" || c == "[" || c == "{") d++
+    else if (c == ")" || c == "]" || c == "}") { if (d == 0) break; d-- }
+    else if (c == "," && d == 0) break
+  }
+  return n
+}
+function flush(   s, m, q, pre) {
+  if (f == "") return
+  s = t
+  while (match(s, re_imp)) {
+    pre = RSTART > 1 ? substr(s, RSTART - 1, 1) : ""
+    m = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
+    if (pre ~ /[A-Za-z0-9_$.]/) continue
+    q = m; sub("^[^\"" sq "]*" qc, "", q); q = substr(q, 1, length(q) - 1); sub(/[?#].*/, "", q)
+    if (substr(m, 1, 3) == "URL") { if (q ~ /^\.\.?\//) print f "\turl\t" q }
+    else if (q ~ /^\.\.?\// || q ~ /^\//) print f "\tlocal\t" q
+    else if (q !~ /^[A-Za-z][A-Za-z0-9+.-]*:/) print f "\tbare\t" q
+  }
+  s = t
+  while (match(s, re_gs)) {
+    s = substr(s, RSTART + RLENGTH)
+    if (!setup_value(s)) print f "\tbad\tglobalSetup"
+  }
+  if (t ~ "(^|[^A-Za-z0-9_$])coverage" ws ":") print f "\tcoverage"
+  if (t ~ "(^|[^A-Za-z0-9_$])(projects|workspace)" ws ":") print f "\tprojects"
+}
+FNR == 1 { flush(); f = FILENAME; t = "" }
+{ t = t $0 "\n" }
+END { flush() }'
+
+# The awk program that prints the entries of a package.json: `<subpath>\t<file>`
+# for each string of its "exports" object but a "types" one, `.` for a
+# condition or a string at the top of "exports", and `main\t<file>`. A string
+# inside a string does not count as a brace.
+# shellcheck disable=SC2016  # an awk program: awk expands its $0, never bash
+_DEVBOX_PLAN_PKG_EXPORTS='
+{
+  t = $0; gsub(/"([^"\\]|\\.)*"/, "\"\"", t)
+  key = ""; hk = 0; val = ""
+  if (match($0, /^[ \t]*"([^"\\]|\\.)*"[ \t]*:/)) { hk = 1; key = substr($0, RSTART, RLENGTH); sub(/^[ \t]*"/, "", key); sub(/"[ \t]*:$/, "", key) }
+  if (hk && match($0, /:[ \t]*"([^"\\]|\\.)*"/)) { val = substr($0, RSTART, RLENGTH); sub(/^:[ \t]*"/, "", val); sub(/"$/, "", val) }
+  else if (!hk && match($0, /^[ \t]*"([^"\\]|\\.)*"/)) { val = substr($0, RSTART, RLENGTH); sub(/^[ \t]*"/, "", val); sub(/"$/, "", val) }
+  if (d == 1 && key == "main" && val != "") print "main\t" val
+  if (d == 1 && key == "exports") { sp = "."; if (val != "") print ".\t" val; else inexp = 1 }
+  else if (inexp && d >= 2) {
+    if (d == 2 && hk) sp = substr(key, 1, 1) == "." ? key : "."
+    if (val != "" && key != "types") print sp "\t" val
+  }
+  o = gsub(/[{[]/, "", t); c = gsub(/[]}]/, "", t); d += o - c
+  if (d <= 1) inexp = 0
+}'
+
+# _devbox_plan_pkg_entries <package folder> <subpath>
+# Print the files that a bare import of <subpath> (`.` or `./x`) of the
+# package of this repository in <package folder> loads, by its "exports" and
+# its "main", or `index.js` with neither. Returns 1 when none matches.
+_devbox_plan_pkg_entries() {
+  local pdir="$1" sub="$2" out k v t pre suf mid r n=0 main="" anyexp=""
+  out="$(awk "$_DEVBOX_PLAN_PKG_EXPORTS" "${pdir}package.json")" || return 1
+  while IFS=$'\t' read -r k v; do
+    [ -n "$k" ] || continue
+    if [ "$k" = main ]; then main="$v"; continue; fi
+    anyexp=1
+    if [ "$k" = "$sub" ]; then
+      t="$v"
+    elif [[ "$k" == *'*'* ]]; then
+      pre="${k%%\**}" suf="${k#*\*}"
+      [[ "$sub" == "$pre"* && "$sub" == *"$suf" ]] || continue
+      mid="${sub#"$pre"}"; mid="${mid%"$suf"}"; t="${v//\*/$mid}"
+    else
+      continue
+    fi
+    case "$t" in *.d.ts|*.d.mts|*.d.cts) continue ;; esac
+    r="$(_devbox_plan_resolve "$pdir" "./${t#./}")" || return 1
+    printf '%s\n' "$r"; n=$((n + 1))
+  done <<<"$out"
+  if [ -z "$anyexp" ] && [ "$sub" = . ]; then
+    r="$(_devbox_plan_resolve "$pdir" "./${main:-index.js}")" || return 1
+    printf '%s\n' "$r"; n=1
+  fi
+  [ "$n" -gt 0 ]
+}
+
+# Print `<name>\t<folder>` for each package.json of the manifest $1 that
+# names its package, the folder empty for the root, else with its `/`.
+_devbox_plan_pkg_dirs() {
+  local p
+  awk "$_DEVBOX_PLAN_AWK_PATH"'{ p = path_of($0) } p == "package.json" || p ~ /\/package\.json$/ { print p }' "$1" \
+    | while IFS= read -r p; do
+        [ ! -r "$p" ] || awk -v dir="${p%package.json}" '
+          { t = $0; gsub(/"([^"\\]|\\.)*"/, "\"\"", t) }
+          d == 1 && match($0, /^[ \t]*"name"[ \t]*:[ \t]*"/) { v = substr($0, RSTART + RLENGTH); sub(/".*/, "", v); print v "\t" dir; exit }
+          { o = gsub(/[{[]/, "", t); c = gsub(/[]}]/, "", t); d += o - c }' "$p"
+      done
+}
+
+# Print each path of the manifest $1 that a pattern of DEVBOX_VITEST_MAIN_FILES
+# matches: `*` within one path part, a `**` part any number of folders. A
+# preset can load a file by a computed path, such as each workspace package's
+# `tests/vitest.plugins.mts`, which no scan of the config can follow, so the
+# project names those files.
+_devbox_plan_main_files() {
+  [ -n "${DEVBOX_VITEST_MAIN_FILES:-}" ] || return 0
+  PLAN_GLOBS="$DEVBOX_VITEST_MAIN_FILES" awk "$_DEVBOX_PLAN_AWK_PATH"'
+    function to_re(g,   i, n, c, r) {
+      r = "^"; n = length(g)
+      for (i = 1; i <= n; i++) {
+        c = substr(g, i, 1)
+        if (c != "*") { r = r (c ~ /[.+]/ ? "[" c "]" : c); continue }
+        if (substr(g, i + 1, 1) == "*" && (i == 1 || substr(g, i - 1, 1) == "/")) {
+          i++
+          while (substr(g, i + 1, 1) == "*") i++
+          if (i == n) { r = r ".*"; continue }
+          if (substr(g, i + 1, 1) == "/") { r = r "(.*/)?"; i++; continue }
+        }
+        r = r "[^/]*"
+      }
+      return r "$"
+    }
+    BEGIN { ng = split(ENVIRON["PLAN_GLOBS"], g, " "); for (i = 1; i <= ng; i++) re[i] = to_re(g[i]) }
+    substr($0, 1, 5) == "list\t" { next }
+    { p = path_of($0); for (i = 1; i <= ng; i++) if (p ~ re[i]) { print p; next } }' "$1"
+}
+
+# _devbox_plan_vitest_main <step> <manifest>
+# Print what the main vitest process of the runner step <step> can load:
+# `pkg <name>` for each package a bare import names, in the config file (the
+# --config of its command, else vitest's own search from its folder up), the
+# workspace file, a reporter file, a globalSetup file, a file of
+# DEVBOX_VITEST_MAIN_FILES (_devbox_plan_main_files) and every file of this
+# checkout they import, through the "exports" of a package of this repository
+# too; `pkg <name>` for a --reporter or --config that names a package; and
+# `coverage` when the command or one of those files names coverage. With a
+# `projects:` or `workspace:` key, every config file under the config's folder
+# counts too. Returns 3 with the reason as the last line of stdout when one of
+# those files cannot be read or an import names no file. A file that the
+# process loads by a computed path, such as `import(name)`, stays out unless
+# DEVBOX_VITEST_MAIN_FILES names it.
+_devbox_plan_vitest_main() {
+  local step="$1" manifest="$2" dir="${STEP_DIR[$1]-}" d n w v i f kind val r out out2 name sub
+  local cfg="" projects="" projdir="" wsread=""
+  local -a words=() queue=() batch=()
+  local -A seen=() wsdir=()
+  [ -z "$dir" ] || [[ "$dir" == */ ]] || dir+=/
+  read -ra words <<<"${STEP_CMD[$step]-}"
+  for ((i = 0; i < ${#words[@]}; i++)); do
+    w="${words[i]}"
+    case "$w" in
+      --config=*|-c=*|--reporter=*) v="${w#*=}" w="${w%%=*}" ;;
+      --config|-c|--reporter) v="${words[i + 1]-}" ;;
+      --coverage|--coverage=*|--coverage.*) echo coverage; continue ;;
+      *) continue ;;
+    esac
+    if [ "$w" = --reporter ] && [[ "$_DEVBOX_PLAN_VITEST_REPORTERS" == *" $v "* ]]; then continue; fi
+    case "$v" in
+      '') printf '%s of step %s names no value\n' "$w" "$step"; return 3 ;;
+      /*) printf 'the %s file %s of step %s lies outside the checkout\n' "$w" "$v" "$step"; return 3 ;;
+    esac
+    if [ -f "$dir$v" ]; then
+      r="$(_devbox_plan_norm "$dir$v")" || { printf 'the %s file %s of step %s lies outside the checkout\n' "$w" "$v" "$step"; return 3; }
+      if [ "$w" = --reporter ]; then queue+=("$r"); else cfg="$r"; fi
+    elif [[ "$v" == .* || "$v" =~ \.[cm]?[jt]sx?$ ]]; then
+      printf 'the %s file %s of step %s could not be read\n' "$w" "$v" "$step"; return 3
+    else
+      printf 'pkg %s\n' "$(_devbox_plan_pkg_name "$v")"
+    fi
+  done
+  d="$dir"
+  while :; do
+    if [ -z "$cfg" ]; then
+      for n in "${_DEVBOX_PLAN_VITEST_CONFIGS[@]}"; do [ ! -f "$d$n" ] || { cfg="$d$n"; break; }; done
+    fi
+    for n in "${_DEVBOX_PLAN_VITEST_WORKSPACES[@]}"; do
+      [ ! -f "$d$n" ] || [ -n "$projects" ] || { queue+=("$d$n"); projects=1 projdir="$d"; break; }
+    done
+    [ -n "$d" ] || break
+    d="${d%/}"
+    case "$d" in */*) d="${d%/*}/" ;; *) d="" ;; esac
+  done
+  [ -z "$cfg" ] || queue+=("$cfg")
+  for f in "${queue[@]}"; do seen[$f]=1; done
+  out="$(_devbox_plan_main_files "$manifest")" || return 2
+  while IFS= read -r r; do
+    [ -z "$r" ] || [ -n "${seen[$r]+x}" ] || { seen[$r]=1; queue+=("$r"); }
+  done <<<"$out"
+  while [ "${#queue[@]}" -gt 0 ]; do
+    batch=("${queue[@]}") queue=()
+    for f in "${batch[@]}"; do
+      [ -r "$f" ] || { printf '%s, which the vitest main process of step %s loads, could not be read\n' "$f" "$step"; return 3; }
+    done
+    out="$(awk "$_DEVBOX_PLAN_JS_SCAN" "${batch[@]}")" || { printf 'could not read %s\n' "${batch[*]}"; return 3; }
+    while IFS=$'\t' read -r f kind val; do
+      r=""
+      case "$f" in */*) d="${f%/*}/" ;; *) d="" ;; esac
+      case "$kind" in
+        local)
+          if [[ "$val" == /* ]] || ! r="$(_devbox_plan_resolve "$d" "$val")"; then
+            printf 'the import %s of %s names no file of the checkout\n' "$val" "$f"; return 3
+          fi ;;
+        url) r="$(_devbox_plan_resolve "$d" "$val")" || continue ;;
+        setup)
+          r="$(_devbox_plan_resolve "$dir" "./$val")" || r="$(_devbox_plan_resolve "$d" "./$val")" || r=""
+          if [ -z "$r" ]; then
+            if [[ "$val" == .* || "$val" == /* || "$val" =~ \.[cm]?[jt]sx?$ ]]; then
+              printf 'the globalSetup file %s of %s could not be read\n' "$val" "$f"; return 3
+            fi
+            kind=bare
+          fi ;;
+        bad) printf 'the globalSetup value of %s holds no file name as a string\n' "$f"; return 3 ;;
+        coverage) echo coverage; continue ;;
+        projects) [ -n "$projects" ] || projects=1 projdir="$d"; continue ;;
+      esac
+      if [ "$kind" = bare ]; then
+        name="$(_devbox_plan_pkg_name "$val")"
+        printf 'pkg %s\n' "$name"
+        if [ -z "$wsread" ]; then
+          wsread=1
+          while IFS=$'\t' read -r n w; do wsdir[$n]="$w"; done < <(_devbox_plan_pkg_dirs "$manifest")
+        fi
+        [ -n "${wsdir[$name]+x}" ] || continue
+        sub=".${val#"$name"}"
+        [ -z "${seen[pkg:$name:$sub]+x}" ] || continue
+        seen[pkg:$name:$sub]=1
+        out2="$(_devbox_plan_pkg_entries "${wsdir[$name]}" "$sub")" \
+          || { printf 'the package %s of this checkout, which %s imports, exports no file for %s\n' "$name" "$f" "$sub"; return 3; }
+        while IFS= read -r r; do
+          [ -n "${seen[$r]+x}" ] || { seen[$r]=1; queue+=("$r"); }
+        done <<<"$out2"
+        continue
+      fi
+      [ -n "$r" ] || continue
+      case "$r" in *.ts|*.mts|*.cts|*.js|*.mjs|*.cjs|*.tsx|*.jsx) ;; *) continue ;; esac
+      [ -n "${seen[$r]+x}" ] || { seen[$r]=1; queue+=("$r"); }
+    done <<<"$out"
+    if [ "${#queue[@]}" = 0 ] && [ "$projects" = 1 ]; then
+      projects=2
+      while IFS= read -r r; do
+        [ -n "${seen[$r]+x}" ] || { seen[$r]=1; queue+=("$r"); }
+      done < <(PLAN_DIR="$projdir" awk "$_DEVBOX_PLAN_AWK_PATH"'
+        { p = path_of($0); d = ENVIRON["PLAN_DIR"] }
+        substr(p, 1, length(d)) == d && p ~ /(^|\/)(vitest|vite)\.config\.(ts|mts|cts|js|mjs|cjs)$/' "$manifest")
+    fi
+  done
+}
+
+# _devbox_plan_lock_info <step> <manifest>
+# Set _plan_info to the lines devbox_map_select reads beside the map of step
+# <step> (its <info>), for each last pass of a test file of that map:
+#   quiet <run-id>, when the pass is partial and no input of the step
+#     changed since it: its learned inputs, its test files and the shared
+#     inputs, with the devbox client pin left out (devbox_map_unpinned);
+#   lock <run-id> node|python <path> and pkg <run-id> <package>, when the map
+#     reads under a setup output and a lock file changed since it
+#     (_devbox_plan_lock_diff);
+# and one `own` line, the setup folder every test file of the runner reads:
+# `node_modules/vitest/` or `.venv/`. Returns 1 with _plan_why set when a lock
+# file change cannot be mapped to packages, because then any test file that
+# read under a setup output may see it, or when the main process of a vitest
+# step can load a changed package other than vitest (_devbox_plan_vitest_main)
+# or the client cannot read what it loads, and 2 when the records cannot be
+# read.
+_devbox_plan_lock_info() {
+  local step="$1" manifest="$2" runs run part rdir cur old p ol cl res fam rc line curin main
+  local -A res_of=() oldl=() newl=() changed=()
+  _plan_info=""
+  case "${STEP_RUNNER[$step]-}" in
+    vitest) _plan_info+=$'own\tnode_modules/vitest/\n' ;;
+    pytest) _plan_info+=$'own\t.venv/\n' ;;
+  esac
+  runs="$(devbox_map_pass_runs "$step" "${PLAN_RCTX[$step]}")" || return 2
+  [ -n "$runs" ] || return 0
+  rdir="$(devbox_record_dir)" || return 2
+  cur="$(_devbox_plan_setup_lines "$manifest")" || return 2
+  while IFS= read -r line; do
+    [ -n "$line" ] && newl[$(awk "$_DEVBOX_PLAN_AWK_PATH"'{ print path_of($0) }' <<<"$line")]="$line"
+  done <<<"$cur"
+  while IFS=$'\t' read -r run part; do
+    { [[ "$run" =~ ^[0-9a-f]{8,32}\.[0-9]{1,10}$ ]] && [ -r "$rdir/$run.files" ]; } || continue
+    if [ "$part" = partial ] && [[ "$_plan_info" != *$'quiet\t'"$run"$'\n'* ]]; then
+      if [ -z "${curin+x}" ]; then
+        curin="$(set -o pipefail; { _devbox_plan_inputs_of "$manifest" "$step" && _devbox_plan_shared_of "$manifest"; } \
+          | _devbox_plan_unpin /dev/stdin <(printf '%s\n' "${PLAN_UNPINNED-}"))" || return 2
+      fi
+      ol="$rdir/$run.unpinned"
+      [ -r "$ol" ] || ol=/dev/null
+      res="$(set -o pipefail; { _devbox_plan_inputs_of "$rdir/$run.files" "$step" && _devbox_plan_shared_of "$rdir/$run.files"; } \
+        | _devbox_plan_unpin /dev/stdin "$ol")" || return 2
+      res="$(_devbox_plan_diff <(printf '%s\n' "$res") <(printf '%s\n' "$curin"))" || return 2
+      [ -n "$res" ] || _plan_info+="quiet"$'\t'"$run"$'\n'
+    fi
+    [ -n "${PLAN_SETUP_READ[$step]-}" ] || continue
+    old="$(_devbox_plan_setup_lines "$rdir/$run.files")" || return 2
+    [ "$old" != "$cur" ] || continue
+    oldl=()
+    while IFS= read -r line; do
+      [ -n "$line" ] && oldl[$(awk "$_DEVBOX_PLAN_AWK_PATH"'{ print path_of($0) }' <<<"$line")]="$line"
+    done <<<"$old"
+    while IFS= read -r p; do
+      ol="${oldl[$p]-}" cl="${newl[$p]-}"
+      [ "$ol" != "$cl" ] || continue
+      if ! [[ "$ol" =~ ^[0-9a-f]{64}\ \  ]] || [ -z "$cl" ]; then
+        _plan_why="a lock file change the client cannot map to packages: $p was added, removed or renamed since run $run"
+        return 1
+      fi
+      if [ -z "${res_of[$p$'\t'$ol]+x}" ]; then
+        rc=0
+        res="$(_devbox_plan_lock_diff "$p" "${ol:0:64}")" || rc=$?
+        if [ "$rc" != 0 ]; then
+          _plan_why="a lock file change the client cannot map to packages: $res"
+          return 1
+        fi
+        res_of[$p$'\t'$ol]="$res"
+      fi
+      res="${res_of[$p$'\t'$ol]}"
+      [ -n "$res" ] || continue
+      case "${p##*/}" in uv.lock) fam=python ;; *) fam=node ;; esac
+      _plan_info+="lock"$'\t'"$run"$'\t'"$fam"$'\t'"$p"$'\n'
+      while IFS= read -r line; do
+        case "$line" in
+          "name "*) _plan_info+="pkg"$'\t'"$run"$'\t'"${line#name }"$'\n'; changed[${line#name }]=1 ;;
+        esac
+      done <<<"$res"
+    done < <(printf '%s\n' "${!oldl[@]}" "${!newl[@]}" | LC_ALL=C sort -u)
+  done <<<"$runs"
+  { [ "${STEP_RUNNER[$step]-}" = vitest ] && [ "${#changed[@]}" -gt 0 ]; } || return 0
+  rc=0
+  main="$(_devbox_plan_vitest_main "$step" "$manifest")" || rc=$?
+  case "$rc" in
+    0) ;;
+    # The `pkg` lines printed before the failure precede the reason, and a
+    # reason with them printed a stray line under the step's plan line.
+    3) _plan_why="the client cannot read what the vitest main process loads: ${main##*$'\n'}"; return 1 ;;
+    *) return 2 ;;
+  esac
+  while IFS= read -r p; do
+    case "$p" in vitest|@types/*) continue ;; esac
+    if grep -Fxq -- "pkg $p" <<<"$main" || { [[ "$p" == @vitest/coverage-* ]] && grep -Fxq coverage <<<"$main"; }; then
+      _plan_why="a changed package that the vitest main process loads: $p"
+      return 1
+    fi
+  done < <(printf '%s\n' "${!changed[@]}" | LC_ALL=C sort)
 }
 
 # Compare the manifest lines on stdin of file descriptor $1 (the earlier run)
@@ -425,10 +1173,10 @@ _devbox_plan_key() {
 _devbox_plan_learn() {
   local step="$1" inputs
   unset 'PLAN_LEARNED[$step]' 'PLAN_SETUP_READ[$step]'
-  if [ -z "${STEP_INPUTS[$step]-}" ] && inputs="$(devbox_map_step_inputs "$step" "${PLAN_CTX[$step]}")"; then
+  if [ -z "${STEP_INPUTS[$step]-}" ] && inputs="$(devbox_map_step_inputs "$step" "${PLAN_RCTX[$step]}")"; then
     PLAN_LEARNED[$step]="${inputs:+$inputs$'\n'}"
   fi
-  if devbox_map_reads_setup "$step" "${PLAN_CTX[$step]}"; then PLAN_SETUP_READ[$step]=1; fi
+  if devbox_map_reads_setup "$step" "${PLAN_RCTX[$step]}"; then PLAN_SETUP_READ[$step]=1; fi
 }
 
 # devbox_plan_rekey <step> <manifest>
@@ -459,6 +1207,8 @@ devbox_plan_rekey() {
 # First it writes PLAN_UNPINNED as <run-id>.unpinned beside the record, by
 # rename, the lines devbox_map_select compares for a pass of this run
 # (devbox_map_unpinned). With none, no file: each manifest line is then its own.
+# Last, after the maps name this run, it keeps a copy of each lock file of
+# this tree (devbox_plan_store_locks).
 devbox_plan_learn() {
   local run="$1" manifest="$2" tdir="$3" rec="$4" step mode trace key rdir
   shift 4
@@ -478,7 +1228,8 @@ devbox_plan_learn() {
       printf 'partial\t-\tthe runner sent no trace of this step\n' >"$trace" || continue
     fi
     devbox_map_update "$step" "$run" "$trace" "$mode" "${PLAN_CTX[$step]}" "${PLAN_MAP_BASE[$step]}" "$PLAN_MAP_SETUP_KEY" \
-      "${PLAN_TRACE_BASE[$step]:--}" || continue
+      "${PLAN_TRACE_BASE[$step]:--}" "${PLAN_RCTX[$step]-}" || continue
+    PLAN_RCTX[$step]="${PLAN_CTX[$step]}"
     [ "${PLAN_MODE[$step]-}" != shard ] || continue
     awk -F'\t' -v s="$step" '$1 == "step" && $2 == s && $4 == "pass" { f = 1 } END { exit !f }' "$rec" || continue
     key="$(devbox_plan_rekey "$step" "$manifest")" || continue
@@ -487,6 +1238,7 @@ devbox_plan_learn() {
       && mv -f -- "$rec.new" "$rec" \
       || echo "devbox verify: could not give step $step its learned key in the record, so its next plan runs it once more" >&2
   done
+  devbox_plan_store_locks "$manifest"
   return 0
 }
 
@@ -500,9 +1252,9 @@ _devbox_plan_mapfiles() {
   local files gone
   [ -z "${_plan_mapfiles[$1]+x}" ] || return 0
   _plan_mapfiles[$1]="" _plan_uncollected[$1]=""
-  [ "$(devbox_map_state "$1" "${PLAN_CTX[$1]}")" = ok ] || return 0
-  files="$(devbox_map_test_files "$1" "${PLAN_CTX[$1]}")"
-  if ! gone="$(devbox_map_uncollected "$1" "${PLAN_CTX[$1]}")"; then
+  [ "$(devbox_map_state "$1" "${PLAN_RCTX[$1]}")" = ok ] || return 0
+  files="$(devbox_map_test_files "$1" "${PLAN_RCTX[$1]}")"
+  if ! gone="$(devbox_map_uncollected "$1" "${PLAN_RCTX[$1]}")"; then
     echo "devbox verify: could not compare the map of step $1 with its last full run, so every test file of its map stays on its lists" >&2
     gone=""
   fi
@@ -603,7 +1355,7 @@ _devbox_plan_test_sets() {
     [ "$s" = "$step" ] || [ -z "${_plan_mapfiles[$s]}" ] || others+="${_plan_mapfiles[$s]}"$'\n'
   done
   # No map, or one that cannot be read, has no last full trace to compare with.
-  srun="$(devbox_map_step_run "$step" "${PLAN_CTX[$step]}")" || srun=""
+  srun="$(devbox_map_step_run "$step" "${PLAN_RCTX[$step]}")" || srun=""
   if [ -n "$srun" ] && rdir="$(devbox_record_dir)" && [ -r "$rdir/$srun.files" ]; then lastman="$rdir/$srun.files"; fi
   out="$(awk "$_DEVBOX_PLAN_AWK_PATH"'
     function common(a, b,   x, y, n, m, i) {
@@ -636,6 +1388,57 @@ _devbox_plan_test_sets() {
       phase=cur "$manifest" phase=old "$lastman")" || return 1
   _plan_tests="$(awk -F'\t' '$1 == "test" { print $2 }' <<<"$out" | LC_ALL=C sort -u | _devbox_plan_own_tests "$step")" || return 1
   _plan_new="$(awk -F'\t' '$1 == "new" { print $2 }' <<<"$out")"
+}
+
+# Set PLAN_COLLECTED to the test files pytest collected for step $1, from the
+# file $3 that holds the output of the step's command with `--collect-only
+# --verbosity=-1`, which exited $2. An item line, one that starts with no
+# blank and holds `::` after its first character, names its file before the
+# first `::`, relative to pytest's rootdir: the step's folder or the nearest
+# folder above it that holds every such file. Each file becomes relative to
+# the checkout root, the current directory, once and sorted. Exit 5, no test
+# collected, is no file. Any other exit, an exit 0 with no item line, a file
+# that is not there and a file outside the step's folder, which the runner
+# cannot name from that folder, return 1 with PLAN_COLLECT_WHY.
+#
+# MEASURED in a consumer's CI: a shard of the name rule's list handed pytest
+# test files outside its testpaths and test files that its conftest's
+# collect_ignore left out. pytest runs every file it is handed, so two of
+# eleven jobs failed on modules only another environment has, while the
+# unsharded step, where pytest chose its files, passed.
+# shellcheck disable=SC2034 # PLAN_COLLECT_WHY is read by devbox-verify's steps_collect_local
+devbox_plan_collected() {
+  local step="$1" rc="$2" out="$3" dir="${STEP_DIR[$1]-}" base paths p ok
+  PLAN_COLLECTED="" PLAN_COLLECT_WHY=""
+  case "$rc" in
+    5) return 0 ;;
+    0) ;;
+    *) PLAN_COLLECT_WHY="it exited $rc"; return 1 ;;
+  esac
+  paths="$(awk '/^[^ \t]/ { i = index($0, "::"); if (i > 1) print substr($0, 1, i - 1) }' "$out" | LC_ALL=C sort -u)" \
+    || { PLAN_COLLECT_WHY="its output could not be read"; return 1; }
+  [ -n "$paths" ] || { PLAN_COLLECT_WHY="it exited 0 and listed no test file"; return 1; }
+  base="$dir"
+  while :; do
+    ok=1
+    while IFS= read -r p; do
+      [ -f "$base$p" ] || { ok=0; break; }
+    done <<<"$paths"
+    [ "$ok" = 0 ] || break
+    [ -n "$base" ] || { PLAN_COLLECT_WHY="it listed $p, which is no file under ${dir:-the checkout root} or a folder above it"; return 1; }
+    base="${base%/}"
+    case "$base" in */*) base="${base%/*}/" ;; *) base="" ;; esac
+  done
+  paths="$(while IFS= read -r p; do printf '%s%s\n' "$base" "$p"; done <<<"$paths")"
+  while IFS= read -r p; do
+    case "/$p/" in
+      */../* | */./*) ;;
+      "/$dir"*) continue ;;
+    esac
+    PLAN_COLLECT_WHY="it listed $p, which is outside ${dir:-the checkout root}, the folder of step $step"
+    return 1
+  done <<<"$paths"
+  PLAN_COLLECTED="$paths"
 }
 
 # Set _plan_shard to shard <i> of <n> of the test files in _plan_tests (D10),
@@ -741,18 +1544,21 @@ _devbox_plan_narrow() {
 
 # Set _plan_files, _plan_reason and _plan_freason for the runner step $1 whose
 # key has no pass, by section 6: each test file that can see the change, with
-# its reason. Selection needs a map that reads, written under this run's base
-# and map's setup key, and a newest result that passed or failed in its test
-# files alone: a crash or a stop leaves files that never ran and that no reason
-# would select. That result is this branch's newest (devbox_record_last_of);
-# with none, the map's own passes decide, because each one names the tree it
-# passed on. Returns 0 to select, 10 when no file is selected, which
-# carries the step with the reason `no test read a changed file` (D3), and 1
-# not to select, with _plan_why set to why.
+# its reason. Selection needs a map that reads, written under this run's base,
+# and a newest result that passed, or failed with named files: code 1 with
+# failed files and none still running, or any code with files still running,
+# which run as `unfinished` beside the failed ones. A crash that names no file
+# leaves no file to run. A file that never started in that result keeps its
+# last pass, which names the tree it passed on. That result is this branch's
+# newest (devbox_record_last_of); with none, the map's own passes decide.
+# Returns 0 to select, 10 when no file is selected, which carries the step
+# with the reason `no test read a changed file` (D3), 1 not to select, with
+# _plan_why set to why, and 2 when the records cannot be read.
 _devbox_plan_select() {
-  local step="$1" manifest="$2" state last run outcome code failed="" sel rc=0 f r paths keep srun rdir unpinned cfg
+  local step="$1" manifest="$2" state last run outcome code failed="" open="" sel rc=0 f r paths keep srun rdir unpinned cfg
+  local _plan_info
   local -A reason=()
-  state="$(devbox_map_state "$step" "${PLAN_CTX[$step]}")"
+  state="$(devbox_map_state "$step" "${PLAN_RCTX[$step]}")"
   case "$state" in
     none) _plan_why="no map"; return 1 ;;
     bad)
@@ -762,7 +1568,7 @@ _devbox_plan_select() {
   # The collection rules are compared with the step's last full run, the run
   # that last let its runner decide what it collects. With that run's
   # manifest pruned, nothing is compared, as before this check.
-  srun="$(devbox_map_step_run "$step" "${PLAN_CTX[$step]}")" || srun=""
+  srun="$(devbox_map_step_run "$step" "${PLAN_RCTX[$step]}")" || srun=""
   if [ -n "$srun" ] && rdir="$(devbox_record_dir)" && [ -r "$rdir/$srun.files" ]; then
     unpinned=/dev/null
     [ ! -r "$rdir/$srun.unpinned" ] || unpinned="$rdir/$srun.unpinned"
@@ -776,31 +1582,33 @@ _devbox_plan_select() {
   if [ -n "$last" ]; then
     read -r run outcome code <<<"$last"
     if [ "$outcome" = fail ]; then
-      [ "$code" = 1 ] || return 1
       failed="$(_devbox_plan_failed_files "$run" "$step")" || return 2
-      [ -n "$failed" ] || return 1
-      [ -z "$(devbox_record_open_files "$run" "$step")" ] || return 1
+      open="$(devbox_record_open_files "$run" "$step" | _devbox_plan_own_tests "$step")" || return 2
+      if [ -z "$open" ]; then
+        [ "$code" = 1 ] && [ -n "$failed" ] || return 1
+      fi
     fi
   fi
-  sel="$(devbox_map_select "$step" "$manifest" "${PLAN_CTX[$step]}" "${PLAN_MAP_BASE[$step]}" "$PLAN_MAP_SETUP_KEY" \
-    "$PLAN_UNPINNED")" || rc=$?
+  _devbox_plan_lock_info "$step" "$manifest" || return
+  sel="$(devbox_map_select "$step" "$manifest" "${PLAN_RCTX[$step]}" "${PLAN_MAP_BASE[$step]}" "$PLAN_MAP_SETUP_KEY" \
+    "$PLAN_UNPINNED" "$_plan_info")" || rc=$?
   case "$rc" in
     0) ;;
-    3) _plan_why="its map was traced under another config, trace format, step line, forwarded value or setup"; return 1 ;;
+    3) _plan_why="its map was traced under another config, trace format, step line or forwarded value"; return 1 ;;
     *) echo "devbox verify: the map of step $step could not be read, so the step runs in full" >&2
        _plan_why="its map could not be read"; return 1 ;;
   esac
   while IFS=$'\t' read -r f r; do
     [ -z "$f" ] || reason[$f]="$r"
   done <<<"$sel"
-  if [ -n "$failed" ]; then
+  if [ -n "$failed$open" ]; then
     paths="$(awk "$_DEVBOX_PLAN_AWK_PATH"'{ print path_of($0) }' "$manifest")" || return 2
-    while IFS= read -r f; do
+    while IFS=$'\t' read -r r f; do
       [ -n "$f" ] || continue
       grep -Fxq -- "$f" <<<"$paths" || continue
-      [ "${reason[$f]-}" = changed ] || reason[$f]=failed
+      [ "${reason[$f]-}" = changed ] || reason[$f]="$r"
       case $'\n'"$_plan_tests"$'\n' in *$'\n'"$f"$'\n'*) ;; *) _plan_tests+="${_plan_tests:+$'\n'}$f" ;; esac
-    done <<<"$failed"
+    done < <(awk '$0 != "" { print "failed\t" $0 }' <<<"$failed"; awk '$0 != "" { print "unfinished\t" $0 }' <<<"$open")
   fi
   while IFS= read -r f; do
     [ -z "$f" ] || [ -n "${reason[$f]+x}" ] || reason[$f]=new
@@ -872,7 +1680,7 @@ _devbox_plan_run_reason() {
 #
 # It also fills PLAN_STEPS, PLAN_ACTION, PLAN_MODE, PLAN_TRACE, PLAN_NFILES,
 # PLAN_REASON, PLAN_FREASON (`<step><TAB><path>` to a file's reason), PLAN_BASE,
-# PLAN_MAP_BASE, PLAN_TRACE_BASE, PLAN_CTX (each for every step of the gate) and
+# PLAN_MAP_BASE, PLAN_TRACE_BASE, PLAN_CTX, PLAN_RCTX (each for every step of the gate) and
 # PLAN_SETUP_KEY, PLAN_MAP_SETUP_KEY and PLAN_UNPINNED for devbox_plan_print,
 # the record, devbox_plan_learn and devbox_plan_rekey, so call it with its
 # stdout sent to a file, never inside $( ), where those variables would end
@@ -930,7 +1738,7 @@ devbox_plan_build() {
 
   declare -ga PLAN_STEPS=("${steps[@]}")
   declare -gA PLAN_ACTION=() PLAN_MODE=() PLAN_TRACE=() PLAN_NFILES=() PLAN_REASON=() PLAN_FREASON=() \
-    PLAN_BASE=() PLAN_MAP_BASE=() PLAN_TRACE_BASE=() PLAN_CTX=() PLAN_LEARNED=() PLAN_SETUP_READ=()
+    PLAN_BASE=() PLAN_MAP_BASE=() PLAN_TRACE_BASE=() PLAN_CTX=() PLAN_RCTX=() PLAN_LEARNED=() PLAN_SETUP_READ=()
   PLAN_SETUP_KEY="$(_devbox_plan_setup_key "$manifest")" \
     || { echo "devbox verify: could not compute the setup key, so no plan was made" >&2; return 1; }
   PLAN_MAP_SETUP_KEY="$(_devbox_plan_map_setup_key "$manifest")" \
@@ -945,6 +1753,17 @@ devbox_plan_build() {
       && PLAN_MAP_BASE[$step]="$(_devbox_plan_map_base "$step")" \
       && PLAN_CTX[$step]="$(_devbox_plan_ctx "$step")"; } \
       || { echo "devbox verify: could not compute the key of step $step, so no plan was made" >&2; return 1; }
+    # PLAN_RCTX is the map the plan reads. A runner step whose context has no
+    # map yet, after a lock file edit, reads the newest map of its map base:
+    # each pass there names the lock files it passed on, and the selection
+    # compares those with this tree. MEASURED: a one-entry lock file edit
+    # started a new map for every runner step, so the whole suite ran in full
+    # again.
+    PLAN_RCTX[$step]="${PLAN_CTX[$step]}"
+    if [ -n "${STEP_RUNNER[$step]-}" ] && [ "$(devbox_map_state "$step" "${PLAN_CTX[$step]}")" = none ] \
+      && f="$(devbox_map_find_base "$step" "${PLAN_MAP_BASE[$step]}")" && [ -n "$f" ]; then
+      PLAN_RCTX[$step]="$f"
+    fi
   done
   for step in "${steps[@]}"; do
     _devbox_plan_learn "$step"
@@ -957,6 +1776,17 @@ devbox_plan_build() {
       _devbox_plan_test_sets "$step" "$manifest" \
         || { echo "devbox verify: could not list the test files of step $step, so no plan was made" >&2; return 1; }
       if [ "$step" = "$shard_step" ]; then
+        # The files pytest collected replace the name rule's, so a shard runs
+        # what the unsharded step runs. Only a gate that runs on this machine
+        # can ask the step's own pytest before it plans: a target's pytest
+        # lives in its workspace, set up after the plan.
+        if [ "${STEP_RUNNER[$step]}" = pytest ]; then
+          if [ -n "${PLAN_COLLECTED+x}" ]; then
+            _plan_tests="$PLAN_COLLECTED"
+          else
+            echo "devbox verify: shard $shard_i/$shard_n of step $step splits the test files of pytest's file name rule, because pytest did not list its files for this plan, so pytest also runs a file that its testpaths, --ignore or collect_ignore leave out; devbox verify --local without --plan asks pytest for the list" >&2
+          fi
+        fi
         _devbox_plan_shard "$step" "$shard_i" "$shard_n" \
           || { echo "devbox verify: could not split the test files of step $step, so no plan was made" >&2; return 1; }
         mode=shard
@@ -987,7 +1817,7 @@ devbox_plan_build() {
         [ -z "$_plan_narrow_why" ] || _plan_reason+="; $_plan_narrow_why"
       fi
     fi
-    if [ "$action" = run ] && [ -z "${STEP_INPUTS[$step]-}" ] && f="$(devbox_map_untraced "$step" "${PLAN_CTX[$step]}")" && [ -n "$f" ]; then
+    if [ "$action" = run ] && [ -z "${STEP_INPUTS[$step]-}" ] && f="$(devbox_map_untraced "$step" "${PLAN_RCTX[$step]}")" && [ -n "$f" ]; then
       _plan_reason+="; no trace: $f"
     fi
     # A shard that runs runs every file of its part, and selects within it
@@ -1013,7 +1843,7 @@ devbox_plan_build() {
       if [ -n "${STEP_RUNNER[$step]-}" ]; then
         trace=1
       elif [ -z "${STEP_INPUTS[$step]-}" ]; then
-        if [ "$rerun" = full ] || ! f="$(devbox_map_step_traced "$step" "${PLAN_CTX[$step]}")" || [ "$f" != "${PLAN_TRACE_BASE[$step]}" ]; then trace=1; fi
+        if [ "$rerun" = full ] || ! f="$(devbox_map_step_traced "$step" "${PLAN_RCTX[$step]}")" || [ "$f" != "${PLAN_TRACE_BASE[$step]}" ]; then trace=1; fi
       fi
     fi
     after=""

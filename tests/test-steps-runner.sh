@@ -737,11 +737,11 @@ assert_eq "$(printf '%s\n' run --maxWorkers=4)" "$(argv_call 1)" "D4: memory=1G 
 
 # ── workers=: the least number of workers a runner step starts with ──────────
 #
-# MEASURED: on a 6-token grant the longest runner step of a gate became ready
-# while five other runner steps ran, got 6 / 6 = 1 worker, and ran on that one
-# worker for 699 s, the critical path of the gate. The same step took 467 s on
-# 6 workers. A step with workers=<n> waits until n workers fit the tokens the
-# running runner steps leave and the memory budget, and the other steps go on.
+# MEASURED: the longest runner step of a gate became ready while other runner
+# steps ran, got a fair share of one worker, and ran on that one worker as the
+# critical path of the gate, far longer than on the whole grant. A step with
+# workers=<n> waits until n workers fit the tokens the running runner steps
+# leave and the memory budget, and the other steps go on.
 #
 # Here a holds 1 token and b 2 of a 6-token grant when play becomes ready
 # after prep. play waits until a ends, then starts with 4 workers beside b,
@@ -783,8 +783,8 @@ assert_ok "no workers=: play starts before a ends" \
 assert_eq "0" "$(grep -c ' waits for ' <<<"$OUT")" "no workers=: no step waits for its workers"
 
 # A waiting workers= step holds back the runner steps after it, so the tokens
-# that free collect for it. MEASURED: 70 runner steps waited on a 6-token
-# grant, and each token that freed went to the next short step. Here h1, h2
+# that free collect for it. MEASURED: many runner steps waited on one grant,
+# and each token that freed went to the next short step. Here h1, h2
 # and h3 hold 3 of 4 tokens when play (workers=3) and six short runner steps
 # become ready after prep. play starts when h2 ends and 3 tokens are free,
 # before any short step. doc, a step without a runner, starts at once: its

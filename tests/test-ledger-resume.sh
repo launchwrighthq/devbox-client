@@ -3,9 +3,9 @@
 # the key, the marker, the fetch, the resume and its limits, driven through the
 # real devbox-verify against fake hosts.
 #
-# MEASURED before it: one project's full gate was stopped at its time limit
-# several times in one day, each time with only its test suite unfinished, and
-# each rerun repeated every passed step. A landing that wrapped the gate in its
+# MEASURED before it: a full gate was stopped at its time limit again and
+# again, each time with only its test suite unfinished, and each rerun
+# repeated every passed step. A landing that wrapped the gate in its
 # own time limit lost the same work when that limit killed the client.
 #
 # A fake ssh plays two targets, lan1 and vps1, with the lane lock, the held run,
