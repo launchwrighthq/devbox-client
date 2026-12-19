@@ -316,9 +316,9 @@ assert_ok "the refusal names .devbox.env and DEVBOX_TARGETS" \
 assert_ok "nothing was contacted before the refusal" \
   test ! -s "$TMP/ssh.log"
 
-# A .devbox.env that rents and deploys nothing holds no workspace to collect.
+# A .devbox.env with a pod key and no target holds no workspace to collect.
 make_checkout "$TMP/rent-only" 'DEVBOX_PROJECT=rent-only-fixture' ""
-printf 'DEVBOX_RENT=runpod\nRUNPOD_KEY=fixture\n' >"$TMP/rent-only/.devbox.env"
+printf 'RUNPOD_KEY=fixture\n' >"$TMP/rent-only/.devbox.env"
 run_gc --dry-run "$TMP/rent-only"
 assert_eq "2" "$rc" "a .devbox.env with no DEVBOX_TARGETS is refused"
 assert_ok "and the refusal says why" contains "lists no DEVBOX_TARGETS" "$out"

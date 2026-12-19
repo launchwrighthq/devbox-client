@@ -1,7 +1,8 @@
 #!/bin/bash
-# Show what every deployed target is doing: its pool, every gate it runs, every
-# gate that waits, and which of them are this laptop's, then every rental of
-# this laptop and about what it has cost.
+# Show what every target is doing: its pool, every gate it runs, every gate
+# that waits, and which of them are this laptop's, then every rental of this
+# project and about what it has cost. A rented VM is a target of DEVBOX_TARGETS,
+# so it has a target line like any other.
 #
 # Usage: devbox status [--watch] [--interval <seconds>] [--target <name>]
 #
@@ -38,8 +39,7 @@ source "$_here/devbox-config"
 source "$_here/devbox-transport"
 # shellcheck source=client/libexec/devbox-targets
 source "$_here/devbox-targets"
-# The rented-target core: the provider HTTP request, the RunPod name rule, and
-# rented_use, which points the transport at a rented server as verify does.
+# The rented-target core: the provider HTTP request and the RunPod name rule.
 # Then the Hetzner and DigitalOcean adapters: their name rules and their VM
 # lists. All three define functions and run nothing when sourced.
 # shellcheck source=client/libexec/devbox-rented
@@ -120,7 +120,7 @@ fi
 # Read with the loader devbox verify uses: a linked worktree
 # borrows the main checkout's file, and DEVBOX_STRICT=1 lets the environment
 # win over it, so a strict caller sees the targets its verify would use.
-NO_TARGET="no target to show: set DEVBOX_TARGETS or DEVBOX_RENT in .devbox.env"
+NO_TARGET="no target to show: set DEVBOX_TARGETS in .devbox.env, or run 'devbox rent up <provider>'"
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || ROOT=""
 [ -n "$ROOT" ] || {
   echo "devbox status: not inside a git checkout. Run it in the checkout whose .devbox.env names the targets." >&2
@@ -132,18 +132,46 @@ DEVBOX_ENV="$(devbox_env_find "$ROOT")" || {
 }
 DEVBOX_ENV_KEEP=()
 [ "${DEVBOX_STRICT:-}" != 1 ] || devbox_env_keep_from_environment
-devbox_env_load "$DEVBOX_ENV" keyless-rent || exit 2
+devbox_env_load "$DEVBOX_ENV" || exit 2
 
-# A provider shows when DEVBOX_RENT names it or when the file sets its key:
-# a rental costs money, so a provider the configuration knows
-# is never left out of the view in silence.
+# The project's rental state folder, which `devbox rent` keeps in the main
+# checkout: one folder per VM, named by its target, and one per RunPod pod,
+# runpod-<slug>. Status reads it and creates none.
+RENT_STATE="$(devbox_rented_state_dir "$ROOT")" || RENT_STATE=""
+
+# The rentals of provider $1 in the state folder, one `<name>\t<folder>` line
+# each: a pod by its folder name, a VM by its target name. A VM record whose
+# provider cannot be read is listed under every VM provider, so no record that
+# may name a billing VM leaves the view in silence.
+rent_records() {
+  local d name p
+  [ -n "$RENT_STATE" ] || return 0
+  for d in "$RENT_STATE"/*/; do
+    [ -d "$d" ] || continue
+    d="${d%/}"; name="${d##*/}"
+    case "$name" in
+      runpod-*)
+        if [ "$1" = runpod ] && [ -f "$d/pod.json" ]; then printf '%s\t%s\n' "$name" "$d"; fi ;;
+      *)
+        [ "$1" != runpod ] || continue
+        [ -f "$d/record.json" ] || continue
+        # A record jq cannot read names no provider; rent_vm names it as unreadable.
+        p="$(jq -r '.provider // empty' "$d/record.json" 2>/dev/null)" || p=""
+        if [ "$p" = "$1" ] || ! devbox_rented_vm "$p"; then printf '%s\t%s\n' "$name" "$d"; fi ;;
+    esac
+  done
+  return 0
+}
+
+# A provider shows when the file sets its key, or when the state folder holds
+# a rental of it: a rental costs money, so a provider the configuration or a
+# record knows is never left out of the view in silence.
 PROVIDERS=()
-for p in ${DEVBOX_RENTED[@]+"${DEVBOX_RENTED[@]}"}; do PROVIDERS+=("$p"); done
-case " ${PROVIDERS[*]-} " in *" runpod "*) ;; *) [ -z "${RUNPOD_KEY:-}" ] || PROVIDERS+=(runpod) ;; esac
-case " ${PROVIDERS[*]-} " in *" hetzner "*) ;; *) [ -z "${HCLOUD_TOKEN:-}" ] || PROVIDERS+=(hetzner) ;; esac
-case " ${PROVIDERS[*]-} " in *" digitalocean "*) ;; *) [ -z "${DIGITALOCEAN_TOKEN:-}" ] || PROVIDERS+=(digitalocean) ;; esac
+for p in runpod hetzner digitalocean; do
+  if [ -n "$(rented_token "$p")" ] || [ -n "$(rent_records "$p")" ]; then PROVIDERS+=("$p"); fi
+done
 if [ "${#DEVBOX_DEPLOYED[@]}" -eq 0 ] && [ "${#PROVIDERS[@]}" -eq 0 ]; then
-  echo "devbox status: $NO_TARGET ($DEVBOX_ENV names neither)" >&2
+  echo "devbox status: $NO_TARGET ($DEVBOX_ENV names no target and no provider key, and the project has no rental)" >&2
   exit 2
 fi
 
@@ -181,17 +209,10 @@ WORK="$(mktemp -d "$PRIV/status.XXXXXX")" || { echo "devbox status: cannot creat
 # Every target's master ends with this run, not 60 seconds after it.
 trap 'devbox_targets_close_all; rm -rf "$WORK"' EXIT
 
-# A rented VM, a Hetzner server or a DigitalOcean droplet, runs the full server
-# half, so once it is ready it is a target, at DEVBOX_TARGET_<PROVIDER>, as
-# verify reaches it. rented_use sets that address, the pin and the VM's own gate
-# password from this worktree's record. The record is read and never written:
-# its known_hosts file goes to this run's private dir. The VM gets the status
-# verb only after the API says it runs, so a VM that deleted itself is a billing
-# row and not an unreachable target.
+# A rented VM is a target of DEVBOX_TARGETS, with its own password, so it has a
+# target line and table rows like any target. A VM that deleted itself is an
+# unreachable target there, and its provider block says it is gone.
 #
-# VMS lists the VM providers of the view, in PROVIDERS order. VM_TARGET[p] is 1
-# when this checkout's record names a live VM of p, VM_SELF[p] is that record's
-# directory, and VM_RUNNING[p] is 1 while the API says that VM runs.
 # The token rule of each VM adapter's settings: it also keeps a quote or a
 # newline out of the header file that carries the token.
 vm_token_ok() {
@@ -201,25 +222,6 @@ vm_token_ok() {
     *) return 1 ;;
   esac
 }
-VMS=()
-declare -A VM_TARGET=() VM_SELF=() VM_RUNNING=()
-vm_any=0
-for p in ${PROVIDERS[@]+"${PROVIDERS[@]}"}; do
-  devbox_rented_vm "$p" || continue
-  VMS+=("$p")
-  VM_TARGET[$p]=0; VM_SELF[$p]=""; VM_RUNNING[$p]=0
-  if vm_token_ok "$p" && command -v jq >/dev/null 2>&1 && command -v ssh-keygen >/dev/null 2>&1; then
-    # rented_select fails outside a git checkout, which then has no record.
-    if rented_select "$p" 2>/dev/null && rented_live && rented_use "$WORK/$p.known_hosts" 2>/dev/null; then
-      VM_TARGET[$p]=1
-      VM_SELF[$p]="$RENTED_DIR"
-      vm_any=1
-    fi
-  fi
-done
-if [ "${#SHOWN[@]}" -eq 0 ] && [ "$vm_any" = 1 ]; then
-  devbox_probe_limits_ok || exit 2
-fi
 
 # ── asking every target ──────────────────────────────────────────────────────
 #
@@ -434,10 +436,10 @@ done
 target_line() {  # $1 the name, $2 the rest, already painted
   printf '%-*s%s\n' "$COL" "$1" "$2"
 }
-# Each target's place in the target order, the rented VMs last: the table keeps
-# that order within each of its groups.
+# Each target's place in the target order: the table keeps that order within
+# each of its groups.
 declare -A TIDX=()
-for name in ${SHOWN[@]+"${SHOWN[@]}"} ${VMS[@]+"${VMS[@]}"}; do
+for name in ${SHOWN[@]+"${SHOWN[@]}"}; do
   [ -n "${TIDX[$name]+x}" ] || TIDX[$name]=$((${#TIDX[@]} + 1))
 done
 # render_target fills these: the target line, or the failure line that takes
@@ -1072,18 +1074,17 @@ no_task_line() {
 #
 # A pod or a server costs money for as long as it exists, and only its own idle
 # watcher deletes it. A pod that no record knows cost money until somebody
-# looked at the RunPod console, so the view lists this repository's records AND
+# looked at the RunPod console, so the view lists this project's records AND
 # the provider's account, joined on the rental name.
 #
-# Status sends GET alone and writes no record. `devbox runpod status` clears the
-# record of a gone pod through the core's rented_down, which can DELETE. A read-only view
-# that sometimes deletes would make every watch refresh a possible delete, so
-# the view names the repair and leaves it to the developer.
+# Status sends GET alone and writes no record. `devbox rent status` clears the
+# record and the lines of a gone rental, and `devbox rent down` can DELETE. A
+# read-only view that sometimes deletes would make every watch refresh a
+# possible delete, so the view names the repair and leaves it to the developer.
 #
-# A provider job prints `<exit code> <1 when this checkout's rented VM
-# runs>` on its first line, then one row per line without the provider's name:
-# rent_compose puts the name in front of the first row, and an indent in front
-# of the rest.
+# A provider job prints its exit code on its first line, then one row per line
+# without the provider's name: rent_compose puts the name in front of the first
+# row, and an indent in front of the rest.
 
 # Each awk runs in the C locale. awk formats a number with the decimal mark of
 # the caller's locale, and a price with a decimal comma is one no script reads
@@ -1105,20 +1106,6 @@ is_price() { [[ "${1-}" =~ ^[0-9]{1,4}([.][0-9]{1,12})?$ ]]; }
 RENT_EPOCH='def epoch: if type == "number" then floor
   elif type == "string" then (try (.[0:19] | sub(" "; "T") + "Z" | fromdateiso8601) catch null)
   else null end;'
-
-# Every worktree of this repository whose git dir holds $1/$2, as
-# `<worktree name>\t<record dir>`. A linked worktree's git dir is its own, so
-# each worktree has its own record, as verify writes it.
-rent_records() {
-  local line path dir
-  while IFS= read -r line; do
-    case "$line" in "worktree "*) path="${line#worktree }" ;; *) continue ;; esac
-    [ -d "$path" ] || continue
-    dir="$(git -C "$path" rev-parse --path-format=absolute --git-dir 2>/dev/null)" || continue
-    [ -f "$dir/$1/$2" ] || continue
-    printf '%s\t%s\n' "${path##*/}" "$dir/$1"
-  done < <(git -C "$ROOT" worktree list --porcelain 2>/dev/null)
-}
 
 # The last line rented_http printed, without its `devbox <provider>: ` prefix.
 # Only printable characters reach the terminal.
@@ -1253,8 +1240,8 @@ pod_idle() {
   fi
 }
 
-# RunPod: the local records of every worktree, GET /pods page by page,
-# and the idle state of each pod a record and RunPod agree on.
+# RunPod: the pod records of the project's state folder, GET /pods page by
+# page, and the idle state of each pod a record and RunPod agree on.
 rent_runpod() (
   RENT_CUR='$'
   set +e
@@ -1262,9 +1249,9 @@ rent_runpod() (
   local -a RNAMES=() RTEXT=() RCONT=() F=() idle_rows=() idle_files=() order=()
   local -A P_ID=() P_VCPU=() P_HOURLY=() P_CREATED=() P_STATUS=() KNOWN=()
   local RHEAD="" RSUM="" S_N=0 S_H=0 S_COST=0 S_UNPRICED=0
-  if [ -z "${RUNPOD_KEY:-}" ]; then printf '0 0\nno key in .devbox.env, not checked\n'; exit 0; fi
+  if [ -z "${RUNPOD_KEY:-}" ]; then printf '0\nno key in .devbox.env, not checked\n'; exit 0; fi
   if [[ "$RUNPOD_KEY" == *$'\n'* || "$RUNPOD_KEY" == *$'\r'* ]]; then
-    printf '2 0\n%s\n' "$(paint red "RUNPOD_KEY in .devbox.env holds a line break, not checked")"; exit 0
+    printf '2\n%s\n' "$(paint red "RUNPOD_KEY in .devbox.env holds a line break, not checked")"; exit 0
   fi
   rent_tools_ok || exit 0
   now="$(date +%s)"
@@ -1306,7 +1293,7 @@ rent_runpod() (
     if [ "$rc" -ne 0 ]; then
       RTEXT+=("record says pod ${id:-with no id}, not checked")
     elif [ -z "${P_ID[$name]+x}" ]; then
-      RTEXT+=("$(paint yellow "record says pod ${id:-with no id}, RunPod has no such pod: devbox runpod down in that worktree clears the record")")
+      RTEXT+=("$(paint yellow "record says pod ${id:-with no id}, RunPod has no such pod: devbox rent status clears the record")")
     else
       F=("pod ${P_ID[$name]}")
       if isnum "$cpus"; then F+=("$cpus vCPU"); elif isnum "${P_VCPU[$name]}"; then F+=("${P_VCPU[$name]} vCPU"); fi
@@ -1322,7 +1309,7 @@ rent_runpod() (
       idle_files+=("$WORK/runpod.idle.$BASHPID.$i")
       pod_idle "$dir" "${id:-${P_ID[$name]}}" "$name" >"${idle_files[-1]}" 2>/dev/null &
     fi
-  done < <(rent_records devbox-runpod pod.json)
+  done < <(rent_records runpod)
   wait
   for i in ${idle_rows[@]+"${!idle_rows[@]}"}; do
     RCONT[idle_rows[i]]="$(cat "${idle_files[i]}" 2>/dev/null)"
@@ -1340,19 +1327,19 @@ rent_runpod() (
     RNAMES+=("not recorded"); RTEXT+=("$(join_fields "${F[@]}")"); RCONT+=("")
   done
   rent_sum pod
-  if [ "$rc" -eq 0 ]; then printf '0 0\n'; else printf '1 0\n'; fi
+  if [ "$rc" -eq 0 ]; then printf '0\n'; else printf '1\n'; fi
   rent_print
 )
 
-# A rented VM provider, Hetzner or DigitalOcean, $1: the records of every
-# worktree and one GET of the provider's VMs that carry the devbox label or
-# tag. The first line says whether this checkout's own VM runs, which makes it
-# a target. One function for both, because a second copy of these rows drifts
-# from the first, as devbox-gc's copy of the version parse once did.
+# A rented VM provider, Hetzner or DigitalOcean, $1: the VM records of the
+# project's state folder, each named by its target, and one GET of the
+# provider's VMs that carry the devbox label or tag. One function for both,
+# because a second copy of these rows drifts from the first, as devbox-gc's
+# copy of the version parse once did.
 rent_vm() (
   local p="$1"
   set +e
-  local now errf api rc=0 tsv="" id name st typ cr wt dir line rtype created hourly running=0
+  local now errf api rc=0 tsv="" id name st typ cr wt dir line rtype created hourly
   local key token brand noun list filter
   local -a RNAMES=() RTEXT=() RCONT=() F=() order=()
   local -A S_ID=() S_STATUS=() S_TYPE=() S_CREATED=() KNOWN=()
@@ -1372,11 +1359,11 @@ rent_vm() (
         | [(.id // "" | tostring), (.name // "" | tostring),
            (if .status == "active" then "running" else (.status // "" | tostring) end),
            (.size_slug // "" | tostring), ((.created_at | epoch) // "" | tostring)]' ;;
-    *) printf '1 0\n%s\n' "$(paint red "no VM provider $p")"; exit 0 ;;
+    *) printf '1\n%s\n' "$(paint red "no VM provider $p")"; exit 0 ;;
   esac
-  if [ -z "${!key:-}" ]; then printf '0 0\nno key in .devbox.env, not checked\n'; exit 0; fi
+  if [ -z "${!key:-}" ]; then printf '0\nno key in .devbox.env, not checked\n'; exit 0; fi
   if ! vm_token_ok "$p"; then
-    printf '2 0\n%s\n' "$(paint red "$key in .devbox.env is not a $token, not checked")"; exit 0
+    printf '2\n%s\n' "$(paint red "$key in .devbox.env is not a $token, not checked")"; exit 0
   fi
   rent_tools_ok || exit 0
   now="$(date +%s)"
@@ -1404,8 +1391,8 @@ rent_vm() (
     [ -n "$dir" ] || continue
     line="$(jq -r 'if type == "object" and ((.deleted // false) == false) then
         [(.name // "" | tostring), (.id // "" | tostring), (.serverType // "" | tostring),
-         (.createdAt // "" | tostring), (.hourly // "" | tostring)] | @tsv else empty end' "$dir/server.json" 2>/dev/null)" || {
-      RNAMES+=("$wt"); RTEXT+=("$(paint yellow "its record $dir/server.json is not JSON this client can read")"); RCONT+=(""); continue; }
+         (.createdAt // "" | tostring), (.hourly // "" | tostring)] | @tsv else empty end' "$dir/record.json" 2>/dev/null)" || {
+      RNAMES+=("$wt"); RTEXT+=("$(paint yellow "its record $dir/record.json is not JSON this client can read")"); RCONT+=(""); continue; }
     [ -n "$line" ] || continue
     IFS=$'\t' read -r name id rtype created hourly <<<"$line"
     [[ "$id" =~ ^[0-9]{0,15}$ ]] || id="-"
@@ -1415,15 +1402,14 @@ rent_vm() (
     if [ "$rc" -ne 0 ]; then
       RTEXT+=("record says $noun ${id:-with no id}, not checked")
     elif [ -z "${S_ID[$name]+x}" ]; then
-      RTEXT+=("$(paint yellow "record says $noun ${id:-with no id}, $brand has no such $noun: devbox $p down in that worktree clears the record")")
+      RTEXT+=("$(paint yellow "record says $noun ${id:-with no id}, $brand has no such $noun: devbox rent status removes its lines and its record")")
     else
       F=("$noun ${S_ID[$name]}" "$rtype")
       [ "${S_STATUS[$name]}" = running ] || F+=("${S_STATUS[$name]}")
       rent_money_fields "$hourly" "$created" "$now"
       RTEXT+=("$(join_fields "${F[@]}")")
-      if [ "$dir" = "${VM_SELF[$p]-}" ] && [ "${S_STATUS[$name]}" = running ]; then running=1; fi
     fi
-  done < <(rent_records "devbox-$p" server.json)
+  done < <(rent_records "$p")
   for name in ${order[@]+"${order[@]}"}; do
     [ -z "${KNOWN[$name]+x}" ] || continue
     F=("$noun ${S_ID[$name]}" "$name" "${S_TYPE[$name]}")
@@ -1433,7 +1419,7 @@ rent_vm() (
     RNAMES+=("not recorded"); RTEXT+=("$(join_fields "${F[@]}")"); RCONT+=("")
   done
   rent_sum "$noun"
-  if [ "$rc" -eq 0 ]; then printf '0 %s\n' "$running"; else printf '1 0\n'; fi
+  if [ "$rc" -eq 0 ]; then printf '0\n'; else printf '1\n'; fi
   rent_print
 )
 
@@ -1447,7 +1433,7 @@ rent_compose() {
   local p="$1" file="$2" head="" line first=1
   local -a rows=()
   if [ -r "$file" ]; then IFS= read -r head <"$file" || true; fi
-  if [[ "$head" =~ ^[0-9]+\ [01]$ ]]; then
+  if [[ "$head" =~ ^[0-9]+$ ]]; then
     mapfile -t rows < <(tail -n +2 "$file")
   else
     rows=("$(paint red "no answer (its job wrote nothing)")")
@@ -1459,13 +1445,13 @@ rent_compose() {
 }
 
 # One provider block of the one-shot view, and its exit code. $1 the provider.
-# The rented Hetzner server's own line and gates are in the target lines and
-# the table, as every target's are. This block holds what it costs.
+# A rented VM's own line and gates are in the target lines and the table, as
+# every target's are. This block holds what it costs.
 render_provider() {
   local p="$1" head=""
   rent_compose "$p" "$WORK/$p.rent"
   if [ -r "$WORK/$p.rent" ]; then IFS= read -r head <"$WORK/$p.rent" || true; fi
-  if [[ "$head" =~ ^([0-9]+)\ [01]$ ]]; then
+  if [[ "$head" =~ ^([0-9]+)$ ]]; then
     [ "${BASH_REMATCH[1]}" = 0 ] || note_rc "${BASH_REMATCH[1]}"
   else
     note_rc 1
@@ -1571,7 +1557,7 @@ watch_start() {
 # Take every answer that came back, and render its block once. A frame then
 # costs no fork for a block that did not change.
 watch_collect() {
-  local name pid head clock p
+  local name pid head clock
   for name in ${JOB_PID[@]+"${!JOB_PID[@]}"}; do
     pid="${JOB_PID[$name]}"
     [ -e "$WORK/$name.new" ] || ! kill -0 "$pid" 2>/dev/null || continue
@@ -1587,12 +1573,7 @@ watch_collect() {
     IFS= read -r head <"$WORK/$name" || true
     case "$name" in
       *.rent)
-        p="${name%.rent}"
-        # A rented VM is asked the status verb only while the API says it runs.
-        if devbox_rented_vm "$p"; then
-          if [ "${head#* }" = 1 ]; then VM_RUNNING[$p]=1; else VM_RUNNING[$p]=0; fi
-        fi
-        RENT_LEAD[$p]="$(rent_compose "$p" "$WORK/$name")"
+        RENT_LEAD[${name%.rent}]="$(rent_compose "${name%.rent}" "$WORK/$name")"
         LOCAL_DIRTY=1 ;;
       *)
         ANS_KIND[$name]="${head%% *}"
@@ -1634,14 +1615,10 @@ watch_refresh() {
   done
 }
 
-# The targets whose line and rows the view shows now: every deployed target,
-# and each rented VM of this checkout while the API says it runs.
+# The targets whose line and rows the view shows: every target of the view,
+# a rented VM among them.
 watch_targets() {
-  local p
   WT_LIST=(${SHOWN[@]+"${SHOWN[@]}"})
-  for p in ${VMS[@]+"${VMS[@]}"}; do
-    [ "${VM_TARGET[$p]}" != 1 ] || [ "${VM_RUNNING[$p]}" != 1 ] || WT_LIST+=("$p")
-  done
 }
 
 # The table from the newest answer of each target shown, and this laptop's
@@ -1807,28 +1784,16 @@ for name in ${SHOWN[@]+"${SHOWN[@]}"}; do
   status_one "$name" >"$WORK/$name" 2>/dev/null &
 done
 for p in ${PROVIDERS[@]+"${PROVIDERS[@]}"}; do
-  if devbox_rented_vm "$p"; then
-    {
-      rent_job "$p" >"$WORK/$p.rent" 2>/dev/null || true
-      vm_head=""
-      IFS= read -r vm_head <"$WORK/$p.rent" || true
-      if [ "${VM_TARGET[$p]}" = 1 ] && [ "${vm_head#* }" = 1 ]; then
-        status_one "$p" >"$WORK/$p" 2>/dev/null || true
-      fi
-    } &
-  else
-    rent_job "$p" >"$WORK/$p.rent" 2>/dev/null &
-  fi
+  rent_job "$p" >"$WORK/$p.rent" 2>/dev/null &
 done
 wait
 
-# The target lines in target order, the rented VMs last, then the table, then
-# the rentals. The exit code is the first failure in that order.
+# The target lines in target order, then the table, then the rentals. The exit
+# code is the first failure in that order.
 build_project_names
 servers=""
 rows=""
-for name in ${SHOWN[@]+"${SHOWN[@]}"} ${VMS[@]+"${VMS[@]}"}; do
-  case " ${VMS[*]-} " in *" $name "*) [ -e "$WORK/$name" ] || continue ;; esac
+for name in ${SHOWN[@]+"${SHOWN[@]}"}; do
   render_target "$name" "$WORK/$name" "${TIDX[$name]}"
   servers+="$SRV_TEXT"
   rows+="$ROW_TEXT"

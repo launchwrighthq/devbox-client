@@ -466,10 +466,12 @@ devbox_config_load() {
 
 # ── the developer's .devbox.env ──────────────────────────────────────────────
 
-# Every key a developer may set in .devbox.env, beside DEVBOX_TARGET_<NAME> and
-# DEVBOX_TARGET_<NAME>_HOSTKEY. A target name holds no underscore, so the
-# second can never be read as the address of a target named <NAME>_HOSTKEY.
-DEVBOX_ENV_KEYS=" DEVBOX_TARGETS DEVBOX_GATE_PASSWORD DEVBOX_RENT RUNPOD_KEY HCLOUD_TOKEN \
+# Every key a developer may set in .devbox.env, beside DEVBOX_TARGET_<NAME>,
+# DEVBOX_TARGET_<NAME>_HOSTKEY and DEVBOX_TARGET_<NAME>_PASSWORD. A target name
+# holds no underscore, so neither of the last two can ever be read as the
+# address of a target named <NAME>_HOSTKEY or <NAME>_PASSWORD. The provider
+# tokens and the DEVBOX_<PROVIDER>_* keys stay: `devbox rent` reads them.
+DEVBOX_ENV_KEYS=" DEVBOX_TARGETS DEVBOX_GATE_PASSWORD RUNPOD_KEY HCLOUD_TOKEN \
 DIGITALOCEAN_TOKEN \
 DEVBOX_MAX_QUEUE_WAIT DEVBOX_QUEUE_FULL_ACTION DEVBOX_RUNPOD_IMAGE DEVBOX_RUNPOD_CPUS \
 DEVBOX_RUNPOD_IDLE_SECONDS DEVBOX_RUNPOD_MAX_HOURLY DEVBOX_RUNPOD_REGIONS \
@@ -485,7 +487,17 @@ DEVBOX_AFFINITY_GRACE DEVBOX_REJOIN_SECONDS "
 devbox_rented_vm() {
   case "${1-}" in hetzner|digitalocean) return 0 ;; *) return 1 ;; esac
 }
-DEVBOX_ENV_TARGET_RE='^DEVBOX_TARGET_[A-Z0-9]+(_HOSTKEY)?$'
+DEVBOX_ENV_TARGET_RE='^DEVBOX_TARGET_[A-Z0-9]+(_HOSTKEY|_PASSWORD)?$'
+
+# The target name a DEVBOX_TARGET_<NAME>[_HOSTKEY|_PASSWORD] key belongs to, in
+# lowercase. The loader and infra/devbox-env both map a key to its target, and
+# a suffix one copy missed would read as a target the file does not list.
+devbox_env_target_of() {
+  local name="${1#DEVBOX_TARGET_}"
+  name="${name%_HOSTKEY}"
+  name="${name%_PASSWORD}"
+  printf '%s' "${name,,}"
+}
 
 # A host key pin: the SHA256 fingerprint of an ed25519 host key, exactly as
 # `ssh-keygen -lf` prints it. SHA-256 is 32 bytes, which is 43 characters of
@@ -500,8 +512,12 @@ devbox_hostkey_pin_ok() {
 devbox_env_removed_key() {
   case "$1" in
     DEVBOX_HOST) echo "Name each host in DEVBOX_TARGETS, and give each its address in DEVBOX_TARGET_<NAME>, such as DEVBOX_TARGETS=lan1 and DEVBOX_TARGET_LAN1=<its address>." ;;
-    DEVBOX_ENABLED) echo "A file that sets DEVBOX_TARGETS or DEVBOX_RENT is on. Remove both keys, or the file, to run the gate here." ;;
-    DEVBOX_BACKEND) echo "Write DEVBOX_RENT=runpod to rent when no deployed target can take the gate, or run 'devbox verify --target runpod'." ;;
+    DEVBOX_ENABLED) echo "A file that sets DEVBOX_TARGETS is on. Remove that key, or the file, to run the gate here." ;;
+    DEVBOX_BACKEND) echo "Run 'devbox rent up runpod' to make this checkout's pod, which a gate uses when no other target can take it, or 'devbox verify --target runpod'." ;;
+    # A gate never rents. A file that still asks for it would otherwise run
+    # every gate on the laptop or a deployed target, with no word on the rental
+    # the developer expected.
+    DEVBOX_RENT) echo "Remove DEVBOX_RENT, and run 'devbox rent up <provider>', which writes the rented targets into this file." ;;
     DEVBOX_RUNPOD_SECONDS) echo "Write DEVBOX_RUNPOD_IDLE_SECONDS." ;;
     DEVBOX_VERIFY) devbox_config_removed_key "$1" ;;
     *) return 1 ;;
@@ -531,6 +547,36 @@ devbox_env_find() {
   printf '%s' "$env_file"
 }
 
+# The project's rental state folder, printed as one path: .devbox/rented/ of the
+# main checkout, which holds the git common dir, as devbox_env_find reads it.
+# $1 is any checkout root of the project. A rental of one worktree's git dir
+# was a second VM for every worktree, and its record went with the worktree.
+# Returns 1 outside a git checkout.
+devbox_rented_state_dir() {
+  local git_common
+  git_common="$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
+  [ -n "$git_common" ] || return 1
+  printf '%s/.devbox/rented' "$(dirname "$git_common")"
+}
+
+# Make the state folder $1 at mode 0700, its parents as needed, with a
+# .gitignore of `*` in it. The folder holds VM records, and a project whose own
+# .gitignore does not name it would commit them with its next `git add .`.
+devbox_rented_state_init() {
+  local dir="$1"
+  if [ -L "$dir" ]; then
+    echo "devbox: $dir is a symlink. The rental state folder must be a real folder." >&2
+    return 2
+  fi
+  if ! mkdir -p -- "$dir" || ! chmod 0700 -- "$dir"; then
+    echo "devbox: cannot create the rental state folder $dir" >&2
+    return 1
+  fi
+  [ -e "$dir/.gitignore" ] && return 0
+  (umask 077 && printf '*\n' >"$dir/.gitignore") || {
+    echo "devbox: cannot write $dir/.gitignore" >&2; return 1; }
+}
+
 # Read a .devbox.env as data, and check what one key says about another.
 #
 # Every key in the list is unset first, and so is every DEVBOX_TARGET_<NAME>.
@@ -542,20 +588,21 @@ devbox_env_find() {
 # child's environment. devbox-transport sets the password in the environment
 # of each ssh it starts, and nowhere else.
 #
-# Sets DEVBOX_DEPLOYED, the deployed targets in DEVBOX_TARGETS order, and
-# DEVBOX_RENTED, the rented targets in DEVBOX_RENT order. The addresses are
+# Sets DEVBOX_DEPLOYED, the targets in DEVBOX_TARGETS order, a rented VM among
+# them: a gate never rents. The addresses are
 # checked by devbox-targets, which knows the transport's rule. Each listed
 # target needs its pin, DEVBOX_TARGET_<NAME>_HOSTKEY: without one, the first
 # contact would record whatever answered, and send it the gate password.
-# shellcheck disable=SC2034  # DEVBOX_DEPLOYED and DEVBOX_RENTED are read by the callers
+# A rented VM has its own password, DEVBOX_TARGET_<NAME>_PASSWORD, so the
+# fleet's DEVBOX_GATE_PASSWORD never reaches a provider's user data.
+# shellcheck disable=SC2034  # DEVBOX_DEPLOYED is read by the callers
 devbox_env_load() {
-  local file="$1" key name var pair pin listed=" " rent=" " kept=" "
+  local file="$1" key name var pair pin listed=" " kept=" " shared=""
   local -a names=()
   for key in $DEVBOX_ENV_KEYS $(compgen -v DEVBOX_TARGET_); do
     unset "$key"
   done
   DEVBOX_DEPLOYED=()
-  DEVBOX_RENTED=()
   devbox_kv_parse "$file" "$DEVBOX_ENV_KEYS" "$DEVBOX_ENV_TARGET_RE" devbox_env_removed_key || return 2
   devbox_runpod_image_note "$file"
   # DEVBOX_STRICT=1 lets the environment win. devbox-verify fills
@@ -575,7 +622,9 @@ devbox_env_load() {
   # The interval of the probe a waiting run sends the targets it skipped. It
   # lands in bash arithmetic in devbox-verify, a context that evaluates any text
   # it is given, so it is refused here, by name and file, before a target is asked.
-  if [ -n "${DEVBOX_REJOIN_SECONDS+x}" ] && ! is_uint "$DEVBOX_REJOIN_SECONDS"; then
+  # A regex, not is_uint: infra/devbox-env loads a file without the library, and
+  # there `is_uint: command not found` refused every file that set this key.
+  if [ -n "${DEVBOX_REJOIN_SECONDS+x}" ] && [[ ! "$DEVBOX_REJOIN_SECONDS" =~ ^[0-9]+$ ]]; then
     echo "devbox: $file: DEVBOX_REJOIN_SECONDS is '$DEVBOX_REJOIN_SECONDS'. Write a whole number of seconds, or 0 to turn the probe while waiting off." >&2
     return 2
   fi
@@ -611,6 +660,8 @@ devbox_env_load() {
         echo "devbox: $file: ${var}_HOSTKEY is '$pin', and a pin is SHA256:<43 characters>, as ssh-keygen -lf prints it. Copy the ${var}_HOSTKEY line that the operator's deploy prints for $name." >&2
         return 2
       fi
+      pin="${var}_PASSWORD"
+      [ -n "${!pin:-}" ] || [ -n "$shared" ] || shared="$name"
       DEVBOX_DEPLOYED+=("$name")
     done
   fi
@@ -621,44 +672,15 @@ devbox_env_load() {
     case "$kept" in *" DEVBOX_TARGETS "*)
       case "$kept" in *" $key "*) ;; *) continue ;; esac ;;
     esac
-    name="${key#DEVBOX_TARGET_}"
-    name="${name%_HOSTKEY}"
-    name="${name,,}"
+    name="$(devbox_env_target_of "$key")"
     case "$listed" in *" $name "*) ;; *)
       echo "devbox: $file sets $key, and DEVBOX_TARGETS does not list $name. Add $name to DEVBOX_TARGETS, or remove the line." >&2
       return 2 ;;
     esac
   done
-  if [ "${#DEVBOX_DEPLOYED[@]}" -gt 0 ] && [ -z "${DEVBOX_GATE_PASSWORD:-}" ]; then
-    echo "devbox: $file lists deployed targets and sets no DEVBOX_GATE_PASSWORD. A client reaches every deployed target as the gate account with that password." >&2
+  if [ -n "$shared" ] && [ -z "${DEVBOX_GATE_PASSWORD:-}" ]; then
+    echo "devbox: $file lists $shared, which sets no DEVBOX_TARGET_${shared^^}_PASSWORD, and the file sets no DEVBOX_GATE_PASSWORD. A client reaches every deployed target as the gate account with that password." >&2
     return 2
-  fi
-  if [ -n "${DEVBOX_RENT:-}" ]; then
-    IFS=, read -r -a names <<<"$DEVBOX_RENT"
-    for name in "${names[@]}"; do
-      # `devbox status` passes keyless-rent as $2: a provider with no key is a
-      # line in its view, and a refusal here would hide every
-      # target with it. Every caller that rents keeps the refusal.
-      case "$name" in
-        runpod)
-          [ -n "${RUNPOD_KEY:-}" ] || [ "${2-}" = keyless-rent ] || {
-            echo "devbox: $file: DEVBOX_RENT names runpod, and RUNPOD_KEY is missing from the file" >&2; return 2; } ;;
-        hetzner)
-          [ -n "${HCLOUD_TOKEN:-}" ] || [ "${2-}" = keyless-rent ] || {
-            echo "devbox: $file: DEVBOX_RENT names hetzner, and HCLOUD_TOKEN is missing from the file" >&2; return 2; } ;;
-        digitalocean)
-          [ -n "${DIGITALOCEAN_TOKEN:-}" ] || [ "${2-}" = keyless-rent ] || {
-            echo "devbox: $file: DEVBOX_RENT names digitalocean, and DIGITALOCEAN_TOKEN is missing from the file" >&2; return 2; } ;;
-        *)
-          echo "devbox: $file: DEVBOX_RENT holds '$name'. Write runpod, hetzner or digitalocean, separated by commas, with no spaces." >&2
-          return 2 ;;
-      esac
-      case "$rent" in *" $name "*)
-        echo "devbox: $file: DEVBOX_RENT names $name twice" >&2; return 2 ;;
-      esac
-      rent="$rent$name "
-      DEVBOX_RENTED+=("$name")
-    done
   fi
 }
 

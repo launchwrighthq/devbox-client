@@ -1,0 +1,244 @@
+#!/bin/bash
+# Write target lines into a .devbox.env. Sourced after devbox-config, whose
+# loader proves each new file before it replaces the old one.
+# shellcheck shell=bash
+
+# One KEY=value line. The parser strips one pair of matching outer quotes and
+# trims the line, so a value that starts with a quote or carries an outer space
+# is written inside single quotes, which the parser strips back off.
+devbox_env_line() {
+  local key="$1" value="$2"
+  case "$value" in
+    \"*|\'*|[[:space:]]*|*[[:space:]]) printf "%s='%s'\n" "$key" "$value" ;;
+    *) printf '%s=%s\n' "$key" "$value" ;;
+  esac
+}
+
+# Move the new file $1 over $2 once the client's own loader reads it. $3 is
+# an optional function that runs after the load, in the same subshell, and
+# fails when a value does not read back as written. A refused file is removed
+# and the old one stays whole: a half-written .devbox.env stops every gate of
+# the project. DEVBOX_ENV_KEEP is emptied, because a strict caller's kept
+# values would stand in for the lines under test.
+# Returns 2 when the loader refuses, 1 when the rename fails.
+devbox_env_install() {
+  local tmp="$1" file="$2" check="${3-}"
+  # shellcheck disable=SC2034  # read by devbox_env_load, which the subshell calls next
+  if ! chmod 0600 -- "$tmp" \
+    || ! ( DEVBOX_ENV_KEEP=(); devbox_env_load "$tmp" || exit 2; [ -z "$check" ] || "$check" || exit 2 ); then
+    rm -f -- "$tmp"
+    return 2
+  fi
+  if ! mv -f -- "$tmp" "$file"; then
+    rm -f -- "$tmp"
+    echo "devbox: cannot move the new file over $file" >&2
+    return 1
+  fi
+}
+
+# The value of a trimmed KEY=value line, with the parser's quote rule.
+_devbox_env_value() {
+  local value="${1#*=}"
+  case "$value" in \"*|\'*)
+    [ "${#value}" -ge 2 ] && [ "${value:0:1}" = "${value: -1}" ] && value="${value:1:${#value}-2}" ;;
+  esac
+  printf '%s' "$value"
+}
+
+# The key of one raw line, or nothing for a comment, a blank or a broken line.
+_devbox_env_key() {
+  local line="$1"
+  line="${line#"${line%%[![:space:]]*}"}"
+  case "$line" in ""|"#"*) return 0 ;; esac
+  [[ "${line%%=*}" =~ ^[A-Z_][A-Z0-9_]*$ ]] && [ "${line%%=*}" != "$line" ] && printf '%s' "${line%%=*}"
+  return 0
+}
+
+# Refuse what neither writer can handle: a symlink would replace the file it
+# points at with a regular one, and a name outside [a-z0-9] makes no key.
+_devbox_env_writable() {
+  local file="$1"
+  shift
+  if [ -L "$file" ]; then
+    echo "devbox: $file is a symlink. Name the real file." >&2
+    return 2
+  fi
+  local name
+  for name in "$@"; do
+    [[ "$name" =~ ^[a-z0-9]+$ ]] && continue
+    echo "devbox: '$name' is no target name. A target name is lowercase letters and digits only." >&2
+    return 2
+  done
+}
+
+# 0 when git in the checkout $1 ignores its .devbox.env, 2 after one line that
+# names the file and the repair, 3 when $1 is no git checkout. The file carries
+# the gate password, and a checkout whose git does not ignore it would commit
+# that password with its next `git add .`.
+devbox_env_ignored() {
+  local dir="$1"
+  git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 3
+  git -C "$dir" check-ignore -q .devbox.env && return 0
+  echo "devbox: git in $dir does not ignore $dir/.devbox.env, so the gate password would be committed. Add .devbox.env to its .gitignore first." >&2
+  return 2
+}
+
+# The address of target $1 in the lines $2..., or nothing.
+_devbox_env_addr_of() {
+  local key="DEVBOX_TARGET_${1^^}" line addr=""
+  shift
+  for line in "$@"; do
+    [ "$(_devbox_env_key "$line")" = "$key" ] || continue
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    addr="$(_devbox_env_value "$line")"
+  done
+  printf '%s' "$addr"
+}
+
+# The check of devbox_env_set_target, run by devbox_env_install after the load.
+# It reads name, up, addr, pin, pw and list of its caller.
+_devbox_env_check_set() {
+  local a="DEVBOX_TARGET_$up" p="DEVBOX_TARGET_${up}_HOSTKEY" w="DEVBOX_TARGET_${up}_PASSWORD"
+  if [ "${!a-}" != "$addr" ] || [ "${!p-}" != "$pin" ] || [ "${!w-}" != "$pw" ] || [ "${DEVBOX_TARGETS-}" != "$list" ]; then
+    echo "devbox: the lines of $name do not read back as written" >&2
+    return 1
+  fi
+}
+
+# Add or replace one target: DEVBOX_TARGETS gains <name> at its end, and
+# DEVBOX_TARGET_<NAME>, its _HOSTKEY and its _PASSWORD are set. The password
+# is read from the file $5, never an argument, and no value is printed. Every
+# other line keeps its text and its place. A new key goes after the last target
+# line, or into a new `# Targets` block at the top of a file with none.
+# Returns 2 for a refused value or file, 3 when the file holds <name> at another
+# address, and 1 when the write fails; the file is unchanged after each. Two
+# projects that rent at once, one of them with --into the other, both picked
+# do1: the last writer replaced the other VM's lines, and a later down of do1
+# in either project removed the lines of the VM that still ran.
+devbox_env_set_target() {
+  local file="$1" name="$2" addr="$3" pin="$4" pwfile="$5"
+  local pw up list="" key line i last=-1 have_list=0 have_addr=0 have_pin=0 have_pw=0 tmp held
+  local -a lines=() out=() add=()
+  _devbox_env_writable "$file" "$name" || return 2
+  up="${name^^}"
+  if [ -z "$addr" ] || [[ "$addr" =~ [[:space:]] ]]; then
+    echo "devbox: the address of $name is empty or holds a space" >&2; return 2
+  fi
+  if ! devbox_hostkey_pin_ok "$pin"; then
+    echo "devbox: the pin of $name is no SHA256:<43 characters> fingerprint" >&2; return 2
+  fi
+  if [ ! -f "$pwfile" ] || ! pw="$(<"$pwfile")" || [ -z "$pw" ] || [[ "$pw" == *$'\n'* ]]; then
+    echo "devbox: the password file of $name is missing, empty or longer than one line" >&2; return 2
+  fi
+  [ ! -f "$file" ] || mapfile -t lines <"$file" || return 1
+  held="$(_devbox_env_addr_of "$name" ${lines[@]+"${lines[@]}"})"
+  if [ -n "$held" ] && [ "$held" != "$addr" ]; then
+    echo "devbox: $file already holds the target $name at another address, so its lines stay as they are" >&2
+    return 3
+  fi
+  for line in ${lines[@]+"${lines[@]}"}; do
+    [ "$(_devbox_env_key "$line")" = DEVBOX_TARGETS ] || continue
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    list="$(_devbox_env_value "$line")"
+  done
+  case ",$list," in *",$name,"*) ;; *) list="${list:+$list,}$name" ;; esac
+  for i in "${!lines[@]}"; do
+    line="${lines[$i]}"
+    key="$(_devbox_env_key "$line")"
+    case "$key" in
+      DEVBOX_TARGETS) line="$(devbox_env_line "$key" "$list")"; have_list=1 ;;
+      "DEVBOX_TARGET_$up") line="$(devbox_env_line "$key" "$addr")"; have_addr=1 ;;
+      "DEVBOX_TARGET_${up}_HOSTKEY") line="$(devbox_env_line "$key" "$pin")"; have_pin=1 ;;
+      "DEVBOX_TARGET_${up}_PASSWORD") line="$(devbox_env_line "$key" "$pw")"; have_pw=1 ;;
+    esac
+    out+=("$line")
+    if [ "$key" = DEVBOX_TARGETS ] || { [ -n "$key" ] && [[ "$key" =~ $DEVBOX_ENV_TARGET_RE ]]; }; then
+      last=$(( ${#out[@]} - 1 ))
+    fi
+  done
+  [ "$have_list" = 1 ] || add+=("$(devbox_env_line DEVBOX_TARGETS "$list")")
+  [ "$have_addr" = 1 ] || add+=("$(devbox_env_line "DEVBOX_TARGET_$up" "$addr")")
+  [ "$have_pin" = 1 ] || add+=("$(devbox_env_line "DEVBOX_TARGET_${up}_HOSTKEY" "$pin")")
+  [ "$have_pw" = 1 ] || add+=("$(devbox_env_line "DEVBOX_TARGET_${up}_PASSWORD" "$pw")")
+  if [ "${#add[@]}" -gt 0 ]; then
+    if [ "$last" -ge 0 ]; then
+      out=("${out[@]:0:last+1}" "${add[@]}" ${out[@]+"${out[@]:last+1}"})
+    elif [ "${#out[@]}" -gt 0 ]; then
+      out=("# Targets" "${add[@]}" "" "${out[@]}")
+    else
+      out=("# Targets" "${add[@]}")
+    fi
+  fi
+  tmp="$(umask 077 && mktemp "$file.XXXXXX")" || { echo "devbox: cannot create a file beside $file" >&2; return 1; }
+  printf '%s\n' "${out[@]}" >"$tmp" || { rm -f -- "$tmp"; return 1; }
+  devbox_env_install "$tmp" "$file" _devbox_env_check_set
+}
+
+# Remove each named target: its name from DEVBOX_TARGETS and its three keys.
+# A DEVBOX_TARGETS left empty goes, and so does a `# Targets` header left with
+# no key under it. A name the file does not hold changes nothing.
+# `--address <addr>` before one name removes it only while the file holds it at
+# that address, or at none: another project's VM of the same name keeps its
+# lines, and the return is 3 with one line. 2 a refused file, 1 a failed write.
+devbox_env_drop_target() {
+  local file="$1" list="" new="" key line n i changed=0 skip=0 tmp expect="" held
+  shift
+  local -a lines=() out=() final=() names=() drop=()
+  if [ "${1-}" = --address ]; then
+    expect="$2"
+    shift 2
+    [ "$#" -eq 1 ] || { echo "devbox: --address names the address of one target" >&2; return 2; }
+  fi
+  _devbox_env_writable "$file" "$@" || return 2
+  [ -f "$file" ] || return 0
+  mapfile -t lines <"$file" || return 1
+  if [ -n "$expect" ]; then
+    held="$(_devbox_env_addr_of "$1" ${lines[@]+"${lines[@]}"})"
+    if [ -n "$held" ] && [ "$held" != "$expect" ]; then
+      echo "devbox: $file holds the target $1 at another address, so its lines stay as they are" >&2
+      return 3
+    fi
+  fi
+  for n in "$@"; do drop+=("DEVBOX_TARGET_${n^^}" "DEVBOX_TARGET_${n^^}_HOSTKEY" "DEVBOX_TARGET_${n^^}_PASSWORD"); done
+  for line in ${lines[@]+"${lines[@]}"}; do
+    [ "$(_devbox_env_key "$line")" = DEVBOX_TARGETS ] || continue
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    list="$(_devbox_env_value "$line")"
+  done
+  IFS=, read -r -a names <<<"$list"
+  for n in ${names[@]+"${names[@]}"}; do
+    case " $* " in *" $n "*) changed=1 ;; *) new="${new:+$new,}$n" ;; esac
+  done
+  for line in ${lines[@]+"${lines[@]}"}; do
+    key="$(_devbox_env_key "$line")"
+    if [ -n "$key" ] && [[ " ${drop[*]} " == *" $key "* ]]; then changed=1; continue; fi
+    if [ "$key" = DEVBOX_TARGETS ]; then
+      [ -n "$new" ] || continue
+      line="$(devbox_env_line DEVBOX_TARGETS "$new")"
+    fi
+    out+=("$line")
+  done
+  [ "$changed" = 1 ] || return 0
+  # A `# Targets` header with only a blank line or the end under it goes, and
+  # one blank line with it, so the blocks stay one blank line apart.
+  for i in "${!out[@]}"; do
+    if [ "${out[$i]}" = "# Targets" ] && [ -z "${out[$((i + 1))]-}" ]; then
+      skip=1
+      continue
+    fi
+    if [ "$skip" = 1 ]; then
+      skip=0
+      [ -n "${out[$i]}" ] || continue
+    fi
+    final+=("${out[$i]}")
+  done
+  [ "$skip" = 0 ] || [ "${#final[@]}" -eq 0 ] || [ -n "${final[-1]}" ] || unset 'final[-1]'
+  tmp="$(umask 077 && mktemp "$file.XXXXXX")" || { echo "devbox: cannot create a file beside $file" >&2; return 1; }
+  if [ "${#final[@]}" -gt 0 ]; then
+    printf '%s\n' "${final[@]}" >"$tmp" || { rm -f -- "$tmp"; return 1; }
+  fi
+  devbox_env_install "$tmp" "$file"
+}

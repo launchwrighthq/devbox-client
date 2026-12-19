@@ -484,7 +484,7 @@ assert_fail "and no ssh to the host was attempted" grep -q 'devbox-gate@' "$SSH_
 printf 'DEVBOX_TARGETS=fixture\nDEVBOX_TARGET_FIXTURE=devbox-doctor-fixture\n%s\n' "$PINS" >"$CO/.devbox.env"
 doctor
 assert_ok "a missing gate password is failed by name" \
-  contains "FAIL $CO/.devbox.env lists deployed targets and sets no DEVBOX_GATE_PASSWORD" "$out"
+  contains "FAIL $CO/.devbox.env lists fixture, which sets no DEVBOX_TARGET_FIXTURE_PASSWORD, and the file sets no DEVBOX_GATE_PASSWORD" "$out"
 assert_ok "and the targets are skipped rather than tried without one" \
   has_line_matching '^  skip deployed targets \(no .devbox.env that parses\)' "$out"
 assert_fail "and no ssh to the host was attempted" grep -q 'devbox-gate@' "$SSH_LOG"
@@ -645,33 +645,29 @@ assert_ok "and its remote checks are skipped with its name" \
 assert_eq "" "$(strays "$out")" "and every line is still ok, FAIL or skip"
 cp "$TMP/env.keep" "$CO/.devbox.env"
 
-# ── a rented Hetzner target ──────────────────────────────────────────────────
+# ── a rented Hetzner VM, an ordinary target ──────────────────────────────────
 #
-# Doctor names the token by its length, never its value, and reports the
-# worktree's server from its record, never the server's gate password.
-printf 'DEVBOX_RENT=hetzner\nHCLOUD_TOKEN=fixtureDoctorToken42\n' >"$CO/.devbox.env"
-mkdir -p "$CO/.git/devbox-hetzner"
-printf '{"name":"devbox-hz-x","id":701,"ip":"203.0.113.1","deleted":false}\n' >"$CO/.git/devbox-hetzner/server.json"
-printf 'rental-password-not-for-doctor' >"$CO/.git/devbox-hetzner/gate-password"
+# `devbox rent up hetzner` writes the VM into DEVBOX_TARGETS with a password of
+# its own, so a file of rented VMs alone sets no DEVBOX_GATE_PASSWORD. Doctor
+# checks the VM as it checks any target, names the token by its length and the
+# VM's password by its key, and prints neither value.
+printf '%s\n' 'DEVBOX_TARGETS=hz1' 'DEVBOX_TARGET_HZ1=devbox-doctor-fixture' \
+  "DEVBOX_TARGET_HZ1_HOSTKEY=$GATE_STUB_PIN" 'DEVBOX_TARGET_HZ1_PASSWORD=rental-password-not-for-doctor' \
+  'HCLOUD_TOKEN=fixtureDoctorToken42' >"$CO/.devbox.env"
 doctor
-assert_ok "DEVBOX_RENT=hetzner is reported with the token's length" \
-  contains "ok   DEVBOX_RENT names hetzner: verify rents it when no deployed target can take the gate (HCLOUD_TOKEN is set, 20 characters)" "$out"
-assert_ok "and the worktree's server from its record" \
-  contains "this worktree rents Hetzner server 701 at 203.0.113.1" "$out"
+assert_eq "0" "$rc" "a rented VM with its own password and no fleet password passes"
+assert_ok "it is checked as a target" contains "target hz1 (devbox-doctor-fixture)" "$out"
+assert_ok "with its own password named by its key" \
+  contains "ok   hz1 has a gate password of its own in DEVBOX_TARGET_HZ1_PASSWORD" "$out"
+assert_ok "and the token by its length, beside the command that rents" \
+  contains "ok   HCLOUD_TOKEN is set (20 characters): 'devbox rent up hetzner' rents VMs for this project" "$out"
+assert_fail "no line says DEVBOX_GATE_PASSWORD is set" contains "DEVBOX_GATE_PASSWORD is set" "$out"
 assert_fail "the token never appears" contains "fixtureDoctorToken42" "$out"
-assert_fail "and neither does the server's password" contains "rental-password-not-for-doctor" "$out"
+assert_fail "and neither does the VM's password" contains "rental-password-not-for-doctor" "$out"
 assert_eq "" "$(strays "$out")" "and every line is still ok, FAIL or skip"
-printf '{"name":"devbox-hz-x","id":701,"deleted":true}\n' >"$CO/.git/devbox-hetzner/server.json"
-doctor
-assert_ok "a record marked deleted says so" contains "ok   this worktree's last Hetzner server is deleted" "$out"
-assert_eq "0" "$rc" "and passes"
-printf '{"name":"devbox-hz-x","id":7' >"$CO/.git/devbox-hetzner/server.json"
-doctor
-assert_eq "1" "$rc" "a record that does not parse fails the run"
-assert_ok "and is named, never read as deleted" \
-  contains "FAIL the Hetzner record $CO/.git/devbox-hetzner/server.json does not parse; run devbox hetzner status" "$out"
-assert_fail "it never prints the deleted line" contains "last Hetzner server is deleted" "$out"
-rm -rf "$CO/.git/devbox-hetzner"
+FAKE_OPEN_RC=255 FAKE_OPEN_ERR='devbox-gate@devbox-doctor-fixture: Permission denied (password).' doctor
+assert_ok "a refused VM password names the VM's own key as the fix" \
+  contains "fix: set the current DEVBOX_TARGET_HZ1_PASSWORD in $CO/.devbox.env" "$out"
 cp "$TMP/env.keep" "$CO/.devbox.env"
 
 # ── no checkout at all ───────────────────────────────────────────────────────

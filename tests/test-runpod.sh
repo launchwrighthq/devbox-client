@@ -49,7 +49,7 @@ assert_fail 'cleanup rejects malformed laptop identifiers' runpod_owner_name dev
 # names them again.
 use_test_rental() {
   # shellcheck disable=SC2034  # read by the core's rented_down and the adapter
-  RENTED_P=runpod RENTED_WHO="devbox runpod" RENTED_WHAT="RunPod pod" RENTED_POLL=0 RENTED_DELETED_ALIAS=terminated RENTED_DIR="$TMP/state" RENTED_RECORD="$TMP/state/pod.json" RP_STATE="$TMP/state"
+  RENTED_P=runpod RENTED_WHO="devbox runpod" RENTED_WHAT="RunPod pod" RENTED_POLL=0 RENTED_DELETED_ALIAS=terminated RENTED_DIR="$TMP/state" RENTED_RECORD="$TMP/state/pod.json" RP_STATE="$TMP/state" RENTED_STATE="$TMP/state"
 }
 use_test_rental
 mkdir -p "$RP_STATE"
@@ -203,7 +203,8 @@ cp "$REPO/client/bin/devbox" "$TMP/client/client/bin/"
 cp "$REPO/client/libexec/devbox-verify" "$REPO/client/libexec/devbox-run" "$REPO/client/libexec/devbox-config" \
   "$REPO/client/libexec/devbox-transport" "$REPO/client/libexec/devbox-targets" "$REPO/client/libexec/devbox-askpass" "$REPO/client/libexec/devbox-sync" \
   "$REPO/client/libexec/devbox-steps-file" "$REPO/client/libexec/devbox-plan" "$REPO/client/libexec/devbox-record" "$REPO/client/libexec/devbox-cancel" \
-  "$REPO/client/libexec/devbox-services" "$REPO/client/libexec/devbox-map" \
+  "$REPO/client/libexec/devbox-services" "$REPO/client/libexec/devbox-map" "$REPO/client/libexec/devbox-rented" \
+  "$REPO/client/libexec/devbox-env-write" \
   "$TMP/client/client/libexec/"
 cp "$REPO/lib/devbox-lib.sh" "$TMP/client/lib/"
 # The plan keys every step by the client version, and the step runner crosses
@@ -211,7 +212,7 @@ cp "$REPO/lib/devbox-lib.sh" "$TMP/client/lib/"
 cp "$REPO/VERSION" "$TMP/client/"
 cp -R "$REPO/client/share" "$TMP/client/client/"
 cat > "$TMP/client/client/libexec/devbox-runpod" <<'BACKEND'
-printf 'target=%s action=%s mode=%s\n' "${FORCE_TARGET:-rent}" "$RUNPOD_ACTION" "$RUN_MODE"
+printf 'target=%s mode=%s\n' "${FORCE_TARGET:-pod}" "$RUN_MODE"
 if [ "$RUN_MODE" = 1 ]; then eval "$RUN_SCRIPT"; else exit 17; fi
 BACKEND
 git -C "$TMP/checkout" init -q
@@ -233,14 +234,14 @@ CONFIG
 rc=0
 out=$(cd "$TMP/checkout" && bash "$TMP/client/client/bin/devbox" verify --target runpod 2>/dev/null) || rc=$?
 assert_eq 17 "$rc" '--target runpod wins over the deployed targets'
-assert_eq 'target=runpod action= mode=0' "$out" 'verify reaches the provider'
+assert_eq 'target=runpod mode=0' "$out" 'verify reaches the provider'
 assert_fail 'verify never ran the local gate' test -e "$TMP/checkout/LOCAL_GATE_RAN"
 # The dollar and semicolon are test data, expanded only by the test's expected printf.
 # shellcheck disable=SC2016
 out=$(cd "$TMP/checkout" && bash "$TMP/client/client/bin/devbox" run --target runpod -- printf '<%s>' 'two words' '$HOME; false' 2>/dev/null)
 # The expected output keeps the command's literal dollar sign.
 # shellcheck disable=SC2016
-assert_eq 'target=runpod action= mode=1
+assert_eq 'target=runpod mode=1
 <two words><$HOME; false>' "$out" 'run --target runpod preserves command arguments through the same dispatch'
 rc=0
 err=$(cd "$TMP/checkout" && bash "$TMP/client/client/bin/devbox" verify --runpod 2>&1) || rc=$?
@@ -248,28 +249,29 @@ assert_eq 2 "$rc" '--runpod is refused'
 assert_ok 'and the refusal names --target runpod' test "${err#*devbox verify --target runpod}" != "$err"
 rc=0
 err=$(cd "$TMP/checkout" && bash "$TMP/client/client/bin/devbox" verify --target hetzner 2>&1) || rc=$?
-assert_eq 2 "$rc" '--target hetzner with no HCLOUD_TOKEN is refused'
+assert_eq 2 "$rc" '--target hetzner is refused'
 assert_fail '--target hetzner never ran the local gate' test -e "$TMP/checkout/LOCAL_GATE_RAN"
 rc=0
 err=$(cd "$TMP/checkout" && bash "$TMP/client/client/bin/devbox" verify --target nowhere 2>&1) || rc=$?
 assert_eq 2 "$rc" 'a --target that .devbox.env does not list is refused'
 assert_ok 'and the refusal names the listed targets' test "${err#*Its DEVBOX_TARGETS are: fixture}" != "$err"
-# Rule 4 of target selection: with no deployed target, DEVBOX_RENT rents.
+# A gate never rents: a file that still asks for it with DEVBOX_RENT is
+# refused, and the refusal names the command that rents.
 printf 'DEVBOX_RENT=runpod\nRUNPOD_KEY=fixture-from-config\n' > "$TMP/checkout/.devbox.env"
 rc=0
-out=$(cd "$TMP/checkout" && bash "$TMP/client/client/bin/devbox" verify 2>/dev/null) || rc=$?
-assert_eq 17 "$rc" 'DEVBOX_RENT=runpod selects the rental without a separate enable flag'
-assert_eq '==> devbox: renting runpod: no deployed target can take this gate
-target=rent action= mode=0' "$out" 'the rental is named, then reached through the generic provider'
+err=$(cd "$TMP/checkout" && bash "$TMP/client/client/bin/devbox" verify 2>&1) || rc=$?
+assert_eq 2 "$rc" 'DEVBOX_RENT is refused'
+assert_ok 'and the refusal names devbox rent up' test "${err#*devbox rent up <provider>}" != "$err"
+assert_fail 'and no gate ran' test -e "$TMP/checkout/LOCAL_GATE_RAN"
 printf 'DEVBOX_BACKEND=runpod\nRUNPOD_KEY=fixture\n' > "$TMP/checkout/.devbox.env"
 rc=0
 err=$(cd "$TMP/checkout" && bash "$TMP/client/client/bin/devbox" verify 2>&1) || rc=$?
 assert_eq 2 "$rc" 'an older DEVBOX_BACKEND fails instead of running locally'
-assert_ok 'and the refusal names DEVBOX_RENT' test "${err#*DEVBOX_RENT=runpod}" != "$err"
+assert_ok 'and the refusal names devbox rent up runpod' test "${err#*devbox rent up runpod}" != "$err"
 assert_fail 'an older config never ran the local gate' test -e "$TMP/checkout/LOCAL_GATE_RAN"
-printf 'DEVBOX_RENT=runpod\n' > "$TMP/checkout/.devbox.env"
+: > "$TMP/checkout/.devbox.env"
 rc=0
-err=$(cd "$TMP/checkout" && RUNPOD_KEY=exported-but-not-configured bash "$TMP/client/client/bin/devbox" verify 2>&1) || rc=$?
+err=$(cd "$TMP/checkout" && RUNPOD_KEY=exported-but-not-configured bash "$TMP/client/client/bin/devbox" verify --target runpod 2>&1) || rc=$?
 assert_eq 2 "$rc" 'an exported key cannot replace RUNPOD_KEY in the developer config'
 assert_ok 'missing-key error names the config key' test "${err#*RUNPOD_KEY is missing}" != "$err"
 assert_fail 'the exported secret is absent from the error' test "${err#*exported-but-not-configured}" != "$err"
@@ -281,26 +283,26 @@ assert_fail 'missing config never ran the local gate' test -e "$TMP/checkout/LOC
 
 # Use the real provider for config failures; the fake curl records any accidental API call.
 cp "$REPO/client/libexec/devbox-runpod" "$REPO/client/libexec/devbox-rented" "$REPO/client/libexec/devbox-provider-runpod" \
-  "$TMP/client/client/libexec/"
+  "$REPO/client/libexec/devbox-rent" "$REPO/client/libexec/devbox-env-write" "$TMP/client/client/libexec/"
 mkdir -p "$TMP/client/server/bin"
 cp "$REPO/server/bin/devbox-runpod-runtime" "$REPO/server/bin/devbox-rented-idle" "$TMP/client/server/bin/"
 for bad in DEVBOX_RUNPOD_IDLE_SECONDS=0 DEVBOX_RUNPOD_CPUS=3 DEVBOX_RUNPOD_SECONDS=7200; do
-  printf 'DEVBOX_RENT=runpod\nRUNPOD_KEY=fixture\n%s\n' "$bad" > "$TMP/checkout/.devbox.env"
+  printf 'RUNPOD_KEY=fixture\n%s\n' "$bad" > "$TMP/checkout/.devbox.env"
   rm -f "$RP_HTTP_ARGS"
   rc=0
-  (cd "$TMP/checkout" && PATH="$TMP/bin:$PATH" bash "$TMP/client/client/bin/devbox" verify) >/dev/null 2>&1 || rc=$?
+  (cd "$TMP/checkout" && PATH="$TMP/bin:$PATH" bash "$TMP/client/client/bin/devbox" runpod up) >/dev/null 2>&1 || rc=$?
   assert_eq 2 "$rc" "invalid $bad fails before allocation"
   assert_fail 'invalid configuration reaches no API call' test -e "$RP_HTTP_ARGS"
 done
 
 # Release 4.0 refuses DEVBOX_NEEDS_POSTGRES on the rented path too, before a
 # pod is rented: a pod has no pool, and the key no longer declares a database.
-printf 'DEVBOX_RENT=runpod\nRUNPOD_KEY=fixture\n' > "$TMP/checkout/.devbox.env"
+printf 'RUNPOD_KEY=fixture\n' > "$TMP/checkout/.devbox.env"
 cp "$TMP/checkout/.devbox/config.env" "$TMP/config.keep"
 printf 'DEVBOX_NEEDS_POSTGRES=1\n' >> "$TMP/checkout/.devbox/config.env"
 rm -f "$RP_HTTP_ARGS"
 rc=0
-err=$(cd "$TMP/checkout" && PATH="$TMP/bin:$PATH" bash "$TMP/client/client/bin/devbox" verify 2>&1) || rc=$?
+err=$(cd "$TMP/checkout" && PATH="$TMP/bin:$PATH" bash "$TMP/client/client/bin/devbox" runpod up 2>&1) || rc=$?
 assert_eq 2 "$rc" 'DEVBOX_NEEDS_POSTGRES=1 is refused before allocation'
 assert_ok 'and names its replacement' test "${err#*Write DEVBOX_SERVICES=postgres}" != "$err"
 assert_fail 'and reaches no API call' test -e "$RP_HTTP_ARGS"
@@ -519,9 +521,12 @@ done
 path="${url#https://api.runpod.io/v2}"
 printf '%s %s\n' "$method" "${path%%\?*}" >>"$API/calls"
 answer() { printf '%s' "$1" >"$out"; }
+# $API/exited-<id> plays a pod whose container stopped.
 pod() {  # $1 the id
-  jq -nc --arg id "$1" --arg name "$(cat "$API/name-$1")" --arg flavor "$(cat "$API/flavor-$1")" \
-    '{id: $id, name: $name, status: "RUNNING", cost: 0.5, cpu: {id: $flavor, vcpuCount: 16},
+  local status=RUNNING
+  [ ! -e "$API/exited-$1" ] || status=EXITED
+  jq -nc --arg id "$1" --arg name "$(cat "$API/name-$1")" --arg flavor "$(cat "$API/flavor-$1")" --arg status "$status" \
+    '{id: $id, name: $name, status: $status, cost: 0.5, cpu: {id: $flavor, vcpuCount: 16},
       ssh: {direct: {host: "198.51.100.7", port: 22007}}}'
 }
 code=200
@@ -585,9 +590,11 @@ mkdir -p "$CO/.devbox"
 git -C "$CO" init -q >/dev/null 2>&1
 printf 'DEVBOX_PROJECT=runpod-fixture\nDEVBOX_WANT_TOKENS=4\nDEVBOX_MIN_TOKENS=2\nDEVBOX_SETUP=:\n' >"$CO/.devbox/config.env"
 printf 'verify -- touch LOCAL_GATE_RAN\n' >"$CO/.devbox/steps"
-FLOW_STATE="$CO/.git/devbox-runpod"
+CO="$(git -C "$CO" rev-parse --show-toplevel)"
+# The pod's folder: runpod-<lane-1 slug> in the project's rental state folder.
+FLOW_STATE="$CO/.devbox/rented/runpod-$(bash -c 'source "$1"; devbox_slug "$(devbox_machine_label)" "$(devbox_machine_id)" runpod-fixture "$2"' _ "$REPO/lib/devbox-lib.sh" "$CO")"
 write_env() { printf '%s\n' "$@" >"$CO/.devbox.env"; }
-reset_api() { rm -rf "$API" "$FLOW_STATE"; mkdir -p "$API"; : >"$ARGV_LOG"; }
+reset_api() { rm -rf "$API" "$CO/.devbox/rented"; mkdir -p "$API"; : >"$ARGV_LOG"; }
 devbox() {
   rc=0
   out="$(cd "$CO" && env PATH="$TMP/flowbin:$PATH" HOME="$TMP/fakehome" XDG_RUNTIME_DIR="$TMP/run" \
@@ -677,8 +684,7 @@ assert_eq 0 "$rc" 'devbox runpod down deletes the pod'
 assert_eq 'GET /pods/pod2
 DELETE /pods/pod2
 GET /pods/pod2' "$(api_calls)" 'between an ownership read and a not-found read'
-assert_eq 'true true' "$(jq -r '"\(.deleted) \(.terminated)"' "$FLOW_STATE/pod.json")" 'and records the deletion in both fields'
-assert_fail 'and removes the root key of the pod' test -e "$FLOW_STATE/key"
+assert_fail 'and removes the pod folder, its record and root key with it' test -e "$FLOW_STATE"
 
 # A flavor RunPod cannot place passes to the next.
 reset_api
@@ -767,10 +773,11 @@ cp "$TMP/flow-config.keep" "$CO/.devbox/config.env"
 # copy of the reuse in devbox-runpod drifted: it read the runtime's 75, a pod
 # deleting itself after its idle time, as a failed check, and a gate that
 # reused the pod in that window failed.
-assert_ok 'devbox-runpod reuses a pod through the core' grep -q 'rented_ready runpod' "$REPO/client/libexec/devbox-runpod"
+assert_ok 'devbox-runpod reuses a pod through the core' grep -q 'rented_reuse' "$REPO/client/libexec/devbox-runpod"
+assert_fail 'and never creates one: only devbox rent up runpod does' grep -q 'rented_up\|rented_ready' "$REPO/client/libexec/devbox-runpod"
 # The quoted text is the source line to find.
 # shellcheck disable=SC2016
-assert_ok 'and hands status and down to it' grep -q 'rented_action runpod "$RUNPOD_ACTION"' "$REPO/client/libexec/devbox-runpod"
+assert_ok 'and hands up, status and down to devbox rent' grep -q '/devbox-rent" "${1:-status}" runpod' "$REPO/client/libexec/devbox-runpod"
 assert_fail 'and deletes no pod by itself' grep -q 'rented_down\|runpod_delete' "$REPO/client/libexec/devbox-runpod"
 
 # A reused pod whose runtime answers 75 is waited out and replaced.
@@ -780,7 +787,7 @@ touch "$API/deleting-pod1"
 : >"$API/calls"
 devbox runpod up
 assert_eq 0 "$rc" 'a reused pod that is deleting itself after its idle time does not fail the run'
-assert_ok 'the run says so' contains '==> RunPod pod pod1 is deleting itself after its idle time; creating another' "$out"
+assert_ok 'the run says so' contains '==> RunPod pod pod1 is deleting itself after its idle time' "$out"
 assert_eq 'GET /pods/pod1
 GET /pods/pod1
 GET /pods/pod1
@@ -792,22 +799,21 @@ GET /pods/pod2' "$(api_calls)" 'the pod is read gone before one create of the ne
 assert_eq pod2 "$(jq -r .id "$FLOW_STATE/pod.json")" 'and the new pod is recorded'
 assert_ok 'and announced ready' contains '==> RunPod pod pod2: ready' "$out"
 
-# devbox runpod status: the pod's state and ssh endpoint, then the record.
+# devbox runpod status: devbox rent status of the RunPod rentals, the pod's
+# state and ssh endpoint from one list call.
+: >"$API/calls"
 devbox runpod status
 assert_eq 0 "$rc" 'devbox runpod status answers'
-assert_eq '==> RunPod pod pod2 is running at 198.51.100.7 22007' "$(head -n 1 <<<"$out")" 'with the state and the endpoint of the pod'
-assert_eq pod2 "$(sed 1d <<<"$out" | jq -r .id)" 'then the record'
+assert_ok 'with the folder, the state and the endpoint of the pod' \
+  test -n "$(grep -E "^${FLOW_STATE##*/} +runpod +running +198\.51\.100\.7:22007 " <<<"$out")"
+assert_eq 'GET /pods' "$(api_calls)" 'from one list call'
 touch "$API/deleted-pod2"
 devbox runpod status
 assert_eq 0 "$rc" 'devbox runpod status of a pod gone by itself answers'
-assert_ok 'and records the not-found read as the deletion' contains '==> RunPod pod deleted: pod2' "$out"
-assert_eq 'true true' "$(jq -r '"\(.deleted) \(.terminated)"' "$FLOW_STATE/pod.json")" 'in both fields'
+assert_ok 'and says it is gone' test -n "$(grep -E "^${FLOW_STATE##*/} +runpod +gone " <<<"$out")"
+assert_fail 'and removes its folder' test -e "$FLOW_STATE"
 devbox runpod status
-assert_eq 0 "$rc" 'devbox runpod status of a deleted pod answers'
-assert_eq true "$(jq -r .deleted <<<"$out")" 'with the record alone'
-rm -rf "$FLOW_STATE"
-devbox runpod status
-assert_eq 'devbox runpod: no rental' "$out" 'devbox runpod status with no record says so'
+assert_eq 'devbox rent: no rental' "$out" 'devbox runpod status with no rental says so'
 
 # A pod this run created that never answers as this rental is deleted by the
 # run's EXIT trap, through the core's cleanup.
@@ -822,5 +828,75 @@ GET /pods/pod1' "$(api_calls | tail -n 2)" 'and its deletion confirmed by a not-
 assert_eq 'true true' "$(jq -r '"\(.deleted) \(.terminated)"' "$FLOW_STATE/pod.json")" 'and recorded in both fields'
 assert_fail 'and the root key of the pod is gone' test -e "$FLOW_STATE/key"
 rm -f "$API/bad-identity"
+
+# ── a gate never rents; this checkout's ready pod is rule 4 ─────────────────
+#
+# Only `devbox rent up runpod` makes a pod. A gate that names the pod with none
+# exits 2 and names that command, a gate with no target and no pod runs here,
+# and a gate with a ready pod and no target runs on it. No gate sends a create.
+# --full keeps a step from carrying, so each gate asks for a target.
+reset_api
+devbox verify --full --target runpod
+assert_eq 2 "$rc" '--target runpod with no pod exits 2'
+assert_ok 'and the refusal names devbox rent up runpod' contains "run 'devbox rent up runpod' to make one" "$out"
+assert_eq '' "$(api_calls)" 'and no API call was made, so no pod was created'
+devbox verify --full
+assert_eq 0 "$rc" 'a gate with no target and no pod passes'
+assert_ok 'on this laptop' test -e "$CO/LOCAL_GATE_RAN"
+assert_eq '' "$(api_calls)" 'and makes no API call'
+rm -f "$CO/LOCAL_GATE_RAN"
+devbox rent up runpod
+assert_eq 0 "$rc" 'devbox rent up runpod makes the pod'
+: >"$API/calls"
+devbox verify --full
+assert_ok 'a gate with a ready pod and no target runs on the pod (rule 4)' \
+  contains "==> devbox: running on this checkout's RunPod pod: no target can take this gate" "$out"
+assert_fail 'and sends no create' grep -q '^POST' "$API/calls"
+assert_fail 'and never runs here' test -e "$CO/LOCAL_GATE_RAN"
+# A pod that stopped still bills, so its record stays; the gate reads it once
+# and goes on as for a checkout with no pod.
+id="$(jq -r .id "$FLOW_STATE/pod.json")"
+touch "$API/exited-$id"
+: >"$API/calls"
+devbox verify --full
+assert_eq 0 "$rc" 'a gate whose pod stopped passes'
+assert_ok 'on this laptop' test -e "$CO/LOCAL_GATE_RAN"
+assert_ok 'with one line that names the stopped pod and the repair' \
+  contains "RunPod pod $id has stopped, so this gate goes on as for a checkout with no pod; 'devbox rent up runpod' replaces it" "$out"
+assert_ok 'and the record stays' test -f "$FLOW_STATE/pod.json"
+assert_eq "GET /pods/$id" "$(api_calls)" 'after one provider read'
+rm -f "$CO/LOCAL_GATE_RAN" "$API/exited-$id"
+# A pod that deleted itself when idle: its record still names it. One GET reads
+# it gone, the record goes, and the gate runs as for a checkout with no pod.
+touch "$API/deleted-$id"
+: >"$API/calls"
+devbox verify --full
+assert_eq 0 "$rc" 'a gate whose pod deleted itself passes'
+assert_ok 'on this laptop' test -e "$CO/LOCAL_GATE_RAN"
+assert_ok 'with one line that names the gone pod' \
+  contains "this checkout's RunPod pod $id is gone, so its record was removed and this gate goes on as for a checkout with no pod" "$out"
+assert_fail 'and the pod folder is removed' test -e "$FLOW_STATE"
+assert_fail 'and no create is sent' grep -q '^POST' "$API/calls"
+rm -f "$CO/LOCAL_GATE_RAN"
+devbox verify --full
+assert_eq 0 "$rc" 'the next gate runs here with no API call'
+assert_eq '' "$(api_calls | grep -v '^GET /pods/'"$id"'$')" 'beyond the reads above'
+rm -f "$CO/LOCAL_GATE_RAN"
+# A gate forced to the pod is never moved: a gone pod exits 2 and names the
+# command that rents one.
+devbox rent up runpod
+assert_eq 0 "$rc" 'devbox rent up runpod makes a new pod'
+id="$(jq -r .id "$FLOW_STATE/pod.json")"
+touch "$API/deleted-$id"
+devbox verify --full --target runpod
+assert_eq 2 "$rc" '--target runpod with a gone pod exits 2'
+assert_ok 'and names devbox rent up runpod' contains "run 'devbox rent up runpod'" "$out"
+assert_fail 'and never runs here' test -e "$CO/LOCAL_GATE_RAN"
+devbox rent down runpod
+assert_eq 0 "$rc" 'devbox rent down runpod deletes it'
+: >"$API/calls"
+devbox verify --full --target runpod
+assert_eq 2 "$rc" 'once the pod is deleted, --target runpod exits 2 again'
+assert_fail 'and sends no create' grep -q '^POST' "$API/calls"
 
 printf '%d %d\n' "$TESTS_RUN" "$TESTS_FAILED"

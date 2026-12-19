@@ -238,7 +238,7 @@ rm -f "$RUNS"
 CLIENT="$TMP/client"
 mkdir -p "$CLIENT/client/libexec" "$CLIENT/lib"
 for f in devbox-verify devbox-run devbox-config devbox-transport devbox-targets devbox-askpass devbox-sync \
-  devbox-steps-file devbox-plan devbox-record devbox-cancel devbox-map; do
+  devbox-steps-file devbox-plan devbox-record devbox-cancel devbox-map devbox-rented devbox-env-write; do
   cp "$REPO/client/libexec/$f" "$CLIENT/client/libexec/"
 done
 cp "$REPO/lib/devbox-lib.sh" "$CLIENT/lib/"
@@ -250,14 +250,16 @@ cat >"$CLIENT/client/libexec/devbox-runpod" <<'BACKEND'
 for f in "$XDG_RUNTIME_DIR"/devbox/runs/*; do [ -e "$f" ] && cp "$f" "$SNAP/runpod"; done
 exit 0
 BACKEND
-printf 'DEVBOX_RENT=runpod\nRUNPOD_KEY=fixture-key\n' >"$CO/.devbox.env"
+printf 'RUNPOD_KEY=fixture-key\n' >"$CO/.devbox.env"
 run_client "$CLIENT/client/libexec/devbox-verify" --target runpod
 assert_eq "0" "$rc" "devbox verify --target runpod reaches the provider"
 assert_eq "rent runpod - $top_main" "$(phase_of runpod)" "a forced RunPod run is in its rent phase when the provider starts"
 assert_eq "" "$(ls -A "$RUNS" 2>/dev/null)" "and the EXIT trap removes its file"
-# devbox runpod status manages the rental and runs no gate: no run file.
+# `devbox runpod status` is `devbox rent status runpod` now, and verify reads
+# no rental action: the old argument is refused and leaves no run file.
 run_client "$CLIENT/client/libexec/devbox-verify" --runpod-action status
-assert_fail "devbox runpod status keeps no run file" test -e "$SNAP/runpod"
+assert_eq "2" "$rc" "verify refuses the rental action an older dispatch sent"
+assert_fail "and keeps no run file" test -e "$SNAP/runpod"
 
 # ═══ R24: devbox status shows the runs, removes stale files, joins one clock ═
 printf 'DEVBOX_TARGETS=lan1\nDEVBOX_TARGET_LAN1=lan1.invalid\nDEVBOX_TARGET_LAN1_HOSTKEY=%s\nDEVBOX_GATE_PASSWORD=fixture-gate-password\n' \

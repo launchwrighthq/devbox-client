@@ -193,7 +193,7 @@ assert_ok "the local gate ran" local_ran
 write_env 'DEVBOX_MAX_QUEUE_WAIT=60'
 run_verify DEVBOX_STRICT=1
 assert_eq 64 "$rc" "strict, a .devbox.env that names no target: exit 64"
-assert_ok "the refusal names the two keys" contains "sets neither DEVBOX_TARGETS nor DEVBOX_RENT" "$out"
+assert_ok "the refusal names the key and the pod" contains "sets no DEVBOX_TARGETS, and this checkout has no RunPod pod" "$out"
 assert_fail "the gate did not run on this machine" local_ran
 run_verify
 assert_eq 0 "$rc" "without strict, a file that names no target runs the gate locally"
@@ -508,7 +508,10 @@ assert_ok "stderr has ::devbox-infra::oom" contains "::devbox-infra::oom" "$out"
 for tool in jq ssh-keygen flock; do
   assert_ok "$tool is installed for the RunPod refusal cases" command -v "$tool"
 done
-RP_LOCK_DIR="$CO/.git/devbox-runpod"
+# This checkout's pod folder in the project's rental state folder, named by
+# its lane-1 slug, as `devbox rent up runpod` makes it.
+RP_LOCK_DIR="$CO/.devbox/rented/runpod-$(bash -c 'source "$1"; devbox_slug "$(devbox_machine_label)" "$(devbox_machine_id)" "$2" "$3"' _ \
+  "$REPO/lib/devbox-lib.sh" "$(sed -n 's/^DEVBOX_PROJECT=//p' "$CO/.devbox/config.env")" "$(git -C "$CO" rev-parse --show-toplevel)")"
 write_env 'RUNPOD_KEY=fixture-file-key' 'DEVBOX_RUNPOD_IMAGE=fixture/image:1' 'DEVBOX_RUNPOD_CPUS=3'
 run_verify DEVBOX_STRICT=1 -- --target runpod
 assert_eq 66 "$rc" "strict, --target runpod with DEVBOX_RUNPOD_CPUS=3: exit 66"
@@ -518,14 +521,17 @@ assert_eq "" "$curl_log" "and no provider call was made"
 run_verify -- --target runpod
 assert_eq 2 "$rc" "without strict, the same refusal exits 2"
 
-# Rule 4 rents after the probe, so the probe's EXIT trap is swapped for the
-# strict map alone before devbox-runpod arms its own. The same refusal must
-# still read 66 on that path.
-write_env "${TARGET_B[@]}" 'DEVBOX_RENT=runpod' 'RUNPOD_KEY=fixture-file-key' \
+# Rule 4, this checkout's ready pod, applies after the probe, so the probe's
+# EXIT trap is swapped for the strict map alone before devbox-runpod arms its
+# own. The same refusal must still read 66 on that path. The pod record is one
+# `devbox rent up runpod` would leave; the gate makes no pod.
+mkdir -p "$RP_LOCK_DIR"
+printf '{"id":"fixture-pod","cpus":4}\n' >"$RP_LOCK_DIR/pod.json"
+write_env "${TARGET_B[@]}" 'RUNPOD_KEY=fixture-file-key' \
   'DEVBOX_RUNPOD_IMAGE=fixture/image:1' 'DEVBOX_RUNPOD_CPUS=3'
 run_verify DEVBOX_STRICT=1 FAKE_UNREACHABLE=hostb.invalid
-assert_eq 66 "$rc" "strict, a rented target refused after the probe: exit 66"
-assert_ok "the run went to the rented target" contains "renting runpod" "$out"
+assert_eq 66 "$rc" "strict, the checkout's pod refused after the probe: exit 66"
+assert_ok "the run went to the pod" contains "running on this checkout's RunPod pod" "$out"
 assert_eq "" "$curl_log" "and no provider call was made"
 run_verify FAKE_UNREACHABLE=hostb.invalid
 assert_eq 2 "$rc" "without strict, the same refusal exits 2"

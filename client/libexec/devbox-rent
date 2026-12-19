@@ -1,0 +1,600 @@
+#!/bin/bash
+# `devbox rent up|status|down`: the rentals of this project. A person or an
+# agent runs it; `devbox verify` never rents.
+#
+# A VM rental (hetzner, digitalocean) belongs to the project: its record lives
+# in .devbox/rented/<target>/ of the main checkout, and the VM is a target in
+# the project's .devbox.env, so every checkout of the project reaches it. A
+# RunPod pod is one checkout's workspace, in .devbox/rented/runpod-<slug>/.
+#
+# Exit: 0 done, 1 a failure (no VM became ready, an API call failed, a line
+# could not be written), 2 a refusal or a usage error, 3 a failed boot, 4 the
+# project's rental lock was held too long, 6 a pod refused for its services.
+set -euo pipefail
+# The shared library is the compatibility surface between the two halves, so it
+# is resolved rather than assumed: beside the checkout or package two levels up,
+# and /usr/local/lib/devbox on a provisioned server, where the server installer puts it.
+_here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+DEVBOX_LIB=""
+for _c in "$_here/../../lib/devbox-lib.sh" /usr/local/lib/devbox/devbox-lib.sh; do
+  [ -r "$_c" ] && { DEVBOX_LIB="$_c"; break; }
+done
+[ -n "$DEVBOX_LIB" ] || { echo "devbox rent: no devbox-lib.sh beside $_here or in /usr/local/lib/devbox" >&2; exit 1; }
+# shellcheck source=/dev/null
+source "$DEVBOX_LIB"
+# shellcheck source=client/libexec/devbox-config
+source "$_here/devbox-config"
+# shellcheck source=client/libexec/devbox-transport
+source "$_here/devbox-transport"
+# shellcheck source=client/libexec/devbox-targets
+source "$_here/devbox-targets"
+# shellcheck source=client/libexec/devbox-rented
+source "$_here/devbox-rented"
+# shellcheck disable=SC2034  # read by the guards in lib/devbox-lib.sh, a source shellcheck does not follow
+DEVBOX_GUARD_WHO="devbox rent"
+# Every file of a rental folder is this user's alone: the record, the locks,
+# the host key and the API answers were made at the default umask, 0644.
+umask 077
+
+usage() {
+  cat <<'EOF'
+usage: devbox rent up <provider> [--count N] [--into <checkout>]... [--hours H]
+       devbox rent status [<provider>]
+       devbox rent down [<target>... | runpod | --all]
+
+  <provider> is hetzner, digitalocean or runpod. up makes N VMs (1 to 20) and
+  writes each as a target into this project's .devbox.env and the .devbox.env
+  of each --into checkout; --hours H makes each VM delete itself after H hours
+  (1 to 999), busy or not. up runpod makes this checkout's pod, and takes no
+  --count above 1, no --into and no --hours. down runpod deletes this
+  checkout's pod; down --all deletes every rental of the project, and the
+  rentals an older client recorded in a worktree.
+EOF
+}
+die() { echo "devbox rent: $1" >&2; exit "${2:-2}"; }
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || die "$PWD is not inside a git checkout"
+cd "$ROOT"
+
+# The project's .devbox.env, read as data: the provider tokens and settings,
+# and the targets already listed. DEVBOX_ENV is empty when the project has none.
+DEVBOX_ENV=""
+rent_env_load() {
+  DEVBOX_ENV="$(devbox_env_find "$ROOT")" || DEVBOX_ENV=""
+  # shellcheck disable=SC2034  # read by devbox_env_load in devbox-config
+  DEVBOX_ENV_KEEP=()
+  [ -z "$DEVBOX_ENV" ] || devbox_env_load "$DEVBOX_ENV" || exit 2
+}
+
+# The .devbox.env a target line of checkout $1 goes into: the file its gates
+# read, or a new one beside the main checkout's git common dir.
+rent_env_file_of() {
+  local top="$1" common
+  devbox_env_find "$top" && return 0
+  common="$(git -C "$top" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
+  printf '%s/.devbox.env' "$(dirname "$common")"
+}
+
+# The DEVBOX_TARGETS of the .devbox.env $1, with commas, or nothing for no file.
+# A file the loader refuses is refused here, before any VM is made, because
+# its lines could not be written after the VM bills.
+rent_targets_of() {
+  [ -f "$1" ] || return 0
+  (
+    # shellcheck disable=SC2034  # read by devbox_env_load in devbox-config
+    DEVBOX_ENV_KEEP=()
+    devbox_env_load "$1" >/dev/null || exit 2
+    printf '%s' "${DEVBOX_TARGETS:-}"
+  )
+}
+
+# The rental state folder of the project of the .devbox.env $1.
+rent_state_of() { devbox_rented_state_dir "$(dirname "$1")"; }
+
+# Pick $2 free target names of provider $1, under the project's rental lock,
+# into RENT_TARGETS, and reserve each with its folder. A name is free when no
+# rental folder of this project or of an --into project holds it and no file of
+# RENT_FILES lists it: a target name of a deployed host in an --into file would
+# otherwise get a second set of lines. The folder is made by mkdir, which fails
+# when a run of another project made it first, under that project's own lock.
+RENT_TARGETS=()
+RENT_FILES=()
+rent_pick() {
+  local p="$1" count="$2" short listed="" file list n=1 state taken
+  local -a others=()
+  short="$("${p}_short")"
+  for file in "${RENT_FILES[@]}"; do
+    list="$(rent_targets_of "$file")" || return 2
+    listed+=",$list,"
+    state="$(rent_state_of "$file")" || continue
+    [ "$state" = "$RENTED_STATE" ] || others+=("$state")
+  done
+  while [ "${#RENT_TARGETS[@]}" -lt "$count" ]; do
+    [ "$n" -le 9999 ] || { echo "devbox rent: no free target name $short<n> is left" >&2; return 2; }
+    taken=0
+    [[ "$listed" != *",$short$n,"* ]] || taken=1
+    for state in ${others[@]+"${others[@]}"}; do
+      [ ! -e "$state/$short$n" ] || taken=1
+    done
+    if [ "$taken" = 0 ] && mkdir -m 0700 "$RENTED_STATE/$short$n" 2>/dev/null; then
+      RENT_TARGETS+=("$short$n")
+    elif [ "$taken" = 0 ] && [ ! -e "$RENTED_STATE/$short$n" ]; then
+      echo "devbox rent: cannot create the rental folder $RENTED_STATE/$short$n" >&2
+      return 1
+    fi
+    n=$((n + 1))
+  done
+}
+
+# One VM, in a background subshell: its lines carry its target name, and its
+# EXIT trap deletes the VM when it exists and never became ready. A background
+# job ignores SIGINT, so the parent passes an interrupt on as a TERM.
+rent_vm_child() {
+  RENTED_TARGET="$1"
+  exec > >(awk -v p="$1: " '{ print p $0; fflush() }') 2>&1
+  rented_bind "$RENTED_STATE/$1"
+  trap rent_vm_child_exit EXIT
+  trap 'exit 143' TERM
+  rented_vm_create
+}
+rent_vm_child_exit() {
+  local rc=$?
+  trap - EXIT TERM
+  devbox_gate_close
+  rented_cleanup || [ "$rc" -ne 0 ] || rc=1
+  exit "$rc"
+}
+
+# Write ready VM $1 as a target into every file of RENT_FILES, under the lock.
+# Each file it reaches is added to the record's envFiles, so down and status
+# find it. A file of another project gets a link in that project's state
+# folder first, kept in the record's links: that project's gate reads the
+# record through it, and removes the lines once the VM is gone. A file that
+# holds the name at another address, or whose project uses the name, is named
+# as not wired, and the other files are still written. The gate password
+# leaves the folder once every line is written: the .devbox.env lines are then the
+# one copy of it.
+rent_wire() {
+  local t="$1" dir ip pin file state link rc=0 wrc
+  dir="$RENTED_STATE/$t"
+  rented_bind "$dir"
+  ip="$(jq -r '.ip // empty' "$RENTED_RECORD")"
+  pin="$(jq -r '.hostKey // empty' "$RENTED_RECORD")"
+  for file in "${RENT_FILES[@]}"; do
+    link=""
+    state="$(rent_state_of "$file")" || state="$RENTED_STATE"
+    if [ "$state" != "$RENTED_STATE" ]; then
+      wrc=0
+      rented_link_write "$t" "$state" || wrc=$?
+      if [ "$wrc" -ne 0 ]; then
+        [ "$wrc" -ne 3 ] || echo "devbox rent: $t is not wired into $file: the project of that file already uses the name $t" >&2
+        [ "$wrc" -eq 3 ] || echo "devbox rent: $t is not wired into $file: its link in $state could not be written" >&2
+        rc=1; continue
+      fi
+      link="$state/$t"
+    fi
+    if ! devbox_env_set_target "$file" "$t" "$ip" "$pin" "$dir/gate-password"; then
+      echo "devbox rent: $t is ready, and is not wired into $file" >&2
+      [ -z "$link" ] || rm -rf -- "$link"
+      rc=1; continue
+    fi
+    # jq owns $file and $link.
+    # shellcheck disable=SC2016
+    rented_save_record --arg file "$file" --arg link "$link" \
+      '.envFiles = ((.envFiles // []) + [$file] | unique) | if $link == "" then . else .links = ((.links // []) + [$link] | unique) end' ||
+      { rc=1; continue; }
+    echo "==> $t written into $file"
+  done
+  [ "$rc" -eq 0 ] || {
+    echo "devbox rent: the gate password of $t stays in $dir/gate-password until its lines are written; run 'devbox rent down $t' to delete the VM" >&2
+    return 1; }
+  rm -f "$dir/gate-password" "$dir/known_hosts" "$dir/hostkey.pub"
+}
+
+RENT_PIDS=()
+# The exit code of each VM's subshell once the parent waited for it, by index.
+RENT_CODES=()
+# A TERM or an interrupt of the parent reaches each VM's subshell as a TERM,
+# and the parent waits until each one has deleted the VM it never saw ready. A
+# VM whose subshell already ended ready is wired as in a run that was not
+# stopped: settled as not ready, it once kept its gate password in its folder
+# and appeared in no .devbox.env.
+rent_stop_children() {
+  local code="$1" i t rc
+  trap - INT TERM
+  # A subshell that already ended has no process to signal.
+  for i in "${!RENT_PIDS[@]}"; do
+    [ -n "${RENT_CODES[$i]-}" ] || kill -TERM "${RENT_PIDS[$i]}" 2>/dev/null || :
+  done
+  for i in "${!RENT_PIDS[@]}"; do
+    [ -z "${RENT_CODES[$i]-}" ] || continue
+    rc=0
+    wait "${RENT_PIDS[$i]}" || rc=$?
+    RENT_CODES[i]="$rc"
+  done
+  for i in "${!RENT_TARGETS[@]}"; do
+    t="${RENT_TARGETS[$i]}"
+    if [ "${RENT_CODES[$i]-}" = 0 ]; then
+      rented_locked rent_wire "$t" || :  # rent_wire names each file it could not write
+    else
+      rent_settle "$t" "$code"
+    fi
+  done
+  exit "$code"
+}
+
+# The folder of VM $1, which did not become ready (exit $2). A folder with no
+# record sent no create, and a record marked deleted names a VM whose deletion
+# a not-found read confirmed. Any other record names a VM that may still bill,
+# so its folder stays for `devbox rent down`.
+rent_settle() {
+  local t="$1"
+  rented_bind "$RENTED_STATE/$t"
+  if [ ! -f "$RENTED_RECORD" ] || [ "$(jq -r '.deleted // false' "$RENTED_RECORD" 2>/dev/null)" = true ]; then
+    rented_locked rm -rf -- "${RENTED_STATE:?}/$t"
+    echo "devbox rent: $t did not become ready (exit $2), and no VM of it is left" >&2
+  else
+    echo "devbox rent: $t did not become ready (exit $2), and its VM is not confirmed deleted; run 'devbox rent down $t'" >&2
+  fi
+}
+
+rent_up_vm() {
+  local p="$1" count="$2" hours="$3" file t i rc ready=0 first="" same=1
+  shift 3
+  rented_setup "$p" || exit
+  rented_release || exit
+  # The wait bounds each ssh with `timeout`. Asked before the creation, so a
+  # laptop without it rents nothing.
+  devbox_need_timeout || exit 2
+  rented_state_use "$ROOT" || exit
+  RENTED_PROJECT="$(rented_project_word "$DEVBOX_PROJECT")"
+  RENTED_OWNER="$(rented_owner_hash)" || die "cannot read this laptop's machine id, whose hash marks its rentals" 1
+  [ -z "$hours" ] || RENTED_MAX_UNTIL=$(( $(date +%s) + hours * 3600 ))
+  file="$DEVBOX_ENV"
+  [ -n "$file" ] || file="$(rent_env_file_of "$ROOT")" || die "no .devbox.env path for $ROOT"
+  RENT_FILES=("$file")
+  for t in "$@"; do
+    case " ${RENT_FILES[*]} " in *" $t "*) ;; *) RENT_FILES+=("$t") ;; esac
+  done
+  # Before any VM bills: each file gets a gate password, so git must ignore it.
+  for file in "${RENT_FILES[@]}"; do
+    rc=0
+    devbox_env_ignored "$(dirname "$file")" || rc=$?
+    [ "$rc" -ne 3 ] || echo "devbox rent: $(dirname "$file") is not a git checkout" >&2
+    [ "$rc" -eq 0 ] || die "refusing to write $file; nothing was rented"
+  done
+  rc=0
+  rented_locked rent_pick "$p" "$count" || rc=$?
+  [ "$rc" -eq 0 ] || exit "$rc"
+  echo "==> renting ${#RENT_TARGETS[@]} $RENTED_WHAT$([ "${#RENT_TARGETS[@]}" -eq 1 ] || echo s) for ${DEVBOX_PROJECT}: ${RENT_TARGETS[*]}"
+  trap 'rent_stop_children 130' INT
+  trap 'rent_stop_children 143' TERM
+  for t in "${RENT_TARGETS[@]}"; do
+    rent_vm_child "$t" &
+    RENT_PIDS+=("$!")
+  done
+  for i in "${!RENT_TARGETS[@]}"; do
+    rc=0
+    wait "${RENT_PIDS[$i]}" || rc=$?
+    RENT_CODES[i]="$rc"
+  done
+  trap - INT TERM
+  rc=0
+  for i in "${!RENT_TARGETS[@]}"; do
+    t="${RENT_TARGETS[$i]}"
+    if [ "${RENT_CODES[$i]}" -eq 0 ]; then
+      ready=$((ready + 1))
+      rented_locked rent_wire "$t" || rc=1
+      continue
+    fi
+    [ -n "$first" ] || first="${RENT_CODES[$i]}"
+    [ "${RENT_CODES[$i]}" = "$first" ] || same=0
+    rent_settle "$t" "${RENT_CODES[$i]}"
+  done
+  echo "==> $ready of ${#RENT_TARGETS[@]} ready"
+  if [ "$ready" -eq 0 ]; then
+    [ "$same" = 1 ] && exit "$first"
+    exit 1
+  fi
+  exit "$rc"
+}
+
+rent_pod_exit() {
+  local rc=$?
+  trap - EXIT INT TERM
+  rented_cleanup || [ "$rc" -ne 0 ] || rc=1
+  exit "$rc"
+}
+
+# This checkout's pod: reuse the recorded one, replace it, or create one,
+# through the core, as `devbox runpod up` always did.
+rent_up_pod() {
+  local count="$1" hours="$2" into="$3" dir name rc=0
+  [ "$count" = 1 ] || die "a RunPod pod is this checkout's workspace and serves no other, so 'devbox rent up runpod' takes no --count above 1; nothing was rented"
+  [ "$into" = 0 ] || die "a RunPod pod is no target of .devbox.env, so 'devbox rent up runpod' takes no --into; nothing was rented"
+  [ -z "$hours" ] || die "a RunPod pod deletes itself when idle, and 'devbox rent up runpod' takes no --hours; nothing was rented"
+  rented_select runpod || exit
+  runpod_services_refusal || exit
+  rented_setup runpod || exit
+  runpod_shape_refusal || exit
+  for name in devbox-runpod-runtime devbox-rented-idle; do
+    [ -r "$_here/../../server/bin/$name" ] || die "the pod runtime file $name is missing; reinstall devbox"
+  done
+  rented_state_use "$ROOT" || exit
+  dir="$(rented_pod_dir "$ROOT" "$DEVBOX_PROJECT")" || die "no pod folder for $ROOT"
+  [ -d "$dir" ] || mkdir -m 0700 "$dir"
+  rented_bind "$dir"
+  exec 9>"$dir/run.lock"
+  flock -n 9 || die "another run owns this checkout's pod" 4
+  RENTED_CLEANUP=0
+  trap rent_pod_exit EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  rented_ready runpod || rc=$?
+  exit "$rc"
+}
+
+cmd_up() {
+  local p="" count=1 hours="" a
+  local -a into=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --count)
+        if ! [[ "${2:-}" =~ ^[1-9][0-9]?$ ]] || [ "$2" -gt 20 ]; then die "--count takes a whole number from 1 to 20"; fi
+        count="$2"; shift 2 ;;
+      --hours)
+        [[ "${2:-}" =~ ^[1-9][0-9]{0,2}$ ]] || die "--hours takes a whole number of hours from 1 to 999"
+        hours="$2"; shift 2 ;;
+      --into)
+        [ -n "${2:-}" ] || die "--into names a checkout of another project"
+        a="$(git -C "$2" rev-parse --show-toplevel 2>/dev/null)" || die "--into $2 is not a git checkout"
+        a="$(rent_env_file_of "$a")" || die "--into $2 gives no .devbox.env path"
+        into+=("$a"); shift 2 ;;
+      -*) usage >&2; die "unknown option '$1'" ;;
+      *) [ -z "$p" ] || { usage >&2; die "one provider per run, not '$p' and '$1'"; }
+         p="$1"; shift ;;
+    esac
+  done
+  case "$p" in
+    hetzner|digitalocean|runpod) ;;
+    "") usage >&2; die "name a provider: hetzner, digitalocean or runpod" ;;
+    *) die "no provider '$p': write hetzner, digitalocean or runpod" ;;
+  esac
+  devbox_config_load || exit 2
+  rent_env_load
+  if [ "$p" = runpod ]; then
+    rent_up_pod "$count" "$hours" "${#into[@]}"
+  fi
+  rent_up_vm "$p" "$count" "$hours" ${into[@]+"${into[@]}"}
+}
+
+# ── status and down ──────────────────────────────────────────────────────────
+
+# Each rental folder of the project and each record an older client kept in a
+# worktree's git dir, one line each: `<kind> <provider> <folder> <record>`,
+# kind `vm`, `pod`, `link` or `legacy`. A link folder names the VM of another
+# project that rented it with --into this one; its record is that project's,
+# or `-` once that record is gone.
+rent_records() {
+  local d name p common f
+  for d in "$RENTED_STATE"/*/; do
+    [ -d "$d" ] || continue
+    d="${d%/}"; name="${d##*/}"
+    if [ ! -f "$d/record.json" ] && [ -f "$d/link" ]; then
+      f="$(rented_record_dir "$name" "$RENTED_STATE")" && f="$f/record.json" || f=-
+      p=-
+      [ "$f" = - ] || p="$(jq -r '.provider // empty' "$f" 2>/dev/null || true)"
+      printf 'link %s %s %s\n' "${p:--}" "$d" "$f"
+      continue
+    fi
+    case "$name" in
+      runpod-*) printf 'pod runpod %s %s\n' "$d" "$d/pod.json" ;;
+      *)
+        # A missing or unreadable record names no provider: the line says `-`,
+        # and status and down name that record by its folder.
+        p="$(jq -r '.provider // empty' "$d/record.json" 2>/dev/null || true)"
+        printf 'vm %s %s %s\n' "${p:--}" "$d" "$d/record.json" ;;
+    esac
+  done
+  common="$(git rev-parse --path-format=absolute --git-common-dir)" || return 1
+  for d in "$common"/devbox-* "$common"/worktrees/*/devbox-*; do
+    [ -d "$d" ] || continue
+    p="${d##*/devbox-}"
+    case "$p" in hetzner|digitalocean) f="$d/server.json" ;; runpod) f="$d/pod.json" ;; *) continue ;; esac
+    if [ -f "$f" ]; then printf 'legacy %s %s %s\n' "$p" "$d" "$f"; fi
+  done
+  return 0
+}
+
+# Seconds as `<h>h<mm>m`.
+rent_age() {
+  local s="$1"
+  [[ "$s" =~ ^[0-9]+$ ]] || { printf -- '-'; return; }
+  printf '%dh%02dm' $((s / 3600)) $((s % 3600 / 60))
+}
+
+# Select provider $1 for a read or a delete: its adapter, its settings for the
+# waits and the words, and its token from the loaded .devbox.env.
+rent_provider_use() {
+  local p="$1"
+  devbox_rented_vm "$p" || [ "$p" = runpod ] || { echo "devbox rent: a record names the provider '$p', which this client does not know" >&2; return 2; }
+  rented_select "$p" || return
+  [ -n "$(rented_token "$p")" ] || { echo "devbox rent: ${DEVBOX_ENV:-.devbox.env} holds no token of $p" >&2; return 2; }
+  "${p}_settings" >/dev/null || return
+}
+
+# Point the core at one record line of rent_records.
+rent_bind_record() {
+  local kind="$1" dir="$3" record="$4"
+  RENTED_DIR="$dir"
+  RENTED_RECORD="$record"
+  RENTED_TARGET=""
+  [ "$kind" != vm ] || RENTED_TARGET="${dir##*/}"
+}
+
+cmd_status() {
+  local filter="${1-}" kind p dir record id state ip age rental now rc=0 shown=0
+  local -A lists=() listed=()
+  [ "$#" -le 1 ] || die "status takes one provider at most"
+  case "$filter" in ""|hetzner|digitalocean|runpod) ;; *) die "no provider '$filter': write hetzner, digitalocean or runpod" ;; esac
+  rent_env_load
+  rented_state_use "$ROOT" || exit
+  now="$(date +%s)"
+  while read -r kind p dir record; do
+    [ -z "$filter" ] || [ "$p" = "$filter" ] || continue
+    if [ "$shown" = 0 ]; then
+      printf '%-24s %-13s %-9s %-21s %s\n' TARGET PROVIDER STATE ADDRESS AGE
+      shown=1
+    fi
+    if [ "$kind" = link ]; then
+      rent_status_link "$dir" "$p" "$record" "$now" || rc=1
+      continue
+    fi
+    if [ ! -f "$record" ]; then
+      printf '%-24s %-13s %-9s %-21s %s\n' "${dir##*/}" "$p" creating - -
+      continue
+    fi
+    if ! jq -e 'type == "object"' "$record" >/dev/null 2>&1; then
+      echo "devbox rent: $record is no rental record this client can read" >&2
+      printf '%-24s %-13s %-9s %-21s %s\n' "${dir##*/}" "$p" unreadable - -
+      rc=1; continue
+    fi
+    age="$(rent_age $((now - $(jq -r '.createdAt // 0 | floor' "$record"))))"
+    if [ "$(jq -r '(.deleted // .terminated // false) | tostring' "$record")" = true ]; then
+      [ "$kind" = legacy ] && continue
+      # A deletion a not-found read confirmed: nothing bills, and its lines are gone.
+      if [ "$kind" = vm ]; then rented_forget_target "${dir##*/}" || rc=1; else rented_locked rm -rf -- "$dir"; fi
+      continue
+    fi
+    id="$(jq -r '.id // empty | tostring' "$record")"
+    state=unknown ip=-
+    if [ -z "$id" ]; then
+      state=creating
+    elif rent_provider_use "$p"; then
+      rent_bind_record "$kind" "$p" "$dir" "$record"
+      if [ -z "${listed[$p]-}" ]; then
+        listed[$p]=1
+        lists[$p]="$(RENTED_DIR="$RENTED_STATE" "${p}_list_rentals")" || { lists[$p]=""; rc=1; }
+      fi
+      rental=""
+      # A list this client cannot read finds nothing, and the GET below decides.
+      [ -z "${lists[$p]}" ] || rental="$("${p}_from_list" "${lists[$p]}" "$id" 2>/dev/null || true)"
+      # Missing from the one list call, perhaps on a page it did not read, so a
+      # GET decides: only a not-found read removes a VM's lines.
+      [ -n "$rental" ] || rental="$("${p}_get" "$id")" || { rental=""; rc=1; }
+      if [ "$rental" = null ] && ! rented_token_matches; then
+        # A token of another account reads every VM of this one as not found.
+        state="token changed"
+        echo "devbox rent: ${dir##*/}: the $p token in ${DEVBOX_ENV:-.devbox.env} is not the one that rented it, so its not-found answer proves nothing; its lines stay" >&2
+      elif [ "$rental" = null ]; then
+        state=gone
+        case "$kind" in
+          vm) echo "==> ${dir##*/}: $p reads its VM $id gone; removing its lines and its record"
+              rented_forget_target "${dir##*/}" || rc=1 ;;
+          pod) if rented_down >/dev/null; then rented_locked rm -rf -- "$dir" || rc=1; else rc=1; fi ;;
+        esac
+      elif [ -n "$rental" ]; then
+        state="$("${p}_state" "$rental")"
+        ip="$("${p}_endpoint" "$rental")"
+        ip="${ip// /:}"
+        [ -n "$ip" ] || ip=-
+      fi
+    else
+      rc=1
+    fi
+    printf '%-24s %-13s %-9s %-21s %s%s\n' "$([ "$kind" = legacy ] && echo legacy || echo "${dir##*/}")" "$p" "$state" "$ip" "$age" \
+      "$([ "$kind" = legacy ] && echo "  $dir")"
+  done < <(rent_records)
+  [ "$shown" = 1 ] || echo "devbox rent: no rental"
+  return "$rc"
+}
+
+# One status row of a link folder $1 of provider $2, whose record is $3, or `-`
+# once the renting project removed it: that link alone is left, and it goes
+# with no line change. $4 now.
+rent_status_link() {
+  local dir="$1" p="$2" record="$3" now="$4"
+  if [ "$record" = - ]; then
+    echo "==> ${dir##*/}: the project that linked it into this one no longer holds its record; removing the link"
+    rented_locked rm -rf -- "$dir"
+    return
+  fi
+  printf '%-24s %-13s %-9s %-21s %s  %s\n' "${dir##*/}" "$p" linked "$(jq -r '.ip // "-"' "$record")" \
+    "$(rent_age $((now - $(jq -r '.createdAt // 0 | floor' "$record"))))" "rented by ${record%/.devbox/rented/*}"
+}
+
+# Delete one rental of a rent_records line, with the confirming not-found read,
+# then its lines and its folder.
+rent_down_one() {
+  local kind="$1" p="$2" dir="$3" record="$4"
+  if [ ! -f "$record" ]; then
+    # No record: no create was sent, so the folder is all there is.
+    if [ "$kind" = vm ]; then rented_forget_target "${dir##*/}"; else rented_locked rm -rf -- "$dir"; fi
+    return
+  fi
+  rent_provider_use "$p" || return
+  rent_bind_record "$kind" "$p" "$dir" "$record"
+  rented_down || return
+  case "$kind" in
+    vm) rented_forget_target "${dir##*/}" ;;
+    *) rented_locked rm -rf -- "$dir" ;;
+  esac
+}
+
+cmd_down() {
+  local all=0 a kind p dir record rc=0 found
+  local -a want=()
+  for a in "$@"; do
+    case "$a" in
+      --all) all=1 ;;
+      -*) usage >&2; die "unknown option '$a'" ;;
+      *) want+=("$a") ;;
+    esac
+  done
+  [ "$all" = 1 ] || [ "${#want[@]}" -gt 0 ] || { usage >&2; die "name a target, runpod, or --all"; }
+  [ "$all" = 0 ] || [ "${#want[@]}" -eq 0 ] || die "--all names every rental, so it takes no target"
+  rent_env_load
+  rented_state_use "$ROOT" || exit
+  if [ "$all" = 1 ]; then
+    while read -r kind p dir record; do
+      if [ "$kind" = link ]; then
+        # The VM is the renting project's: its down removes this link.
+        [ "$record" != - ] || rented_locked rm -rf -- "$dir" || rc=1
+        continue
+      fi
+      rent_down_one "$kind" "$p" "$dir" "$record" || rc=1
+    done < <(rent_records)
+    exit "$rc"
+  fi
+  for a in "${want[@]}"; do
+    found=""
+    if [ "$a" = runpod ]; then
+      devbox_config_load || exit 2
+      dir="$(rented_pod_dir "$ROOT" "$DEVBOX_PROJECT")" || die "no pod folder for $ROOT"
+      if [ ! -d "$dir" ]; then echo "devbox rent: this checkout has no RunPod pod"; continue; fi
+      found="pod runpod $dir $dir/pod.json"
+    elif [[ "$a" =~ ^[a-z0-9-]{1,80}$ ]] && [ -d "$RENTED_STATE/$a" ]; then
+      found="$(rent_records | awk -v d="$RENTED_STATE/$a" '$3 == d { print; exit }')"
+    fi
+    [ -n "$found" ] || { echo "devbox rent: no rental of this project is named '$a'; 'devbox rent status' lists them" >&2; rc=2; continue; }
+    read -r kind p dir record <<<"$found"
+    if [ "$kind" = link ] && [ "$record" != - ]; then
+      echo "devbox rent: $a is a VM of the project at ${record%/.devbox/rented/*}, which rented it with --into this one; run 'devbox rent down $a' there" >&2
+      rc=2; continue
+    elif [ "$kind" = link ]; then
+      rented_locked rm -rf -- "$dir" || rc=1
+      continue
+    fi
+    rent_down_one "$kind" "$p" "$dir" "$record" || { [ "$rc" = 2 ] || rc=1; }
+  done
+  exit "$rc"
+}
+
+case "${1:-}" in
+  up) shift; cmd_up "$@" ;;
+  status) shift; cmd_status "$@" ;;
+  down) shift; cmd_down "$@" ;;
+  help|-h|--help) usage ;;
+  "") usage >&2; exit 2 ;;
+  *) usage >&2; die "unknown action '$1': use up, status or down" ;;
+esac

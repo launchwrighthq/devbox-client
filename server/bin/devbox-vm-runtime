@@ -17,6 +17,8 @@
 #   /etc/devbox/rented/owner           0644  the rental's name, `devbox-` then
 #                                            [a-z0-9-], 63 characters at most, one line
 #   /etc/devbox/rented/idle-seconds    0644  1 to 28800, one line
+#   /etc/devbox/rented/max-until       0644  optional: a Unix epoch, one line, past
+#                                            which the VM deletes itself busy or not
 #   /etc/devbox/rented/release-line    0644  `<tag> <sha> <image@digest>`, one line:
 #                                            vX.Y.Z, 40 hex, and a reference that ends
 #                                            in @sha256:<64 hex>
@@ -375,7 +377,7 @@ vm_install() {
 # and the install are in place. The cloud-config chpasswd module would have set
 # the password before runcmd ran.
 vm_boot() {
-  local conf="$VM_ROOT/etc/devbox/rented" id="" provider="" owner="" idle="" token="" tries
+  local conf="$VM_ROOT/etc/devbox/rented" id="" provider="" owner="" idle="" token="" until="" tries
   umask 077
   mkdir -p "$RENTED_STATE"
   export DEBIAN_FRONTEND=noninteractive
@@ -390,6 +392,13 @@ vm_boot() {
   fi
   # The check also keeps a quote or a newline out of the header file.
   [[ "$token" =~ ^[A-Za-z0-9_.-]{1,512}$ ]] || { vm_log "no valid token in $conf/token"; return 2; }
+  # A max-until the watcher cannot read as a number would be no cap at all, so
+  # a broken one fails the boot, as a broken idle time does, and the client
+  # deletes the VM when its readiness wait ends.
+  if [ -e "$conf/max-until" ]; then
+    read -r until <"$conf/max-until" || [ -n "$until" ] || until=""
+    [[ "$until" =~ ^[1-9][0-9]{0,11}$ ]] || { vm_log "no valid epoch in $conf/max-until"; return 2; }
+  fi
   VM_PROVIDER="$provider"
 
   # 1. Without the id nothing can delete this VM; the client's readiness wait
@@ -404,6 +413,11 @@ vm_boot() {
   printf '%s\n' "$provider" >"$RENTED_STATE/provider"
   printf '%s\n' "$owner" >"$RENTED_STATE/owner"
   printf '%s\n' "$idle" >"$RENTED_STATE/idle-seconds"
+  if [ -n "$until" ]; then
+    printf '%s\n' "$until" >"$RENTED_STATE/max-until"
+  else
+    rm -f "$RENTED_STATE/max-until"
+  fi
   printf 'Authorization: Bearer %s\n' "$token" >"$RENTED_STATE/headers"
   unset token
   # A restart of this step must not reset the clock of a VM that sat idle.

@@ -3,9 +3,9 @@
 # devbox-doctor and devbox-status, after devbox-config and devbox-transport.
 # shellcheck shell=bash
 #
-# A client used to know one host, DEVBOX_HOST. It now knows a list of deployed
-# targets, DEVBOX_TARGETS, and the rented ones in DEVBOX_RENT, and it asks every
-# deployed target one `probe` before it decides. The decision is
+# A client used to know one host, DEVBOX_HOST. It now knows a list of targets,
+# DEVBOX_TARGETS, the VMs `devbox rent up` wrote there among them, and it asks
+# every target one `probe` before it decides. The decision is
 # devbox_select, a pure function of the answers, so tests/test-target-select.sh
 # drives every selection rule with probe lines and no host.
 
@@ -33,13 +33,13 @@ DEVBOX_PROBE_ANSWER_SECONDS="${DEVBOX_PROBE_ANSWER_SECONDS:-25}"
 # The chosen target, set by devbox_target_use.
 TARGET=""
 TARGET_ADDR=""
-# A target that is not in .devbox.env: a rented VM, a Hetzner server or a
-# DigitalOcean droplet, which the rented-target core (rented_use in
-# devbox-rented) adds by its provider's name once it answers. Its address is in
-# DEVBOX_TARGET_<NAME> like a deployed one's; these hold the known_hosts file with
-# the key the client made for it, and its own gate password. Their names do not
-# start with DEVBOX_TARGET_: devbox_env_load unsets every variable with that
-# prefix, and an unset associative array reads a name as an arithmetic index.
+# A VM that `devbox rent up` waits for, before its lines are in .devbox.env:
+# rented_use in devbox-rented adds it by its target name once it answers. Its
+# address is in DEVBOX_TARGET_<NAME> like any target's; these hold the
+# known_hosts file with the key the client made for it, and its own gate
+# password. Their names do not start with DEVBOX_TARGET_: devbox_env_load unsets
+# every variable with that prefix, and an unset associative array reads a name
+# as an arithmetic index.
 declare -gA TARGET_KNOWN_HOSTS=()
 declare -gA TARGET_SECRET=()
 # Where a rented target's pin comes from, for the messages: its rental record,
@@ -50,17 +50,33 @@ declare -gA TARGET_PIN_ORIGIN=()
 # transport's own message, when its address is not an address.
 #
 # The pin is DEVBOX_TARGET_<NAME>_HOSTKEY, which the parser checked for a
-# deployed target and rented_use sets for the VM it made.
+# target of .devbox.env and rented_use sets for the VM it made.
+#
+# The password is DEVBOX_TARGET_<NAME>_PASSWORD when the file sets it, a rented
+# VM's own, else DEVBOX_GATE_PASSWORD (devbox-transport falls back to it). A
+# rented VM gets a password of its own, so the user data a provider stores never
+# holds the password that opens every deployed target. The value goes to
+# devbox_gate_target as a shell argument, and to ssh only through the
+# environment that devbox-askpass reads, never an argv.
 devbox_target_use() {
-  local name="$1" var pin
+  local name="$1" var pin own
   var="DEVBOX_TARGET_${name^^}"
   pin="${var}_HOSTKEY"
+  own="${var}_PASSWORD"
   # shellcheck disable=SC2034  # read by the scripts that source this file, never here
   TARGET="$name"
   TARGET_ADDR="${!var-}"
   devbox_gate_target "$TARGET_ADDR" "$var in ${DEVBOX_ENV:-.devbox.env}" \
-    "${TARGET_KNOWN_HOSTS[$name]-}" "${TARGET_SECRET[$name]-}" \
+    "${TARGET_KNOWN_HOSTS[$name]-}" "${TARGET_SECRET[$name]:-${!own-}}" \
     "${!pin-}" "${TARGET_PIN_ORIGIN[$name]:-$pin in ${DEVBOX_ENV:-.devbox.env}}"
+}
+
+# The key that holds the gate password of target $1, for a message that names
+# the repair of a refused password: its own DEVBOX_TARGET_<NAME>_PASSWORD when
+# the file sets one, else DEVBOX_GATE_PASSWORD. Never the value.
+devbox_target_password_key() {
+  local own="DEVBOX_TARGET_${1^^}_PASSWORD"
+  if [ -n "${!own-}" ]; then printf '%s' "$own"; else printf 'DEVBOX_GATE_PASSWORD'; fi
 }
 
 # Check every deployed target's address before anything is sent to any of them,
@@ -214,9 +230,9 @@ devbox_probe_limits_ok() {
     }
   done
   # Every ssh of the probe runs under `timeout`. Without it each master open
-  # exits 127, every target reads as unreachable and enters the cache, and rule
-  # 4 rents a paid server on every run, or the run exits 3 as "no target
-  # answered". The cause is a tool missing on this laptop, so it is exit 2.
+  # exits 127, every target reads as unreachable and enters the cache, and an
+  # older client rented a paid server on every run, or the run exits 3 as "no
+  # target answered". The cause is a tool missing on this laptop, so it is exit 2.
   devbox_need_timeout || return 1
 }
 
@@ -312,10 +328,10 @@ devbox_probe_lost() {
 # A pure function: it reads the facts devbox_targets_probe printed on stdin, and
 # these variables, and touches nothing else.
 #
-#   SELECT_TARGETS    array, the deployed targets in DEVBOX_TARGETS order
+#   SELECT_TARGETS    array, the targets in DEVBOX_TARGETS order, rented VMs among them
 #   SELECT_AFFINITY   the target this worktree last ran on, or empty
 #   SELECT_GRACE      DEVBOX_AFFINITY_GRACE in seconds; unset or 0 is no grace
-#   SELECT_RENT       array, the rented targets in DEVBOX_RENT order
+#   SELECT_POD        1 when this checkout has a ready RunPod pod, else 0 or unset
 #   SELECT_ACTION     DEVBOX_QUEUE_FULL_ACTION, local or fail
 #   SELECT_LIB        the library this client loaded, for the handshake
 #   SELECT_MIN        DEVBOX_MIN_TOKENS, for the line that names a pool too small
@@ -327,7 +343,7 @@ devbox_probe_lost() {
 #   skip <name> <class> <text>
 #   join <name> <verdict> <seconds> <tokens> <jobs> <queued>
 #   pick <name> <rule> <verdict> <seconds> <tokens> <jobs> <queued>
-#   rent <provider>
+#   pod runpod           this checkout's RunPod pod
 #   local                the laptop
 #   fail <code> <class>
 #
@@ -355,7 +371,8 @@ devbox_probe_lost() {
 #   2. the first target in list order that fits now
 #   3. among eligible targets that do not fit now, the smallest wait; a wait
 #      the host could not estimate ranks after every number
-#   4. the first rented target
+#   4. this checkout's ready RunPod pod. A gate never rents one: `devbox rent
+#      up runpod` makes it, and a gate with none goes on to rule 5
 #   5. the laptop, with DEVBOX_QUEUE_FULL_ACTION=local
 #   6. none
 #
@@ -367,12 +384,12 @@ devbox_probe_lost() {
 # host. A refused gate password or a host key off its pin is 3 (a
 # rotated password exits 3, never a silent skip), a handshake failure is 5 and
 # an image that lacks a DEVBOX_REQUIRES token is 6, so the operator learns that
-# a deploy is due rather than a pod being rented around it. A pool too small for
-# DEVBOX_MIN_TOKENS on every target is 8 for the same reason: routing a
+# a deploy is due rather than a run being sent around it to a pod. A pool too
+# small for DEVBOX_MIN_TOKENS on every target is 8 for the same reason: routing a
 # permanent misconfiguration to a laptop would leave every target unused with
-# nobody told why. An unreachable target is the cafe case, and a rented target
-# or the laptop is its answer, so "every target is unreachable" is read only at
-# rule 6, and exits 3 there.
+# nobody told why. An unreachable target is the cafe case, and a pod or the
+# laptop is its answer, so "every target is unreachable" is read only at rule 6,
+# and exits 3 there.
 devbox_select() {
   local line name kind rest verdict vrc proto lib n grace="${SELECT_GRACE:-0}"
   local -A open=() refused=() hostkey=() probe=() requires=() class=() text=() secs=()
@@ -496,8 +513,8 @@ devbox_select() {
       esac
     fi
   fi
-  if [ "${#SELECT_RENT[@]}" -gt 0 ]; then
-    printf 'rent %s\n' "${SELECT_RENT[0]}"
+  if [ "${SELECT_POD:-0}" = 1 ]; then
+    echo "pod runpod"
     return 0
   fi
   if [ "$SELECT_ACTION" = local ]; then

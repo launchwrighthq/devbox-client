@@ -116,7 +116,6 @@ fi
 # verify accepts. The loader unsets every key first, so a value exported by an
 # earlier shell is not reported as configured.
 DEVBOX_DEPLOYED=()
-DEVBOX_RENTED=()
 env_ok=0
 if [ -n "$DEVBOX_ENV" ]; then
   if env_err="$(devbox_env_load "$DEVBOX_ENV" 2>&1)"; then
@@ -129,52 +128,47 @@ if [ -n "$DEVBOX_ENV" ]; then
   fi
 fi
 if [ "$env_ok" -eq 1 ]; then
-  if [ "${#DEVBOX_DEPLOYED[@]}" -eq 0 ] && [ "${#DEVBOX_RENTED[@]}" -eq 0 ]; then
+  if [ "${#DEVBOX_DEPLOYED[@]}" -eq 0 ]; then
     # Off is a deliberate choice, not a broken prerequisite, so it is reported
     # and not failed. A developer who uses no target still wants the rest.
-    ok "neither DEVBOX_TARGETS nor DEVBOX_RENT is set: verify runs the gate here"
+    ok "DEVBOX_TARGETS is not set: verify runs the gate here, or on this checkout's RunPod pod when 'devbox rent up runpod' made one"
   fi
   if [ "${#DEVBOX_DEPLOYED[@]}" -gt 0 ]; then
-    ok "DEVBOX_TARGETS=${DEVBOX_TARGETS}: verify chooses among ${#DEVBOX_DEPLOYED[@]} deployed target(s)"
+    ok "DEVBOX_TARGETS=${DEVBOX_TARGETS}: verify chooses among ${#DEVBOX_DEPLOYED[@]} target(s)"
     # Presence only. The value is never printed, here or anywhere: this report
-    # is read from terminals that a screen share can see.
-    ok "DEVBOX_GATE_PASSWORD is set (${#DEVBOX_GATE_PASSWORD} characters)"
+    # is read from terminals that a screen share can see. A rented VM has its
+    # own password, so a file of rented VMs alone sets no DEVBOX_GATE_PASSWORD.
+    [ -z "${DEVBOX_GATE_PASSWORD:-}" ] || ok "DEVBOX_GATE_PASSWORD is set (${#DEVBOX_GATE_PASSWORD} characters)"
+    for name in "${DEVBOX_DEPLOYED[@]}"; do
+      own="DEVBOX_TARGET_${name^^}_PASSWORD"
+      [ -z "${!own:-}" ] || ok "$name has a gate password of its own in $own"
+    done
   fi
-  for rented in ${DEVBOX_RENTED[@]+"${DEVBOX_RENTED[@]}"}; do
+  # A provider token is for `devbox rent`, which rents; a gate never does.
+  for rented in hetzner digitalocean runpod; do
     case "$rented" in
-      runpod) ok "DEVBOX_RENT names runpod: verify rents it when no deployed target can take the gate (RUNPOD_KEY is set, ${#RUNPOD_KEY} characters)" ;;
-      *)
-        devbox_rented_vm "$rented" || continue
-        case "$rented" in
-          hetzner) vm_key=HCLOUD_TOKEN vm_brand=Hetzner vm_what="Hetzner server" ;;
-          digitalocean) vm_key=DIGITALOCEAN_TOKEN vm_brand=DigitalOcean vm_what="DigitalOcean droplet" ;;
-        esac
-        vm_token="${!vm_key}"
-        ok "DEVBOX_RENT names $rented: verify rents it when no deployed target can take the gate ($vm_key is set, ${#vm_token} characters)"
-        # The VM installs this client's release from the provider's plain Debian
-        # image and is reached as devbox-gate, and its API calls need jq and curl.
-        # ssh-keygen makes the host key the client pins, and gzip and base64
-        # pack the runtime into the user data, 32 KiB at Hetzner.
-        for tool in jq curl ssh-keygen gzip base64; do
-          if command -v "$tool" >/dev/null 2>&1; then
-            ok "$tool is installed, which a $vm_brand rental needs"
-          else
-            bad "$tool is not installed, and a $vm_brand rental needs it"
-          fi
-        done
-        # The record of this worktree's VM, never its gate password.
-        hz_record="$(git rev-parse --path-format=absolute --git-dir 2>/dev/null)/devbox-$rented/server.json"
-        # Three answers, and only `true` reads as deleted. A record that does not
-        # parse first printed what a deleted one prints, while its server could
-        # still run and bill.
-        if [ -e "$hz_record" ] && command -v jq >/dev/null 2>&1; then
-          case "$(jq -r 'if type == "object" and (.deleted == null or (.deleted | type) == "boolean") then (.deleted // false | tostring) else "invalid" end' "$hz_record" 2>/dev/null)" in
-            false) ok "this worktree rents $vm_what $(jq -r '.id // "with no confirmed id"' "$hz_record") at $(jq -r '.ip // "no address"' "$hz_record"); 'devbox $rented status' asks the API, 'devbox $rented down' deletes it" ;;
-            true) ok "this worktree's last $vm_what is deleted" ;;
-            *) bad "the $vm_brand record $hz_record does not parse; run devbox $rented status" ;;
-          esac
-        fi ;;
+      hetzner) vm_key=HCLOUD_TOKEN vm_brand=Hetzner ;;
+      digitalocean) vm_key=DIGITALOCEAN_TOKEN vm_brand=DigitalOcean ;;
+      runpod) vm_key=RUNPOD_KEY vm_brand=RunPod ;;
     esac
+    vm_token="${!vm_key:-}"
+    [ -n "$vm_token" ] || continue
+    if [ "$rented" = runpod ]; then
+      ok "RUNPOD_KEY is set (${#vm_token} characters): 'devbox rent up runpod' makes this checkout's pod, which verify uses when no target can take the gate"
+      continue
+    fi
+    ok "$vm_key is set (${#vm_token} characters): 'devbox rent up $rented' rents VMs for this project and writes each into DEVBOX_TARGETS"
+    # The VM installs this client's release from the provider's plain Debian
+    # image and is reached as devbox-gate, and its API calls need jq and curl.
+    # ssh-keygen makes the host key the client pins, and gzip and base64
+    # pack the runtime into the user data, 32 KiB at Hetzner.
+    for tool in jq curl ssh-keygen gzip base64; do
+      if command -v "$tool" >/dev/null 2>&1; then
+        ok "$tool is installed, which a $vm_brand rental needs"
+      else
+        bad "$tool is not installed, and a $vm_brand rental needs it"
+      fi
+    done
   done
   last="$(devbox_affinity_read)"
   if [ -n "$last" ]; then
@@ -231,7 +225,7 @@ doctor_target() {
         reachable=1 ;;
       3)
         bad "ssh $TARGET ($TARGET_ADDR) fails: the gate password was refused"
-        say "fix: set the current DEVBOX_GATE_PASSWORD in $DEVBOX_ENV" ;;
+        say "fix: set the current $(devbox_target_password_key "$TARGET") in $DEVBOX_ENV" ;;
       4)
         bad "ssh $TARGET ($TARGET_ADDR) fails, and no password was sent: $GATE_OPEN_ERROR"
         say "fix: ask the operator whether $TARGET was reinstalled. If it was not, this network may be under attack: do not change the pin" ;;

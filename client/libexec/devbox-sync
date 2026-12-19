@@ -19,9 +19,13 @@
 # ledger key of devbox-verify. A second copy of this list would let the key miss
 # a file the gate receives, and a resume would then skip a unit whose input changed.
 #
-# devbox-runpod/ and devbox-hetzner/ in the git dir are the rental records. The
-# first holds the pod's private ssh key and the second its server's gate password,
-# and a workspace runs any code a gate brings.
+# devbox-runpod/, devbox-hetzner/ and devbox-digitalocean/ in the git dir are the
+# rental records of an older client. The first holds the pod's private ssh key and
+# the other two their VM's gate password, and a workspace runs any code a gate
+# brings. The list once missed devbox-digitalocean/: an rsync with these rules over
+# fake files sent .git/devbox-digitalocean/ and worktrees/<name>/devbox-digitalocean/,
+# so a droplet's gate password reached every workspace the checkout synced to.
+# /.devbox/rented/ is the project's rental state, and the sync sends gitignored files.
 # The P rules protect the caches that make a warm run fast. node_modules and
 # .venv are rebuilt by devbox_setup, never synced: each is hundreds of MB,
 # several times the size of the source payload.
@@ -59,7 +63,8 @@ devbox_sync_filters() {
     --filter='-p .venv' --filter='-p node_modules'
     --filter='Pp .mypy_cache/' --filter='Pp .pytest_cache/' --filter='Pp .ruff_cache/'
     --filter='P /.git-common/'
-    --filter='-p devbox-runpod/' --filter='-p devbox-hetzner/'
+    --filter='-p devbox-runpod/' --filter='-p devbox-hetzner/' --filter='-p devbox-digitalocean/'
+    --filter='-p /.devbox/rented/'
     --filter='+ .env*.example' --filter='-p .env*' --filter='-p .devbox.env'
     --filter='-p *.pem' --filter='-p *.key' --filter='-p /vendor/devbox/' --filter='-p /.build/'
     --filter='-p .idea/' --filter='-p .aider*' --filter='-p .playwright-mcp/'
@@ -134,6 +139,7 @@ if [ -f "$ROOT/.git" ]; then
   # gates' grants idle at 0.0 cores for many minutes. `H` hides it from the
   # sender only, so `--delete` also removes the copy an older client sent.
   devbox_sync_push .git-common -a --delete "${rsync_args[@]}" --exclude='devbox-runpod/' --exclude='devbox-hetzner/' \
+    --exclude='devbox-digitalocean/' \
     --filter='H /devbox/' --filter="+ /worktrees/$WORKTREE/***" --filter='H /worktrees/*' \
     "$GIT_COMMON/"
 fi

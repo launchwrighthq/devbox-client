@@ -231,7 +231,7 @@ DEVBOX_ENV="$(resolve_env "${roots[@]}")" || exit 2
 # line this developer's file is missing.
 devbox_env_load "$DEVBOX_ENV" || exit 2
 if [ "${#DEVBOX_DEPLOYED[@]}" -eq 0 ]; then
-  echo "devbox-gc: $DEVBOX_ENV lists no DEVBOX_TARGETS, so no deployed target holds a workspace to collect. A rented target deletes itself." >&2
+  echo "devbox-gc: $DEVBOX_ENV lists no DEVBOX_TARGETS, so no target holds a workspace to collect. A RunPod pod deletes itself when idle." >&2
   exit 2
 fi
 devbox_targets_check || exit 2
@@ -295,7 +295,7 @@ collect_target() {
   # with the old value is told so, never skipped in silence.
   case "$open_rc" in
     0) ;;
-    3) not_collected 3 "the gate password was refused. Set the current DEVBOX_GATE_PASSWORD in $DEVBOX_ENV. Nothing was deleted there."; return ;;
+    3) not_collected 3 "the gate password was refused. Set the current $(devbox_target_password_key "$TARGET") in $DEVBOX_ENV. Nothing was deleted there."; return ;;
     4) not_collected 3 "$GATE_OPEN_ERROR. Nothing was deleted there."; return ;;
     *) not_collected 3 "unreachable ($GATE_OPEN_ERROR). Nothing was deleted there."; return ;;
   esac

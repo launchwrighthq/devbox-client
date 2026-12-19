@@ -44,6 +44,15 @@ echo private > "$(git rev-parse --git-dir)/devbox-runpod/key"
 # The Hetzner rental's record holds its server's gate password.
 mkdir -p "$(git rev-parse --git-dir)/devbox-hetzner"
 echo private > "$(git rev-parse --git-dir)/devbox-hetzner/gate-password"
+# The DigitalOcean rental's record holds its droplet's gate password, in the
+# worktree's git dir and, for a rental of the main checkout, in the common dir.
+# The project's rental state sits in .devbox/rented/, which git ignores.
+mkdir -p "$(git rev-parse --git-dir)/devbox-digitalocean" \
+  "$(git rev-parse --path-format=absolute --git-common-dir)/devbox-digitalocean" .devbox/rented
+echo private > "$(git rev-parse --git-dir)/devbox-digitalocean/gate-password"
+echo private > "$(git rev-parse --path-format=absolute --git-common-dir)/devbox-digitalocean/gate-password"
+echo '*' > .devbox/rented/.gitignore
+echo private > .devbox/rented/do1.json
 echo cached > "$SYNC_DEST/node_modules/cache"
 # devbox's own records and maps sit in the common dir, and a workspace from an
 # older client already holds a copy of them.
@@ -74,6 +83,7 @@ assert_eq untracked "$(cat "$SYNC_DEST/new-source")" 'copies new source'
 assert_eq template "$(cat "$SYNC_DEST/.env.staging.example")" 'keeps credential templates'
 for file in .env.staging .devbox.env signing.pem .git-common/worktrees/worktree/devbox-runpod/key \
   .git-common/worktrees/worktree/devbox-hetzner/gate-password \
+  .git-common/worktrees/worktree/devbox-digitalocean .git-common/devbox-digitalocean .devbox/rented \
   .idea .aider.chat.history.md .playwright-mcp playwright-report test-results \
   .claude/settings.local.json .claude/logs .claude/state .claude/worktrees; do
   assert_fail "does not transfer $file" test -e "$SYNC_DEST/$file"
@@ -130,4 +140,28 @@ out="$(unset -f devbox_sync_finish; devbox_sync 2>&1)"; rc=$?
 assert_eq 1 "$rc" 'a caller without devbox_sync_finish is refused'
 case "$out" in *"defines no devbox_sync_finish"*) _pass 'and the refusal names the missing step' ;;
   *) _fail 'and the refusal names the missing step' "got: $out" ;; esac
+
+# The sync's own file list, the dry run the ledger key hashes, names no file of
+# the rental state.
+manifest="$(devbox_sync_manifest "$TMP/manifest-dest")"; rc=$?
+assert_eq 0 "$rc" 'the sync lists the files it sends'
+assert_ok 'and the list names the tracked source' grep -q ' changed$' <<<"$manifest"
+assert_fail 'and no file of .devbox/rented/' grep -q 'devbox/rented' <<<"$manifest"
+
+# A main checkout sends its .git in the tree, and with it the git dir's rental
+# records of an older client. The tree's rules keep every one of them out.
+mkdir -p "$TMP/main-target" "$TMP/source/.devbox/rented"
+echo private > "$TMP/source/.devbox/rented/hz1.json"
+mkdir -p "$TMP/source/.git/devbox-runpod" "$TMP/source/.git/devbox-hetzner"
+echo private > "$TMP/source/.git/devbox-runpod/key"
+echo private > "$TMP/source/.git/devbox-hetzner/gate-password"
+main_list="$(cd "$TMP/source" && ROOT="$TMP/source" && devbox_sync_filters \
+  && rsync -a --dry-run --out-format='%n' "${DEVBOX_SYNC_FILTERS[@]}" "$TMP/source/" "$TMP/main-target/")"; rc=$?
+assert_eq 0 "$rc" 'a dry run of a main checkout with the tree rules runs'
+assert_ok 'and its list holds the git dir' grep -q '^\.git/HEAD$' <<<"$main_list"
+assert_fail 'and no file of .git/devbox-digitalocean/' grep -q 'devbox-digitalocean' <<<"$main_list"
+assert_fail 'and no file of .git/devbox-hetzner/' grep -q 'devbox-hetzner' <<<"$main_list"
+assert_fail 'and no file of .git/devbox-runpod/' grep -q 'devbox-runpod' <<<"$main_list"
+assert_fail 'and no file of .devbox/rented/' grep -q 'devbox/rented' <<<"$main_list"
+assert_ok 'and the rest of .devbox/ still goes' grep -q '^\.devbox/exclude$' <<<"$main_list"
 printf '%d %d\n' "$TESTS_RUN" "$TESTS_FAILED"

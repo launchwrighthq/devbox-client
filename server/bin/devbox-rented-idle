@@ -1,6 +1,6 @@
 #!/bin/bash
 # The idle clock of a rented host, sourced by devbox-runpod-runtime on a RunPod pod,
-# and by devbox-hetzner-runtime and gate-root on a rented Hetzner server.
+# and by devbox-vm-runtime and gate-root on a rented VM.
 # shellcheck shell=bash
 #
 # A session interruption killed the laptop's nohup watchdog of a RunPod pod, and a
@@ -13,7 +13,7 @@
 # the last work and never from the creation of the host.
 #
 # The caller sets RENTED_STATE, the directory that holds activity.lock, idle-since,
-# idle-seconds and deleting, and defines two functions:
+# idle-seconds, the optional max-until and deleting, and defines two functions:
 #   rented_identity    0 when the provider confirms that this host is the one rented
 #   rented_terminate   0 when the provider accepted the delete request
 # and may define rented_pass, which the watcher runs before each idle check.
@@ -42,9 +42,10 @@ rented_touch() {
 rented_enter() {
   local wait="${RENTED_ENTER_SECONDS:-90}"
   if ! flock -w "$wait" -s "$1"; then
-    # The words "is being deleted" are what devbox-hetzner reads on the probe's
-    # stderr to replace the server. A watcher that holds the lock this long is
-    # stuck in its own deletion, so the client replaces this host too.
+    # The words "is being deleted" are what rented_wait_vm of devbox-rented
+    # reads on the probe's stderr to replace the server. A watcher that holds
+    # the lock this long is stuck in its own deletion, so the client replaces
+    # this host too.
     echo "devbox: this ${RENTED_WHAT:-rented host} is being deleted, or its idle watcher held the activity lock for ${wait}s; retry the command to rent another" >&2
     return 75
   fi
@@ -65,7 +66,26 @@ rented_activity() (
   "$@"
 )
 
+# The lifetime cap of `devbox rent up --hours`: max-until holds a Unix epoch, and
+# from that second on the host deletes itself even while a gate holds the
+# activity lock, so a gate that never ends cannot keep a rental billed past the
+# hours its owner chose. No file means no cap. Returns 0 once the cap is reached.
+rented_lifetime_ended() {
+  local until=""
+  [ -s "$RENTED_STATE/max-until" ] || return 1
+  read -r until <"$RENTED_STATE/max-until" || [ -n "$until" ] || return 1
+  [[ "$until" =~ ^[0-9]+$ ]] || return 1
+  [ "$(date +%s)" -ge "$until" ]
+}
+
 rented_idle_check() (
+  if rented_lifetime_ended; then
+    rented_identity || return 1
+    touch "$RENTED_STATE/deleting"
+    echo "==> ${RENTED_WHAT:-rented host} lifetime ended (max-until $(cat "$RENTED_STATE/max-until")); deleting this host, with or without a gate"
+    rented_terminate
+    return
+  fi
   exec 9>"$RENTED_STATE/activity.lock"
   if ! flock -n -x 9; then
     rented_touch

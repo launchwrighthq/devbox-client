@@ -177,6 +177,12 @@ source "$_here/devbox-plan"
 source "$_here/devbox-targets"
 # shellcheck source=client/libexec/devbox-cancel
 source "$_here/devbox-cancel"
+# The rental core, for three reads: runpod_pod_ready for rule 4, and
+# rented_target_gone and rented_forget_target for a rented VM the probe finds
+# unreachable. It defines functions and runs nothing when sourced. A gate never
+# rents: `devbox rent up` does.
+# shellcheck source=client/libexec/devbox-rented
+source "$_here/devbox-rented"
 
 # ── the arguments ────────────────────────────────────────────────────────────
 #
@@ -184,14 +190,11 @@ source "$_here/devbox-cancel"
 # as one line on stdin, quoted with %q, so no word of it is parsed by the laptop
 # shell, the ssh login shell or devbox-pool before the workspace bash reads it.
 #
-# `--target <name>` forces one target: a deployed one from DEVBOX_TARGETS,
-# `runpod`, `hetzner` or `digitalocean`. `devbox runpod up|status|down` arrives as
-# `--runpod-action <action>`, which manages the rental and forces the runpod
-# target, and `devbox hetzner|digitalocean up|status|down` arrives as
-# `--hetzner-action <action>` or `--digitalocean-action <action>` in the same
-# way, into VM_ACTION, with the provider in FORCE_TARGET. `--runpod` was an older
-# spelling of that target, and it is refused by name rather than read as an
-# unknown word, so a script that still passes it is told what replaced it.
+# `--target <name>` forces one target: one of DEVBOX_TARGETS, a rented VM among
+# them, or `runpod`, this checkout's pod. `devbox rent` manages every rental,
+# and this script never creates one. `--runpod` was an older spelling of that
+# target, and it is refused by name rather than read as an unknown word, so a
+# script that still passes it is told what replaced it.
 #
 # `--fresh` ignores and discards the ledger of an unfinished gate of this
 # worktree, and runs the gate in full (resumable gates spec, section 5).
@@ -209,8 +212,6 @@ source "$_here/devbox-cancel"
 # The arguments are kept whole, because a grant released before the gate
 # starts this script again with them (refuse_prep_limit).
 DEVBOX_VERIFY_ARGS=("$@")
-RUNPOD_ACTION=""
-VM_ACTION=""
 RUN_MODE=0
 RUN_SCRIPT=""
 LOCAL_ONLY=0
@@ -252,27 +253,18 @@ while [ "$#" -gt 0 ]; do
       SHARD_ARG="$2"; shift 2 ;;
     --shard=*)
       SHARD_ARG="${1#--shard=}"; shift ;;
-    --runpod-action)
-      RUNPOD_ACTION="${2:-status}"
-      FORCE_TARGET=runpod
-      shift; [ "$#" -eq 0 ] || shift ;;
-    --hetzner-action|--digitalocean-action)
-      FORCE_TARGET="${1#--}"; FORCE_TARGET="${FORCE_TARGET%-action}"
-      VM_ACTION="${2:-status}"
-      case "$VM_ACTION" in up|status|down) ;; *) refuse_args "devbox $FORCE_TARGET: use up, status or down" ;; esac
-      shift; [ "$#" -eq 0 ] || shift ;;
     --runpod)
-      refuse_args "--runpod is no longer read. Run 'devbox verify --target runpod', or 'devbox runpod up|status|down' to manage the rental." ;;
+      refuse_args "--runpod is no longer read. Run 'devbox verify --target runpod', or 'devbox rent up|status|down runpod' to manage the pod." ;;
     --local) LOCAL_ONLY=1; shift ;;
     --setup) setup_flag 1; shift ;;
     --no-setup) setup_flag 0; shift ;;
     --fresh) FRESH=1; rerun_flag full --fresh; shift ;;
     --target)
-      [ -n "${2:-}" ] || refuse_args "--target needs a name: a target in DEVBOX_TARGETS, runpod, hetzner or digitalocean"
+      [ -n "${2:-}" ] || refuse_args "--target needs a name: a target in DEVBOX_TARGETS, or runpod"
       FORCE_TARGET="$2"; shift 2 ;;
     --target=*)
       FORCE_TARGET="${1#--target=}"
-      [ -n "$FORCE_TARGET" ] || refuse_args "--target needs a name: a target in DEVBOX_TARGETS, runpod, hetzner or digitalocean"
+      [ -n "$FORCE_TARGET" ] || refuse_args "--target needs a name: a target in DEVBOX_TARGETS, or runpod"
       shift ;;
     --) shift; break ;;
     *)
@@ -315,9 +307,7 @@ else
     || refuse_args "--setup and --no-setup choose the setup of a gate on this machine, so they need --local; a gate on a target runs the setup on every run"
   SETUP_FLAG=0
 fi
-# `devbox runpod|hetzner|digitalocean up|status|down` manage a rental and run no
-# gate, so they keep no run file for devbox status, and neither does `devbox cancel`.
-[ -z "$RUNPOD_ACTION$VM_ACTION" ] || DEVBOX_RUNFILE_OFF=1
+# `devbox cancel` runs no gate, so it keeps no run file for devbox status.
 [ "$CANCEL_MODE" = 0 ] || DEVBOX_RUNFILE_OFF=1
 RUNFILE_MODE=verify
 [ "$RUN_MODE" = "0" ] || RUNFILE_MODE=run
@@ -981,7 +971,7 @@ steps_run_local() {
 run_local() {
   local notice="${1-}"
   if [ "$RUN_MODE" = "1" ]; then
-    echo "devbox run: NOT running '$RUN_SCRIPT' on this machine: no target is configured for $ROOT (.devbox.env missing, or it sets neither DEVBOX_TARGETS nor DEVBOX_RENT)." >&2
+    echo "devbox run: NOT running '$RUN_SCRIPT' on this machine: no target is configured for $ROOT (.devbox.env missing, or it sets no DEVBOX_TARGETS, and this checkout has no RunPod pod)." >&2
     devbox_die 2
   fi
   # A gate on this laptop is not a run on a target, and its own output is in
@@ -1052,7 +1042,6 @@ if [ "$CANCEL_MODE" = 1 ]; then
   devbox_config_load
   OWN_EXIT=0
   DEVBOX_DEPLOYED=()
-  DEVBOX_RENTED=()
   DEVBOX_ENV="$(devbox_env_find "$ROOT")" || DEVBOX_ENV=""
   [ -z "$DEVBOX_ENV" ] || devbox_env_load "$DEVBOX_ENV" || devbox_die 2
   run_identity
@@ -1093,38 +1082,47 @@ if [ "$STRICT" = 1 ]; then
   devbox_env_keep_from_environment
 fi
 devbox_env_load "$DEVBOX_ENV" || devbox_die 2
-if [ -z "$FORCE_TARGET" ] && [ "${#DEVBOX_DEPLOYED[@]}" -eq 0 ] && [ "${#DEVBOX_RENTED[@]}" -eq 0 ]; then
-  local_fallback_guard "$DEVBOX_ENV sets neither DEVBOX_TARGETS nor DEVBOX_RENT"
-  [ "$RUN_MODE" = "1" ] || echo "devbox verify: $DEVBOX_ENV sets neither DEVBOX_TARGETS nor DEVBOX_RENT, running the gate locally" >&2
-  run_local
-fi
+# A rented VM is a target of DEVBOX_TARGETS, so `--target hetzner` or
+# `--target digitalocean` names no target: the line names the command that
+# writes one into the file.
 case "$FORCE_TARGET" in
   "") ;;
   runpod)
     [ -n "${RUNPOD_KEY:-}" ] || { echo "devbox runpod: RUNPOD_KEY is missing from $DEVBOX_ENV; nothing ran" >&2; devbox_die 2; } ;;
-  hetzner)
-    [ -n "${HCLOUD_TOKEN:-}" ] || { echo "devbox hetzner: HCLOUD_TOKEN is missing from $DEVBOX_ENV; nothing ran" >&2; devbox_die 2; } ;;
-  digitalocean)
-    [ -n "${DIGITALOCEAN_TOKEN:-}" ] || { echo "devbox digitalocean: DIGITALOCEAN_TOKEN is missing from $DEVBOX_ENV; nothing ran" >&2; devbox_die 2; } ;;
   *)
     case " ${DEVBOX_DEPLOYED[*]} " in *" $FORCE_TARGET "*) ;; *)
-      echo "devbox verify: --target $FORCE_TARGET: $DEVBOX_ENV lists no such target. Its DEVBOX_TARGETS are: ${DEVBOX_DEPLOYED[*]:-none}; runpod, hetzner and digitalocean are the rented ones; nothing ran" >&2
+      echo "devbox verify: --target $FORCE_TARGET: $DEVBOX_ENV lists no such target. Its DEVBOX_TARGETS are: ${DEVBOX_DEPLOYED[*]:-none}, and runpod is this checkout's pod. 'devbox rent up <provider>' writes a rented VM into DEVBOX_TARGETS; nothing ran" >&2
       devbox_die 2 ;;
     esac ;;
 esac
-if [ "$FORCE_TARGET" = runpod ] || devbox_rented_vm "$FORCE_TARGET" || [ "${#DEVBOX_RENTED[@]}" -gt 0 ]; then
-  # A rental key is read only from this file, and it reaches no child: the
-  # loader set it without export, and readonly keeps a later line from
-  # replacing it.
-  [ -z "${RUNPOD_KEY:-}" ] || readonly RUNPOD_KEY
-  [ -z "${HCLOUD_TOKEN:-}" ] || readonly HCLOUD_TOKEN
-  [ -z "${DIGITALOCEAN_TOKEN:-}" ] || readonly DIGITALOCEAN_TOKEN
-fi
 # devbox_config_load refuses a bad config.env with `return 2`, which ends this
 # script through set -e. The flag makes that 2 devbox's own config code.
 OWN_EXIT=1
 devbox_config_load
 OWN_EXIT=0
+# Selection rule 4: this checkout's RunPod pod, when `devbox rent up runpod`
+# made one and its record names it. The record alone is read here; one GET
+# reads the pod once rule 4 chooses it (runpod_pod_usable), and the pod gate
+# asks the API and the pod before it runs. A forced target is the run's one
+# target, so it never falls to the pod.
+SELECT_POD=0
+if [ -z "$FORCE_TARGET" ] && runpod_pod_ready "$ROOT" "$DEVBOX_PROJECT"; then
+  if [ -n "${RUNPOD_KEY:-}" ]; then
+    SELECT_POD=1
+  else
+    echo "devbox verify: this checkout has a RunPod pod, and $DEVBOX_ENV sets no RUNPOD_KEY, so this gate cannot use it" >&2
+  fi
+fi
+# The run of a checkout with no target and no pod: here, unless strict mode or
+# a run refuses it. It never returns.
+run_local_no_target() {
+  local_fallback_guard "$DEVBOX_ENV sets no DEVBOX_TARGETS, and this checkout has no RunPod pod"
+  [ "$RUN_MODE" = "1" ] || echo "devbox verify: $DEVBOX_ENV sets no DEVBOX_TARGETS, and this checkout has no RunPod pod, running the gate locally" >&2
+  run_local
+}
+if [ -z "$FORCE_TARGET" ] && [ "${#DEVBOX_DEPLOYED[@]}" -eq 0 ] && [ "$SELECT_POD" = 0 ]; then
+  run_local_no_target
+fi
 
 # ── one rule per value that crosses to the host ─────────────────────────────
 #
@@ -1134,28 +1132,6 @@ OWN_EXIT=0
 # same rules on the host. This name starts every refusal they print here. Since
 # protocol 6 each refusal also sets OWN_EXIT, so strict mode maps its 2 to 66.
 DEVBOX_GUARD_WHO="devbox verify"
-
-if [ "$RUNPOD_ACTION" = down ] || [ "$RUNPOD_ACTION" = status ]; then
-  # shellcheck source=/dev/null
-  source "$_here/devbox-runpod"
-  devbox_die "$?"
-fi
-# A rented VM, a Hetzner server or a DigitalOcean droplet, is a target this
-# run reaches with the gate transport, so the rented-target core defines
-# functions and runs nothing when sourced. `status` and `down` need only the API.
-rent_vm=0
-for rent_p in "$FORCE_TARGET" ${DEVBOX_RENTED[@]+"${DEVBOX_RENTED[@]}"}; do
-  if devbox_rented_vm "$rent_p"; then rent_vm=1; fi
-done
-if [ "$rent_vm" = 1 ]; then
-  # shellcheck source=client/libexec/devbox-rented
-  declare -F rented_ready >/dev/null || source "$_here/devbox-rented"
-fi
-if [ "$VM_ACTION" = down ] || [ "$VM_ACTION" = status ]; then
-  vm_rc=0
-  rented_action "$FORCE_TARGET" "$VM_ACTION" || vm_rc=$?
-  devbox_die "$vm_rc"
-fi
 
 # ── a client older than the checkout's pin ──────────────────────────────────
 #
@@ -1448,15 +1424,18 @@ queue_fallback() {
 #
 # Before any target is asked, the forced RunPod target included: a gate whose
 # every step carries asks no host, and the older gate of this checkout is
-# cancelled before this one joins a queue. A rental's up, status or down runs
-# no gate, so it plans nothing.
-if [ -z "$RUNPOD_ACTION$VM_ACTION" ]; then
-  steps_prepare
-  steps_cancel_older
-fi
+# cancelled before this one joins a queue.
+steps_prepare
+steps_cancel_older
 
+# A rental key is read only from .devbox.env, and it reaches no child: the
+# loader set it without export, and readonly keeps a later line from replacing
+# it. Set just before the pod gate, and not at the load: the removal of a gone
+# VM's lines loads a .devbox.env again, and a readonly key made that load fail
+# with `cannot unset: readonly variable`, so the lines stayed.
 if [ "$FORCE_TARGET" = runpod ]; then
   devbox_runfile_phase rent runpod - "$ROOT" "$RUNFILE_MODE"
+  [ -z "${RUNPOD_KEY:-}" ] || readonly RUNPOD_KEY
   # shellcheck source=/dev/null
   source "$_here/devbox-runpod"
   devbox_die "$?"
@@ -1923,9 +1902,9 @@ REJOIN_DIR=""
 declare -A REJOIN_TEXT=()
 
 # The skipped targets of SELECTION that a later probe may find eligible. None
-# for a forced target or a rented VM, which a run joins alone.
+# for a forced target, which a run joins alone.
 rejoin_arm() {
-  if [ "$REJOIN_SECONDS" -eq 0 ] || [ -n "$FORCE_TARGET" ] || devbox_rented_vm "${SELECT_TARGETS[*]}"; then
+  if [ "$REJOIN_SECONDS" -eq 0 ] || [ -n "$FORCE_TARGET" ]; then
     REJOIN_PENDING=()
     return 0
   fi
@@ -1933,13 +1912,15 @@ rejoin_arm() {
 }
 
 # Every target SELECTION skipped as unreachable or unhealthy, into
-# REJOIN_PENDING, with the first pass one interval away.
+# REJOIN_PENDING, with the first pass one interval away. A rented VM whose
+# provider read it gone is never probed again: its lines are gone.
 rejoin_skipped() {
   local kind name class _text
   REJOIN_PENDING=()
   REJOIN_NEXT=$((SECONDS + REJOIN_SECONDS))
   while read -r kind name class _text; do
     [ "$kind" = skip ] || continue
+    [ -z "${GONE[$name]-}" ] || continue
     case "$class" in unreachable|unhealthy) REJOIN_PENDING+=("$name") ;; esac
   done <<<"$SELECTION"
 }
@@ -1987,12 +1968,12 @@ rejoin_probe() {
 }
 
 # devbox_select over the targets of one pass, as a list of its own: no
-# affinity, no grace, no rental. Only its skip and join lines are read.
+# affinity, no grace, no pod. Only its skip and join lines are read.
 rejoin_select() {
   # shellcheck disable=SC2034  # read by devbox_select, which these locals shadow the globals for
-  local -a SELECT_TARGETS=("$@") SELECT_RENT=()
+  local -a SELECT_TARGETS=("$@")
   # shellcheck disable=SC2034  # read by devbox_select, as above
-  local SELECT_AFFINITY="" SELECT_GRACE=0 SELECT_ACTION=fail
+  local SELECT_AFFINITY="" SELECT_GRACE=0 SELECT_ACTION=fail SELECT_POD=0
   devbox_select
 }
 
@@ -2057,18 +2038,17 @@ rejoin_stop() {
 # least one target is unhealthy: one target `requires` and one `unhealthy`
 # waits for the second, and one `requires` and one `unreachable` exits as
 # before. A run whose every skip is unreachable has no health to wait for;
-# that is the cafe case, and a rental, the laptop or exit 3 answer it at once.
+# that is the cafe case, and a pod, the laptop or exit 3 answer it at once.
 #
 # Only `none` reaches this. Rules 4 and 5 come first in devbox_select, so a
-# run that can rent or fall back to the laptop does that at once.
+# run that has a pod or can fall back to the laptop does that at once.
 #
 # The wait counts from its start, under DEVBOX_MAX_QUEUE_WAIT, and a target
 # joined during it queues under what is left. With no ceiling the bound is
 # HEALTH_WAIT_SECONDS, the hour of DEVBOX_POOL_DEADLINE's default, which ends a
 # queued run with no ceiling on a host: a target whose watchdog never writes
 # again would otherwise hold the run for good. DEVBOX_REJOIN_SECONDS=0
-# turns the probe while waiting off, and this wait with it. A rented VM is left
-# out, as rejoin_arm leaves it out.
+# turns the probe while waiting off, and this wait with it.
 #
 # Returns 0 with the first join started, or 1 when the run has nothing to
 # wait for, nothing left to probe, or the ceiling ran out.
@@ -2076,7 +2056,6 @@ HEALTH_WAIT_SECONDS=3600
 health_wait() {
   local kind name class text unhealthy=0 why="" ceiling targets last=""
   [ "$REJOIN_SECONDS" -gt 0 ] || return 1
-  ! devbox_rented_vm "${SELECT_TARGETS[*]}" || return 1
   while read -r kind name class text; do
     [ "$kind" = skip ] || continue
     [ "$class" != unhealthy ] || unhealthy=1
@@ -2131,7 +2110,6 @@ health_wait() {
 # the run then waits in the queue of every one of them and takes the first
 # grant (the joins further down). The ceiling counts from the first join.
 PROBE_DIR="$(mktemp -d)" || { echo "devbox verify: mktemp -d failed; refusing to probe without a directory for the answers" >&2; devbox_die 1; }
-# A rented server this run created and never saw ready is deleted here too.
 # Every join ends first: its lane lock, its place in a queue, or its held grant.
 # shellcheck disable=SC2317  # reached through the EXIT trap below, never by name
 cleanup_probe() {
@@ -2141,19 +2119,15 @@ cleanup_probe() {
   rejoin_stop
   devbox_targets_close_all
   rm -rf "$PROBE_DIR"
-  # rented_cleanup names a delete it could not confirm, and the exit code is the
-  # gate's: a cleanup failure must not replace it.
-  if declare -F rented_cleanup >/dev/null; then rented_cleanup || true; fi
 }
 # Through devbox_on_exit, because a second `trap ... EXIT` replaces the first,
 # and the strict map at the top must still run beside this cleanup.
 trap 'devbox_on_exit cleanup_probe' EXIT
-SELECT_TARGETS=("${DEVBOX_DEPLOYED[@]}")
-SELECT_RENT=(${DEVBOX_RENTED[@]+"${DEVBOX_RENTED[@]}"})
+SELECT_TARGETS=(${DEVBOX_DEPLOYED[@]+"${DEVBOX_DEPLOYED[@]}"})
 SELECT_AFFINITY="$(devbox_affinity_read)"
 use_cache=1
 if [ -n "$FORCE_TARGET" ]; then
-  SELECT_TARGETS=("$FORCE_TARGET"); SELECT_RENT=(); SELECT_AFFINITY=""; use_cache=0
+  SELECT_TARGETS=("$FORCE_TARGET"); SELECT_POD=0; SELECT_AFFINITY=""; use_cache=0
 fi
 SELECT_GRACE="$AFFINITY_GRACE"
 SELECT_ACTION="$QUEUE_ACTION"
@@ -2163,19 +2137,85 @@ SELECT_LIB="$DEVBOX_LIB"
 SELECT_MIN="$DEVBOX_MIN_TOKENS"
 DEVBOX_PROBE_REQUIRES=(${REQUIRES[@]+"${REQUIRES[@]}"})
 [ "${#REQUIRES[@]}" -eq 0 ] || echo "==> image requirements: ${REQUIRES[*]}"
+
+# The provider of target $1 when it is a rented VM of this project, from the
+# record `devbox rent up` keeps in the project's rental state folder, or in the
+# folder of the project that rented it with --into this one, which a link
+# names. Returns 1 for every other target, and 3 for a link whose record is
+# gone. It reads those files alone, and creates no folder.
+rented_vm_of() {
+  local state dir p rc=0
+  state="$(devbox_rented_state_dir "$ROOT")" || return 1
+  dir="$(rented_record_dir "$1" "$state")" || rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  p="$(jq -r '.provider // empty' "$dir/record.json" 2>/dev/null)" || return 1
+  devbox_rented_vm "$p" || return 1
+  printf '%s' "$p"
+}
+
+# A rented VM deletes itself when idle, and its lines stay in .devbox.env, so
+# every later gate probed a dead address and named it unreachable. For each
+# target of the facts $1 that the probe found unreachable and that is a rented
+# VM of this project, one GET asks its provider. A VM the provider reads gone
+# loses its lines in every .devbox.env that names it and its record, and the run
+# goes on with the other targets. An answer of alive or unknown changes nothing.
+# GONE_ASKED keeps the provider to one read per target per run, however often
+# the run probes; a deployed target has no record and costs no API call. The
+# host-key pin keeps a new VM at the old address from getting the password.
+declare -A GONE_ASKED=() GONE=()
+forget_gone_targets() {
+  local f_name f_kind _rest rc
+  while read -r f_name f_kind _rest; do
+    [ "$f_kind" = unreachable ] || continue
+    [ -z "${GONE_ASKED[$f_name]-}" ] || continue
+    GONE_ASKED[$f_name]=1
+    rc=0
+    rented_vm_of "$f_name" >/dev/null || rc=$?
+    if [ "$rc" -eq 3 ]; then
+      # The project that linked the VM here removed its record: the link alone
+      # is left, and the lines are that project's to remove.
+      if rented_forget_target "$f_name" >/dev/null; then
+        echo "==> devbox: $f_name: the rental that another project linked into this one is gone, so its link was removed"
+      fi
+      continue
+    fi
+    [ "$rc" -eq 0 ] || continue
+    rc=0
+    rented_target_gone "$f_name" || rc=$?
+    [ "$rc" -eq 0 ] || continue
+    GONE[$f_name]=1
+    REJOIN_TEXT[$f_name]="unreachable (its rented VM is gone)"
+    if rented_forget_target "$f_name" >/dev/null; then
+      echo "==> devbox: $f_name: its provider reads its rented VM gone, so its lines were removed from every .devbox.env that named it"
+    else
+      echo "devbox verify: $f_name: its provider reads its rented VM gone, and its lines could not be removed; 'devbox rent status' tries again" >&2
+    fi
+  done <<<"$1"
+}
+
 choose_target() {
   # The target is named in the run file once the probe asks one target alone.
   local probe_target=-
-  [ "${#SELECT_TARGETS[@]}" -ne 1 ] || [ "${#SELECT_RENT[@]}" -ne 0 ] || probe_target="${SELECT_TARGETS[0]}"
+  [ "${#SELECT_TARGETS[@]}" -ne 1 ] || [ "$SELECT_POD" = 1 ] || probe_target="${SELECT_TARGETS[0]}"
   devbox_runfile_phase probe "$probe_target" "$SLUG" "$ROOT" "$RUNFILE_MODE"
   FACTS=""
   if [ "${#SELECT_TARGETS[@]}" -gt 0 ]; then
     FACTS="$(devbox_targets_probe "$GRANT_WANT" "$DEVBOX_MIN_TOKENS" "$PROBE_DIR" "$use_cache" "${SELECT_TARGETS[@]}")" || devbox_die 2
   fi
   newkey_lines "$FACTS"
+  forget_gone_targets "$FACTS"
   SELECTION="$(printf '%s\n' "$FACTS" | sed '/^$/d' | devbox_select)"
   DECISION="${SELECTION##*$'\n'}"
   read -r d_kind d_name d_rule _ <<<"$DECISION"
+  # Rule 4 chose the pod from its record alone. A pod read gone or stale
+  # leaves the choice to the rules after it, as for a checkout with no pod.
+  if [ "$d_kind" = pod ] && ! runpod_pod_usable "$ROOT" "$DEVBOX_PROJECT"; then
+    SELECT_POD=0
+    [ "${#DEVBOX_DEPLOYED[@]}" -gt 0 ] || run_local_no_target
+    SELECTION="$(printf '%s\n' "$FACTS" | sed '/^$/d' | devbox_select)"
+    DECISION="${SELECTION##*$'\n'}"
+    read -r d_kind d_name d_rule _ <<<"$DECISION"
+  fi
 }
 # One line when a forced target queues and another deployed target would start
 # the run now. MEASURED: agents ran `devbox run --target <host>` by habit while
@@ -2192,7 +2232,6 @@ forced_target_hint() {
   [ -n "$FORCE_TARGET" ] && [ "$d_kind" = pick ] && [ "$d_name" = "$FORCE_TARGET" ] || return 0
   read -r _ _ _ verdict secs _ <<<"$DECISION"
   [ "$verdict" != now ] || return 0
-  # A deployed target only: a rented VM is this checkout's own.
   for name in ${DEVBOX_DEPLOYED[@]+"${DEVBOX_DEPLOYED[@]}"}; do
     if [ "$name" = "$FORCE_TARGET" ]; then deployed=1; else others+=("$name"); fi
   done
@@ -2211,20 +2250,6 @@ forced_target_hint() {
   [ "$verdict" != wait ] || estimate="wait ${secs}s"
   echo "devbox: --target $FORCE_TARGET queues (estimate $estimate); $b_name would start now. Drop --target to let devbox choose." >&2
 }
-# A rented VM, provider $1, becomes a target once it answers, and the choice then
-# runs on it alone: rules 1, 2, 3, 5 and 6, as for any forced target. The probe
-# proves its handshake, its health, DEVBOX_REQUIRES and its queue, like a deployed
-# target's. A rented target is never recorded for affinity.
-vm_target() {
-  devbox_runfile_phase rent "$1" "$SLUG" "$ROOT" "$RUNFILE_MODE"
-  rented_ready "$1" || devbox_die "$?"
-  if [ "$VM_ACTION" = up ]; then
-    echo "==> devbox: the $RENTED_WHAT of this checkout is up; no gate ran"
-    devbox_die 0
-  fi
-  SELECT_TARGETS=("$1"); SELECT_RENT=(); SELECT_AFFINITY=""; use_cache=0
-}
-
 # One line per skipped target, never a silent skip. The same lines
 # name each target in the refusal when no target can take the gate.
 skip_lines() {
@@ -2261,8 +2286,9 @@ admission_facts() {
 # installs the release of the client that created it, so its repair is a new
 # VM from this client.
 repair_hint() {
-  if devbox_rented_vm "$1"; then
-    printf "This checkout's %s runs the server half of another client release: 'devbox %s down' deletes it, so that the next run creates one that installs this client's release." "$RENTED_WHAT" "$1"
+  local p
+  if p="$(rented_vm_of "$1")"; then
+    printf "%s is a rented VM, and runs the server half of the client release that rented it: 'devbox rent down %s' deletes it, and 'devbox rent up %s' rents one that installs this client's release." "$1" "$1" "$p"
   else
     printf "Run 'devbox server install' for %s (%s)." "$1" "$(target_addr "$1")"
   fi
@@ -2890,7 +2916,6 @@ JOIN_MAXWAIT=0
 join_start_target() {
   local name="$1" why="" verdict secs tokens jobs queued state pool fits="this ask fits now"
   [ -z "$FORCE_TARGET" ] || why=" (--target $FORCE_TARGET)"
-  ! devbox_rented_vm "$name" || why=" (the rented $RENTED_WHAT of this checkout)"
   [ -n "$why" ] || [ "$name" != "$SELECT_AFFINITY" ] || why=" (the last run of this worktree was here)"
   read -r verdict secs tokens jobs queued <<<"${JOIN_FACT[$name]-}"
   # The pool's state is printed as it was answered, so the reader sees the
@@ -3018,7 +3043,7 @@ run_joins() {
 
 # The ceiling ran out with no grant: every join ends, and rules 4 to 6 apply,
 # as they did when the probe found no target under the ceiling.
-RENT_RUNPOD=0
+RUN_POD=0
 queued_past_ceiling=0
 queue_ceiling() {
   local -a waited=()
@@ -3030,15 +3055,13 @@ queue_ceiling() {
   done
   [ "${#waited[@]}" -gt 0 ] || waited=("${JOINED[@]}")
   join_release_all
-  if [ "${#SELECT_RENT[@]}" -gt 0 ]; then
-    echo "==> devbox: renting ${SELECT_RENT[0]}: no target granted this gate within your DEVBOX_MAX_QUEUE_WAIT of ${QUEUE_WAIT}s"
-    if devbox_rented_vm "${SELECT_RENT[0]}"; then
-      vm_target "${SELECT_RENT[0]}"
-      choose_target
-      decide
-    else
-      RENT_RUNPOD=1
-    fi
+  # One GET first: a pod read gone or stale leaves the run to the rules after it.
+  if [ "$SELECT_POD" = 1 ] && ! runpod_pod_usable "$ROOT" "$DEVBOX_PROJECT"; then
+    SELECT_POD=0
+  fi
+  if [ "$SELECT_POD" = 1 ]; then
+    echo "==> devbox: running on this checkout's RunPod pod: no target granted this gate within your DEVBOX_MAX_QUEUE_WAIT of ${QUEUE_WAIT}s"
+    RUN_POD=1
     return 0
   fi
   if [ "$QUEUE_ACTION" = local ]; then
@@ -3064,13 +3087,13 @@ queue_ceiling() {
 }
 
 # Act on the decision of devbox_select. It returns with WINNER set, or with
-# RENT_RUNPOD=1, which the top level acts on, because devbox-runpod is sourced
+# RUN_POD=1, which the top level acts on, because devbox-runpod is sourced
 # there and nowhere else. Every other end exits.
 decide() {
   local kind name rest
   local -a names=()
   case "$d_kind" in
-    pick|rent|local) skip_lines "==> devbox: " ;;
+    pick|pod|local) skip_lines "==> devbox: " ;;
   esac
   case "$d_kind" in
     pick)
@@ -3091,8 +3114,9 @@ decide() {
       rejoin_arm
       join_targets "${names[@]}"
       run_joins "$QUEUE_WAIT" || queue_ceiling ;;
-    rent)
-      RENT_RUNPOD=1 ;;
+    pod)
+      echo "==> devbox: running on this checkout's RunPod pod: no target can take this gate"
+      RUN_POD=1 ;;
     local)
       # No target is eligible, so a target over the ceiling is never the
       # reason: devbox_select joins those. Returns only when this machine
@@ -3111,7 +3135,7 @@ decide() {
         auth)
           while read -r f_name f_kind f_rest; do
             case "$f_kind" in
-              refused) echo "devbox verify: the gate password was refused by $f_name ($(target_addr "$f_name")). Set the current DEVBOX_GATE_PASSWORD in $DEVBOX_ENV." >&2 ;;
+              refused) echo "devbox verify: the gate password was refused by $f_name ($(target_addr "$f_name")). Set the current $(devbox_target_password_key "$f_name") in $DEVBOX_ENV." >&2 ;;
               hostkey) echo "devbox verify: $f_name: $f_rest" >&2 ;;
             esac
           done <<<"$FACTS" ;;
@@ -3137,12 +3161,12 @@ decide() {
           {
             echo "devbox verify: no target answered:"
             skip_lines "  "
-            echo "  use 'devbox verify --local' to run here, or set DEVBOX_RENT to rent a target."
+            echo "  use 'devbox verify --local' to run here, or run 'devbox rent up <provider>' to rent a target."
           } >&2 ;;
         *)
           {
             refuse_none
-            echo "  raise DEVBOX_MAX_QUEUE_WAIT in $DEVBOX_ENV, set DEVBOX_QUEUE_FULL_ACTION=local to run it here when this machine can, or DEVBOX_RENT=runpod to rent a target."
+            echo "  raise DEVBOX_MAX_QUEUE_WAIT in $DEVBOX_ENV, set DEVBOX_QUEUE_FULL_ACTION=local to run it here when this machine can, or run 'devbox rent up <provider>' to rent targets."
           } >&2 ;;
       esac
       # A fail decision reads `fail <code> <class>`, so the code is the second word.
@@ -3158,26 +3182,20 @@ decide() {
   esac
 }
 
-! devbox_rented_vm "$FORCE_TARGET" || vm_target "$FORCE_TARGET"
 choose_target
 forced_target_hint
-if [ "$d_kind" = rent ] && devbox_rented_vm "$d_name"; then
-  skip_lines "==> devbox: "
-  echo "==> devbox: renting $d_name: no deployed target can take this gate"
-  vm_target "$d_name"
-  choose_target
-fi
 decide
 
-if [ "$RENT_RUNPOD" = 1 ]; then
-  # The rented target owns its own transport and its own EXIT trap, so every
-  # join and the deployed targets' masters are closed first.
+if [ "$RUN_POD" = 1 ]; then
+  # The pod owns its own transport and its own EXIT trap, so every join and
+  # the targets' masters are closed first.
   # The strict map stays armed until devbox-runpod arms its own trap, which
   # applies the same map.
   cleanup_probe
   trap devbox_on_exit EXIT
   devbox_runfile_phase rent runpod
-  [ "$d_kind" != rent ] || echo "==> devbox: renting runpod: no deployed target can take this gate"
+  # Readonly here for the reason the forced pod gate above gives.
+  [ -z "${RUNPOD_KEY:-}" ] || readonly RUNPOD_KEY
   # shellcheck source=/dev/null
   source "$_here/devbox-runpod"
   devbox_die "$?"
@@ -3249,11 +3267,11 @@ esac
 # next run prefers it, and pays an incremental sync there instead of a full one
 # somewhere else. Written once the workspace exists, so a run that fails in the
 # gate still records where its warm workspace is. The record names the target,
-# not the lane: every lane of a worktree there shares its history.
-# A rented target is never recorded: it is gone after its idle time.
-if ! devbox_rented_vm "$TARGET"; then
-  devbox_affinity_write "$TARGET" || echo "devbox verify: could not record $TARGET as this worktree's last target; the next run may choose another" >&2
-fi
+# not the lane: every lane of a worktree there shares its history. A rented VM
+# is recorded too: it serves every checkout of its project until it deletes
+# itself, and a record that names a target the file no longer lists matches
+# no target at the next selection.
+devbox_affinity_write "$TARGET" || echo "devbox verify: could not record $TARGET as this worktree's last target; the next run may choose another" >&2
 held_or_die
 
 # ── the seed ─────────────────────────────────────────────────────────────────
@@ -3267,8 +3285,8 @@ held_or_die
 # A seed never fails the gate. Every outcome is one `==> seed:` line, and the
 # run prepares as before. A host older than the verb refuses it with exit 2 and
 # `unknown verb`. Any other failure, exit 1 for a host fault among them, reads
-# as cold, and the host's own stderr follows. A rented VM holds
-# one workspace, so it has no sibling to copy, and the RunPod path never
+# as cold, and the host's own stderr follows. A rented VM serves every checkout
+# of its project, so it seeds as a deployed target does. The RunPod path never
 # reaches this point.
 seed_workspace() {
   local answer="" rc=0 err="$WIN_DIR/seed.err"
@@ -3283,10 +3301,8 @@ seed_workspace() {
     [ ! -s "$err" ] || sed 's/^/devbox verify: seed: /' "$err" >&2
   fi
 }
-if ! devbox_rented_vm "$TARGET"; then
-  seed_workspace
-  held_or_die
-fi
+seed_workspace
+held_or_die
 
 # ── the workspace's OOM counter, before the gate ─────────────────────────────
 #

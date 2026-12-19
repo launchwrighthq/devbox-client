@@ -786,21 +786,23 @@ printf 'DEVBOX_GATE_PASSWORD=fixture-gate-password\n' >"$CO/.devbox.env"
 run_status
 assert_eq "2" "$rc" "a .devbox.env with no target and no rental: exit 2"
 assert_ok "and the refusal names the fix" \
-  contains "no target to show: set DEVBOX_TARGETS or DEVBOX_RENT in .devbox.env" "$err"
+  contains "no target to show: set DEVBOX_TARGETS in .devbox.env, or run 'devbox rent up <provider>'" "$err"
 rm -f "$CO/.devbox.env"
 run_status
 assert_eq "2" "$rc" "a checkout with no .devbox.env: exit 2"
 assert_ok "with the same refusal" contains "no target to show" "$err"
 printf '%s\n' "$ENV_BOTH" >"$CO/.devbox.env"
 
-# A provider the file names is never left out in silence. With
-# no key it is not asked, and its line says so. tests/test-devbox-status-rentals.sh
-# covers a provider with a key, against a fake API.
-printf 'DEVBOX_RENT=runpod\n' >>"$CO/.devbox.env"
+# A provider the project's rental state folder holds a record of is never
+# left out in silence. With no key it is not asked, and its line says so.
+# tests/test-devbox-status-rentals.sh covers a provider with a key, against a
+# fake API.
+mkdir -p "$CO/.devbox/rented/runpod-fixture"
+printf '{"id":"fixture-pod"}\n' >"$CO/.devbox/rented/runpod-fixture/pod.json"
 run_status
-assert_eq "0" "$rc" "a named provider with no key adds no failure: exit 0"
+assert_eq "0" "$rc" "a recorded provider with no key adds no failure: exit 0"
 assert_eq "runpod    no key in .devbox.env, not checked" "$(printf '%s\n' "$out" | tail -1)" \
   "the provider has its own line after every target"
-printf '%s\n' "$ENV_BOTH" >"$CO/.devbox.env"
+rm -rf "$CO/.devbox/rented"
 
 printf '%d %d\n' "$TESTS_RUN" "$TESTS_FAILED"

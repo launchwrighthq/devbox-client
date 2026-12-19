@@ -452,13 +452,21 @@ assert_fail "D1: and no target was skipped for the ceiling" contains "DEVBOX_MAX
 rm -f "$TMP/probes/"*.probe
 write_env
 
-# ═══ R6: a rented target is never joined ═════════════════════════════════════
-write_env 'DEVBOX_RENT=runpod' 'RUNPOD_KEY=fixture-runpod-key'
+# ═══ the checkout's pod is never joined ══════════════════════════════════
+# A ready pod is rule 4, after every eligible target, so free targets take the
+# gate and the pod is not asked. The record is one `devbox rent up runpod`
+# would leave.
+POD_DIR="$CO/.devbox/rented/runpod-$(bash -c 'source "$1"; devbox_slug "$(devbox_machine_label)" "$(devbox_machine_id)" app "$2"' _ \
+  "$REPO/lib/devbox-lib.sh" "$(git -C "$CO" rev-parse --show-toplevel)")"
+mkdir -p "$POD_DIR"
+printf '{"id":"fixture-pod","cpus":4}\n' >"$POD_DIR/pod.json"
+write_env 'RUNPOD_KEY=fixture-runpod-key'
 FAKE_GRANT="$A_VPS1:1 $A_VPS2:1" verify
-assert_eq "0" "$rc" "R6: DEVBOX_RENT set and free deployed targets: the run completes"
+assert_eq "0" "$rc" "R6: a ready pod and free deployed targets: the run completes"
 assert_ok "R6: on a deployed target" contains "GATE RAN ON $A_LAN1" "$out"
 assert_eq "0" "$(wc -l <"$CURL_LOG" | tr -d ' ')" "R6: no provider call was made"
-assert_fail "R6: nothing was rented" contains "renting" "$out"
+assert_fail "R6: the pod was not used" contains "RunPod pod" "$out"
+rm -rf "$CO/.devbox/rented"
 write_env
 
 # ═══ D11: a preparation past the prep limit queues once more ════════════════

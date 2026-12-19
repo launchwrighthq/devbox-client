@@ -58,12 +58,30 @@ hetzner_settings() {
     RENTED_NO_CAPACITY="HTTP 412 resource_unavailable"
 }
 
-# 8 random bytes, not RunPod's 16: Hetzner takes a server name as a hostname, and a
-# hostname label holds at most 63 characters.
-hetzner_name() { rented_name devbox-hz 8; }
+hetzner_short() { echo hz; }
 
+# devbox-<project>-<target>-<4 hex>: Hetzner takes a server name as a hostname,
+# and a hostname label holds at most 63 characters.
+hetzner_name() { rented_vm_name; }
+
+# The name of this client's servers, and the name an older client gave a
+# server of one worktree, `devbox-hz-<laptop>-<owner hash>-<16 hex>`. A legacy
+# record keeps its name, and `devbox rent down --all` still deletes its server.
 hetzner_owner_name() {
+  [[ "${#1}" -le 63 && "$1" =~ ^devbox-[a-z0-9-]{1,50}-hz[0-9]{1,4}-[a-f0-9]{4}$ ]] ||
+    hetzner_legacy_name "$1"
+}
+hetzner_legacy_name() {
   [[ "$1" =~ ^devbox-hz-[a-z0-9][a-z0-9-]{0,7}-[a-f0-9]{10}-[a-f0-9]{16}$ ]]
+}
+
+# A Hetzner label value holds letters, digits, dashes, underscores and dots, 63
+# at most, and starts and ends with a letter or a digit.
+hetzner_label_value() {
+  local value="${1:0:63}"
+  value="${value#"${value%%[a-z0-9]*}"}"
+  value="${value%"${value##*[a-z0-9]}"}"
+  printf '%s\n' "$value"
 }
 
 # The caller of devbox status sets RENTED_DIR to its own private directory for
@@ -76,11 +94,15 @@ hetzner_api() {
 
 # The create JSON. The image is Hetzner's own debian-13: no snapshot, which went
 # stale at every protocol release and lived in the one Hetzner project that made it.
+# The labels name the project and the owner hash, so the console shows whose
+# server it is, and hetzner_owned proves ownership without the laptop's name.
 hetzner_request_body() {
   local name="$1" type="$2" ud="$3"
   jq -n --arg name "$name" --arg type "$type" --arg location "$DEVBOX_HETZNER_LOCATION" --rawfile ud "$ud" \
+    --arg project "$(hetzner_label_value "$RENTED_PROJECT")" --arg owner "$RENTED_OWNER" \
     '{name: $name, server_type: $type, location: $location, image: "debian-13", start_after_create: true,
-      labels: {devbox: "rented"}, public_net: {enable_ipv4: true, enable_ipv6: false}, user_data: $ud}'
+      labels: {devbox: "rented", "devbox-project": $project, "devbox-owner": $owner},
+      public_net: {enable_ipv4: true, enable_ipv6: false}, user_data: $ud}'
 }
 
 # `<id> <address|-> <hourly|-> EUR`. Hetzner answers a type with no capacity in
@@ -115,8 +137,22 @@ hetzner_state() {
 
 hetzner_endpoint() { jq -r '.server.public_net.ipv4.ip // empty' <<<"$1"; }
 
+# The server is this laptop's: the devbox label, and the owner label of this
+# machine id. A server of an older client carries no owner label, so its exact
+# name, the one its legacy record holds, is the proof, as it was then.
 hetzner_owned() {
-  jq -e --arg name "$2" '.server.name == $name and .server.labels.devbox == "rented"' <<<"$1" >/dev/null
+  local owner
+  owner=$(rented_owner_hash) || return 1
+  if hetzner_legacy_name "$2"; then
+    jq -e --arg name "$2" '.server.name == $name and .server.labels.devbox == "rented"' <<<"$1" >/dev/null
+  else
+    jq -e --arg owner "$owner" '.server.labels.devbox == "rented" and .server.labels["devbox-owner"] == $owner' <<<"$1" >/dev/null
+  fi
+}
+
+# Server $2 of a hetzner_list_rentals answer $1, in the shape hetzner_get prints.
+hetzner_from_list() {
+  jq -c --argjson id "$2" '[.servers[]? | select(.id == $id)][0] // empty | {server: .}' <<<"$1"
 }
 
 # The server id of a record whose create answer was lost, found by its exact

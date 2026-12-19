@@ -36,8 +36,8 @@ usage: devbox <command> [args]
                          change since it passed is carried; --local runs it here,
                          with DEVBOX_SETUP first under CI or with --setup, and
                          never with --no-setup,
-                         --target joins one target from .devbox.env, runpod,
-                         hetzner or digitalocean; --full carries nothing, --changed carries what it
+                         --target joins one target from .devbox.env, or runpod,
+                         this checkout's pod; --full carries nothing, --changed carries what it
                          can; --fresh is --full and discards the ledger of a stopped
                          gate; --step runs only that step; --plan prints the plan
                          and runs nothing
@@ -63,10 +63,16 @@ usage: devbox <command> [args]
   cancel                 cancel this checkout's running gate, here and on its target
   run [--target <name>] -- <command>
                          run one command in this checkout's workspace on a target, never here
-  runpod up|status|down   manage this checkout's temporary CPU rental
-  hetzner up|status|down  manage this checkout's rented Hetzner server
-  digitalocean up|status|down
-                         manage this checkout's rented DigitalOcean droplet
+  rent up <provider> [--count N] [--into <checkout>]... [--hours H]
+                         rent VMs for this project (hetzner, digitalocean) and
+                         write each as a target into .devbox.env and the file of
+                         each --into checkout, or make this checkout's pod (runpod)
+  rent status [<provider>]
+                         list the project's rentals; a VM the provider reads
+                         gone leaves every .devbox.env that names it
+  rent down [<target>... | runpod | --all]
+                         delete rentals, confirm each delete, remove their lines
+  runpod up|status|down  devbox rent up|status|down runpod
   compare [--target <name>]  run both gates and diff the outcomes, not the clock
   gc <root>...           remove workspaces whose local checkout is gone, on every target
   doctor                 check every prerequisite and every target, and print what to fix
@@ -125,9 +131,12 @@ case "${1:-}" in
   ci)      shift; runnable "$LIBEXEC/devbox-ci" "$@"; exec "$LIBEXEC/devbox-ci" "$@" ;;
   setup)   shift; runnable "$LIBEXEC/devbox-setup" "$@"; exec "$LIBEXEC/devbox-setup" "$@" ;;
   cancel)  shift; runnable "$LIBEXEC/devbox-cancel" "$@"; exec "$LIBEXEC/devbox-cancel" "$@" ;;
+  rent)    shift; runnable "$LIBEXEC/devbox-rent" "$@"; exec "$LIBEXEC/devbox-rent" "$@" ;;
   runpod) shift; runnable "$LIBEXEC/devbox-runpod" "$@"; exec "$LIBEXEC/devbox-runpod" "$@" ;;
-  hetzner) shift; runnable "$LIBEXEC/devbox-hetzner" "$@"; exec "$LIBEXEC/devbox-hetzner" "$@" ;;
-  digitalocean) shift; runnable "$LIBEXEC/devbox-digitalocean" "$@"; exec "$LIBEXEC/devbox-digitalocean" "$@" ;;
+  # The per-checkout rental commands are gone: `devbox rent` rents for the
+  # whole project. A script that still calls one learns the new command.
+  hetzner|digitalocean)
+    echo "devbox: unknown command: $1. Run 'devbox rent up $1', 'devbox rent status' or 'devbox rent down <target>' instead." >&2; usage >&2; exit 2 ;;
   compare) shift; runnable "$LIBEXEC/devbox-compare" "$@"; exec "$LIBEXEC/devbox-compare" "$@" ;;
   gc)      shift; runnable "$LIBEXEC/devbox-gc" "$@"; exec "$LIBEXEC/devbox-gc" "$@" ;;
   doctor)  shift; runnable "$LIBEXEC/devbox-doctor"; exec "$LIBEXEC/devbox-doctor" ;;

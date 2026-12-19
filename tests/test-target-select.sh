@@ -41,12 +41,12 @@ fact() {
 }
 
 # The defaults every case starts from, one worked example: two deployed
-# targets in this order, no rental, the fail action.
+# targets in this order, no pod, the fail action.
 reset_select() {
   SELECT_TARGETS=(lan1 cloud1)
   SELECT_AFFINITY=""
   SELECT_GRACE=0
-  SELECT_RENT=()
+  SELECT_POD=0
   SELECT_ACTION=fail
   SELECT_LIB="$LIB"
   SELECT_MIN=4
@@ -161,24 +161,29 @@ assert_eq "pick cloud1 3 wait 700 4/20 1/4 0" "$(decision)" \
   "every target over the ceiling: the run joins them all, and the ceiling ends the wait"
 assert_eq "lan1 cloud1" "$(joins)" "both are joined"
 
-# ── rule 4: the first rented target ──────────────────────────────────────────
+# ── rule 4: this checkout's ready RunPod pod ─────────────────────────────────
 reset_select
-SELECT_RENT=(runpod)
+SELECT_POD=1
 HEALTH=down REASON="docker" run_select "lan1 unreachable no answer in 3s" "$(HEALTH=down REASON=docker fact cloud1 now 0)"
-assert_eq "rent runpod" "$(decision)" "example 4: in a cafe, the public target is down and DEVBOX_RENT rents (rule 4)"
+assert_eq "pod runpod" "$(decision)" "example 4: in a cafe, the public target is down and the checkout's pod takes the gate (rule 4)"
 assert_ok "the down target is named with the watchdog's reason" \
   contains "skip cloud1 unhealthy skipped: down (docker)" "$out"
 assert_ok "and the unreachable one too" contains "skip lan1 unreachable" "$out"
 
 reset_select
-SELECT_RENT=(runpod)
+SELECT_POD=1
 SELECT_ACTION=local
 HEALTH=degraded REASON="disk 93%" run_select "$(HEALTH=degraded REASON="disk 93%" fact lan1 now 0)" "cloud1 unreachable no answer in 3s"
-assert_eq "rent runpod" "$(decision)" "a rental comes before the laptop"
+assert_eq "pod runpod" "$(decision)" "the pod comes before the laptop"
+
+reset_select
+SELECT_POD=1
+run_select "$(fact lan1 wait 900)" "cloud1 unreachable no answer in 3s"
+assert_ok "an eligible target comes before the pod, even one over the ceiling" contains "pick lan1 3" "$(decision)"
 
 reset_select
 run_select "$(HEALTH=degraded REASON="disk 93%" fact lan1 now 0)" "cloud1 unreachable no answer in 3s"
-assert_eq "fail 8 none" "$(decision)" "with no DEVBOX_RENT, nothing is rented"
+assert_eq "fail 8 none" "$(decision)" "with no pod, nothing takes the gate: a gate never rents"
 
 # ── rule 5: the laptop, with DEVBOX_QUEUE_FULL_ACTION=local ──────────────────
 reset_select
@@ -209,10 +214,10 @@ assert_ok "an unreachable target and a busy one over the ceiling: the busy one i
 
 # ── a failure on EVERY target keeps its old code ─────────────────────────────
 reset_select
-SELECT_RENT=(runpod)
+SELECT_POD=1
 run_select "$(P=99 fact lan1 now 0)" "$(P=99 fact cloud1 now 0)"
 assert_eq "fail 5 handshake" "$(decision)" \
-  "a handshake mismatch on every target exits 5, before a rental, so the operator learns a deploy is due"
+  "a handshake mismatch on every target exits 5, before the pod, so the operator learns a deploy is due"
 assert_ok "and each target names the two protocol integers" \
   contains "skip lan1 handshake skipped: the protocol integers differ: this client speaks $PROTO, the server speaks 99" "$out"
 reset_select
@@ -237,10 +242,10 @@ assert_ok "an image short on ONE target skips it" contains "pick cloud1 3" "$(de
 assert_ok "with its own line" \
   contains "skip lan1 requires skipped: its workspace image does not satisfy DEVBOX_REQUIRES" "$out"
 reset_select
-SELECT_RENT=(runpod)
+SELECT_POD=1
 run_select "lan1 refused Permission denied (password)." "cloud1 refused Permission denied (password)."
 assert_eq "fail 3 auth" "$(decision)" \
-  "a refused gate password on every target exits 3, never a silent skip and never a rental"
+  "a refused gate password on every target exits 3, never a silent skip and never the pod"
 reset_select
 run_select "lan1 hostkey the host key of lan1 differs" "$(fact cloud1 now 0)"
 assert_ok "a changed host key on one target skips it" contains "pick cloud1 2" "$(decision)"
@@ -254,10 +259,10 @@ assert_eq "fail 8 never" "$(decision)" \
 assert_ok "and each line names the total and DEVBOX_MIN_TOKENS" \
   contains "skip lan1 never skipped: its pool holds 20 token(s) in all, and can never grant DEVBOX_MIN_TOKENS=32" "$out"
 reset_select
-SELECT_RENT=(runpod)
+SELECT_POD=1
 run_select "$(P=99 fact lan1 now 0)" "$(fact cloud1 now 0)" "cloud1 requires 1"
-assert_eq "rent runpod" "$(decision)" \
-  "two DIFFERENT failures are not the same failure on every target, so the rental still applies"
+assert_eq "pod runpod" "$(decision)" \
+  "two DIFFERENT failures are not the same failure on every target, so the pod still applies"
 ( unset DEVBOX_PROTOCOL_VERSION
   reset_select
   run_select "$(fact lan1 now 0)" "$(fact cloud1 now 0)"
@@ -662,8 +667,8 @@ rm -f "$TMP/run/devbox/unreachable-"*
 
 # GNU timeout bounds every ssh of the probe. A laptop without it (stock macOS)
 # saw every master open exit 127: each target read as unreachable and entered
-# the cache, and rule 4 rented a paid server on every run. The missing tool is
-# a refused setup, exit 2, before anything is cached or rented.
+# the cache, and an older client rented a paid server on every run. The missing
+# tool is a refused setup, exit 2, before anything is cached or rented.
 mkdir -p "$TMP/notimeout"
 IFS=: read -ra _path_dirs <<<"$TMP/bin:$PATH"
 for _d in "${_path_dirs[@]}"; do
@@ -673,7 +678,7 @@ for _d in "${_path_dirs[@]}"; do
   done
 done
 cp "$CO/.devbox.env" "$TMP/env.keep"
-printf 'DEVBOX_RENT=runpod\nRUNPOD_KEY=fixture-runpod-key\n' >>"$CO/.devbox.env"
+printf 'RUNPOD_KEY=fixture-runpod-key\n' >>"$CO/.devbox.env"
 : >"$SSH_LOG"
 rc=0
 out="$(cd "$CO" && env PATH="$TMP/notimeout" HOME="$TMP/fakehome" XDG_RUNTIME_DIR="$TMP/run" DEVBOX_LOCK_WAIT=5 \

@@ -198,9 +198,9 @@ _devbox_cancel_send() {
 # be gone while its gate is not.
 #
 # Needs devbox_env_load to have run, so devbox_target_use can name the older
-# target; a rented Hetzner target also needs the TARGET_KNOWN_HOSTS and
-# TARGET_SECRET entries devbox-hetzner sets. Returns 1 only when the marker
-# cannot be written; every failure to cancel is one line and return 0.
+# target, a rented VM with its own DEVBOX_TARGET_<NAME>_PASSWORD among them.
+# Returns 1 only when the marker cannot be written; every failure to cancel is
+# one line and return 0.
 devbox_cancel_older() {
   local slug="${1-}" mid="${2-}" run="${3:--}" path n
   local old_pid="" old_ident="" old_run="" old_target=""

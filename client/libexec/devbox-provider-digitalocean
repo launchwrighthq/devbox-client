@@ -55,11 +55,20 @@ digitalocean_settings() {
     RENTED_NO_CAPACITY="HTTP 422, the size is unavailable"
 }
 
-# 8 random bytes, as Hetzner's: a droplet name is its hostname, and a hostname
-# label holds at most 63 characters.
-digitalocean_name() { rented_name devbox-do 8; }
+digitalocean_short() { echo 'do'; }
 
+# devbox-<project>-<target>-<4 hex>: a droplet name is its hostname, and a
+# hostname label holds at most 63 characters.
+digitalocean_name() { rented_vm_name; }
+
+# The name of this client's droplets, and the name an older client gave the
+# droplet of one worktree, `devbox-do-<laptop>-<owner hash>-<16 hex>`. A legacy
+# record keeps its name, and `devbox rent down --all` still deletes its droplet.
 digitalocean_owner_name() {
+  [[ "${#1}" -le 63 && "$1" =~ ^devbox-[a-z0-9-]{1,50}-do[0-9]{1,4}-[a-f0-9]{4}$ ]] ||
+    digitalocean_legacy_name "$1"
+}
+digitalocean_legacy_name() {
   [[ "$1" =~ ^devbox-do-[a-z0-9][a-z0-9-]{0,7}-[a-f0-9]{10}-[a-f0-9]{16}$ ]]
 }
 
@@ -71,25 +80,30 @@ digitalocean_api() {
     rented_http "$DIGITALOCEAN_TOKEN" "$method" "$DO_API$path" "$path" "$body"
 }
 
-# The owner tag of rental $1: the laptop label and the machine hash of its name.
-# A DigitalOcean tag holds letters, digits, colons, dashes and underscores, and a
-# create whose tag holds anything else is refused, so every other character
+# A DigitalOcean tag holds letters, digits, colons, dashes and underscores, and
+# a create whose tag holds anything else is refused, so every other character
 # becomes an underscore.
-digitalocean_owner_tag() {
+digitalocean_tag() { printf '%s\n' "${1//[^A-Za-z0-9:_-]/_}"; }
+
+# The owner tag an older client gave the droplet of legacy rental $1: the
+# laptop label and the machine hash of its name.
+digitalocean_legacy_owner_tag() {
   local owner="${1#devbox-do-}"
-  owner="${owner%-*}"
-  printf 'devbox-owner:%s\n' "${owner//[^A-Za-z0-9_-]/_}"
+  digitalocean_tag "devbox-owner:${owner%-*}"
 }
 
 # The create JSON. The image is DigitalOcean's own debian-13-x64, and no ssh key
 # is named: the client pins the host key it sends in the user data, and sshd on a
-# devbox refuses root passwords.
+# devbox refuses root passwords. The tags name the project and the owner hash,
+# so the console shows whose droplet it is, and digitalocean_owned proves
+# ownership without the laptop's name.
 digitalocean_request_body() {
   local name="$1" size="$2" ud="$3"
   jq -n --arg name "$name" --arg size "$size" --arg region "$DEVBOX_DIGITALOCEAN_REGION" \
-    --arg owner "$(digitalocean_owner_tag "$name")" --rawfile ud "$ud" \
+    --arg project "$(digitalocean_tag "devbox-project:$RENTED_PROJECT")" \
+    --arg owner "$(digitalocean_tag "devbox-owner:$RENTED_OWNER")" --rawfile ud "$ud" \
     '{name: $name, region: $region, size: $size, image: "debian-13-x64", ipv6: false, monitoring: false,
-      tags: ["devbox:rented", $owner], user_data: $ud}'
+      tags: ["devbox:rented", $project, $owner], user_data: $ud}'
 }
 
 # The droplet's public IPv4 address, or nothing while it has none.
@@ -136,9 +150,25 @@ digitalocean_state() {
   esac
 }
 
+# The droplet is this laptop's: the devbox tag, and the owner tag of this
+# machine id. A droplet of an older client carries its laptop label in the
+# owner tag, so its exact name and that tag are the proof, as they were then.
 digitalocean_owned() {
-  jq -e --arg name "$2" --arg owner "$(digitalocean_owner_tag "$2")" \
-    '.droplet.name == $name and any(.droplet.tags[]?; . == "devbox:rented") and any(.droplet.tags[]?; . == $owner)' <<<"$1" >/dev/null
+  local owner
+  if digitalocean_legacy_name "$2"; then
+    jq -e --arg name "$2" --arg owner "$(digitalocean_legacy_owner_tag "$2")" \
+      '.droplet.name == $name and any(.droplet.tags[]?; . == "devbox:rented") and any(.droplet.tags[]?; . == $owner)' <<<"$1" >/dev/null
+    return
+  fi
+  owner=$(rented_owner_hash) || return 1
+  jq -e --arg owner "devbox-owner:$owner" \
+    'any(.droplet.tags[]?; . == "devbox:rented") and any(.droplet.tags[]?; . == $owner)' <<<"$1" >/dev/null
+}
+
+# Droplet $2 of a digitalocean_list_rentals answer $1, in the shape
+# digitalocean_get prints.
+digitalocean_from_list() {
+  jq -c --argjson id "$2" '[.droplets[]? | select(.id == $id)][0] // empty | {droplet: .}' <<<"$1"
 }
 
 # The droplet id of a record whose create answer was lost, found by its exact

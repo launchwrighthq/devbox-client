@@ -46,9 +46,9 @@ GATE_DEST=""
 GATE_ASKPASS=""
 GATE_KNOWN_HOSTS=""
 # The password of the target devbox_gate_target last prepared, when it is not
-# DEVBOX_GATE_PASSWORD. A rented Hetzner server has a password of its own,
-# so the user data that Hetzner stores never holds the password of every
-# deployed target.
+# DEVBOX_GATE_PASSWORD. A rented VM has a password of its own,
+# DEVBOX_TARGET_<NAME>_PASSWORD, so the user data that its provider stores
+# never holds the password of every deployed target.
 GATE_PASSWORD=""
 GATE_PRIV=""
 GATE_OPTS=()
@@ -295,9 +295,9 @@ _gate_word_ok() {
 # Parse one target value and prepare every option. $1 is the value, $2 names
 # where it came from. Returns 2, with a message, when the value is not an
 # address or the pin is missing or malformed. $3, when set, is a known_hosts
-# file that already holds the host's key (a rented Hetzner server, whose key the
-# client made), used in place of devbox's own. $4, when set, is the target's own
-# gate password. $5 is the pin, the SHA256 fingerprint of the host's ed25519
+# file that already holds the host's key (a VM that `devbox rent up` waits for,
+# whose key the client made), used in place of devbox's own. $4, when set, is the
+# target's own gate password. $5 is the pin, the SHA256 fingerprint of the host's ed25519
 # key, and $6 names where the pin came from.
 #
 # The value is an address, or address:port. The user is always devbox-gate, so
