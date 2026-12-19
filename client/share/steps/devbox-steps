@@ -39,7 +39,8 @@
 # environment before any step starts, or a ledger or a log that cannot be
 # written once steps run, 143 after SIGTERM and 130 after SIGINT.
 #
-# stdout: one line when a step starts, ends, carries or resumes, one line when
+# stdout: two lines for the collection of a step with a `collect` line, one
+# line when a step starts, ends, carries or resumes, one line when
 # a wave of a step that runs in waves starts, one line the
 # first time the grant holds runner steps back, one line the first time the
 # memory budget holds a step back, one line the first time a step with
@@ -73,7 +74,7 @@ VITEST_DIR=node_modules/.devbox-ledger
 # ── the plan ─────────────────────────────────────────────────────────────────
 
 NAMES=()
-declare -A MODE=() RUNNER=() AFTER=() CMD=() LINE=() FILES=() TESTS=() DIR=() TRACE=() MEM=() NESTED=() WMIN=()
+declare -A MODE=() RUNNER=() AFTER=() CMD=() LINE=() FILES=() TESTS=() DIR=() TRACE=() MEM=() NESTED=() WMIN=() COLLECT=()
 
 n=0
 while IFS= read -r line || [ -n "$line" ]; do
@@ -182,7 +183,23 @@ while IFS= read -r line || [ -n "$line" ]; do
       [[ "${fields[2]}" =~ ^[1-9][0-9]{0,3}$ ]] || plan_die "$n" "the workers of $name is $(printf '%q' "${fields[2]}"), not a whole number from 1"
       WMIN[$name]="${fields[2]}"
       ;;
-    *) plan_die "$n" "a line starts with step, file, test, memory, cgroup or workers, and this one starts with $(printf '%q' "${fields[0]-}")" ;;
+    collect)
+      # The shard <i>/<n> of a pytest step whose files the client could not
+      # ask its pytest for: this program asks it before any step starts.
+      if [ "${#tabs}" -ne 2 ] || [ "${#fields[@]}" -ne 3 ]; then
+        plan_die "$n" "a collect line has 3 non-empty fields separated by one tab"
+      fi
+      name="${fields[1]}"
+      [ -n "${MODE[$name]+x}" ] || plan_die "$n" "a collect line names $(printf '%q' "$name"), which no step line above it plans"
+      [ "${RUNNER[$name]}" = pytest ] || plan_die "$n" "a collect line names $name, whose runner is not pytest"
+      [ "${MODE[$name]}" = select ] || plan_die "$n" "a collect line names $name, whose plan is ${MODE[$name]}, not select"
+      [ -z "${COLLECT[$name]+x}" ] || plan_die "$n" "the collect of $name is given twice"
+      if ! [[ "${fields[2]}" =~ ^([1-9][0-9]{0,3})/([1-9][0-9]{0,3})$ ]] || [ "${BASH_REMATCH[1]}" -gt "${BASH_REMATCH[2]}" ]; then
+        plan_die "$n" "the shard of $name is $(printf '%q' "${fields[2]}"), not <i>/<n> with 1 <= i <= n"
+      fi
+      COLLECT[$name]="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+      ;;
+    *) plan_die "$n" "a line starts with step, file, test, memory, cgroup, workers or collect, and this one starts with $(printf '%q' "${fields[0]-}")" ;;
   esac
 done <"$DEVBOX_STEPS_PLAN"
 [ "${#NAMES[@]}" -gt 0 ] || die "the plan $DEVBOX_STEPS_PLAN holds no step"
@@ -191,8 +208,9 @@ for name in "${NAMES[@]}"; do
   case "${MODE[$name]}" in
     narrow | select)
       # A narrow or a select step with no file would run the whole suite
-      # under a plan that says it ran a part.
-      [ -n "${FILES[$name]}" ] || plan_die "${LINE[$name]}" "the ${MODE[$name]} step $name has no file line"
+      # under a plan that says it ran a part. A collect step takes its files
+      # from its pytest, and runs none when that collects none of its shard.
+      [ -n "${FILES[$name]}" ] || [ -n "${COLLECT[$name]+x}" ] || plan_die "${LINE[$name]}" "the ${MODE[$name]} step $name has no file line"
       ;;
   esac
   for dep in ${AFTER[$name]}; do
@@ -264,6 +282,109 @@ if [ -n "$LEDGER" ] && [ "$RESUME" = 1 ] && [ -f "$LEDGER" ]; then
   done
 fi
 
+# ── the collection of a pytest shard ─────────────────────────────────────────
+
+STATE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/devbox-steps.XXXXXX")" || die "mktemp -d failed"
+trap 'rm -rf "$STATE_DIR"' EXIT
+
+log_of() { printf '%s/%s.log' "$DEVBOX_STEPS_LOGS" "$1"; }
+stamp() { printf '[%d s]' "$SECONDS"; }
+
+# collected_files <step> <dir> <rc> <output>: the files of the item lines of
+# the output of step <step>'s command with `--collect-only --verbosity=-1`,
+# which exited <rc>, relative to the project directory, sorted, one per line;
+# none for exit 5. Else the reason on stdout and status 1. This is the rule of
+# devbox_plan_collected in devbox-plan, written twice because this program
+# crosses into the workspace alone. tests/test-shard-collect.sh holds the two
+# copies to one answer on every case.
+collected_files() {
+  local step="$1" dir="$2" rc="$3" out="$4" base paths p ok
+  case "$rc" in
+    5) return 0 ;;
+    0) ;;
+    *) echo "it exited $rc"; return 1 ;;
+  esac
+  paths="$(awk '/^[^ \t]/ { i = index($0, "::"); if (i > 1) print substr($0, 1, i - 1) }' "$out" | LC_ALL=C sort -u)" \
+    || { echo "its output could not be read"; return 1; }
+  [ -n "$paths" ] || { echo "it exited 0 and listed no test file"; return 1; }
+  base="$dir"
+  while :; do
+    ok=1
+    while IFS= read -r p; do
+      [ -f "$base$p" ] || { ok=0; break; }
+    done <<<"$paths"
+    [ "$ok" = 0 ] || break
+    [ -n "$base" ] || { echo "it listed $p, which is no file under ${dir:-the checkout root} or a folder above it"; return 1; }
+    base="${base%/}"
+    case "$base" in */*) base="${base%/*}/" ;; *) base="" ;; esac
+  done
+  paths="$(while IFS= read -r p; do printf '%s%s\n' "$base" "$p"; done <<<"$paths")"
+  while IFS= read -r p; do
+    case "/$p/" in
+      */../* | */./*) ;;
+      "/$dir"*) continue ;;
+    esac
+    echo "it listed $p, which is outside ${dir:-the checkout root}, the folder of step $step"
+    return 1
+  done <<<"$paths"
+  printf '%s\n' "$paths"
+}
+
+# The client plans a pytest shard on a target by the file name rule, because
+# the workspace's pytest runs after the plan, and pytest runs every file it is
+# handed whatever its testpaths or collect_ignore say. So the step's command
+# runs here with `--collect-only --verbosity=-1` and no file, in its folder,
+# as steps_collect_local of devbox-verify runs it under --local. The shard
+# keeps the files of its file lines that pytest collects. A collected file
+# that no test line names, as one the name rule missed, goes to shard
+# int((k - 1) * n / m) + 1, k its place among the m such files in path order,
+# so each shard of n picks the same files and every collected file runs in one
+# shard. A failed collection fails the step with code 1, the exit of the same
+# failure under --local, and pytest's last lines, and runs no file: the
+# plan's list would run the files the project leaves out.
+declare -A COLLECT_FAILED=()
+collect_shard() {
+  local name="$1" i n script out rc=0 list kept extras nf nk ne started="$SECONDS"
+  read -r i n <<<"${COLLECT[$name]}"
+  script="$STATE_DIR/$name.collect.sh" out="$STATE_DIR/$name.collect.out"
+  printf '%s --collect-only --verbosity=-1\n' "${CMD[$name]}" >"$script" || die "cannot write $script"
+  echo "$(stamp) $name asks pytest which test files it collects for shard $i/$n"
+  (cd "./${DIR[$name]}" && exec bash "$script") </dev/null >"$out" 2>&1 || rc=$?
+  if ! list="$(collected_files "$name" "${DIR[$name]}" "$rc" "$out")"; then
+    {
+      printf 'devbox-steps: pytest could not list the test files of %s for shard %s/%s: %s, so it ran no test file. %s in ./%s printed last:\n' \
+        "$name" "$i" "$n" "$list" "\`${CMD[$name]} --collect-only --verbosity=-1\`" "${DIR[$name]}"
+      tail -n 20 "$out" | sed 's/^/  /'
+    } >"$(log_of "$name")" || die "cannot write the log $(log_of "$name")"
+    COLLECT_FAILED[$name]=$((SECONDS - started))
+    return 0
+  fi
+  kept="$(awk 'phase == "c" { if ($0 != "") c[$0] = 1; next } $0 != "" && ($0 in c)' \
+    phase=c <(printf '%s\n' "$list") phase=f <(printf '%s' "${FILES[$name]}"))" || die "cannot read the collection of $name"
+  extras="$(awk -v i="$i" -v n="$n" '
+    phase == "t" { if ($0 != "") t[$0] = 1; next }
+    $0 != "" && !($0 in t) { e[++m] = $0 }
+    END { for (k = 1; k <= m; k++) if (int((k - 1) * n / m) + 1 == i + 0) print e[k] }' \
+    phase=t <(printf '%s' "${TESTS[$name]}") phase=c <(printf '%s\n' "$list"))" || die "cannot read the collection of $name"
+  nf="$(printf '%s' "${FILES[$name]}" | awk '$0 != "" { c++ } END { print c + 0 }')"
+  nk="$(printf '%s' "$kept" | awk '$0 != "" { c++ } END { print c + 0 }')"
+  ne="$(printf '%s' "$extras" | awk '$0 != "" { c++ } END { print c + 0 }')"
+  FILES[$name]="$(printf '%s\n%s\n' "$kept" "$extras" | awk '$0 != ""' | LC_ALL=C sort -u)"
+  if [ -z "${FILES[$name]}" ]; then
+    MODE[$name]=carry
+    echo "$(stamp) $name: pytest collects no test file of shard $i/$n, so it runs none"
+    return 0
+  fi
+  FILES[$name]+=$'\n'
+  echo "$(stamp) $name: shard $i/$n runs the $nk of its $nf planned files that pytest collects, and $ne collected files that no test line names"
+}
+for name in "${NAMES[@]}"; do
+  [ -n "${COLLECT[$name]+x}" ] || continue
+  [ "${MODE[$name]}" != carry ] || continue
+  [ -z "${LEDGER_PASSED[$name]+x}" ] || continue
+  collect_shard "$name"
+done
+
 # The files each runner step is given, repository-relative, one per line
 # (section 5.6, D7). A narrow or a select step runs its file lines. A run step
 # on a resume runs its test lines less the files that passed, so a project's
@@ -288,6 +409,7 @@ for name in "${NAMES[@]}"; do
   [ "${RUNNER[$name]}" != - ] || continue
   [ "${MODE[$name]}" != carry ] || continue
   [ -z "${LEDGER_PASSED[$name]+x}" ] || continue
+  [ -z "${COLLECT_FAILED[$name]+x}" ] || continue
   base=""
   case "${MODE[$name]}" in
     select) base="${FILES[$name]}" ;;
@@ -374,6 +496,7 @@ for name in "${NAMES[@]}"; do
   [ "${MODE[$name]}" != carry ] || continue
   [ -z "${LEDGER_PASSED[$name]+x}" ] || continue
   [ -z "${RESUMED_ALL[$name]+x}" ] || continue
+  [ -z "${COLLECT_FAILED[$name]+x}" ] || continue
   if [ "${TRACE[$name]}" = 1 ]; then
     case "${RUNNER[$name]}" in
       -)
@@ -429,14 +552,8 @@ fi
 
 # ── the steps ────────────────────────────────────────────────────────────────
 
-STATE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/devbox-steps.XXXXXX")" || die "mktemp -d failed"
-trap 'rm -rf "$STATE_DIR"' EXIT
-
 declare -A STATUS=() PID=() SECS=() CODE=() OUTCOME=()
 for name in "${NAMES[@]}"; do STATUS[$name]=pending; done
-
-log_of() { printf '%s/%s.log' "$DEVBOX_STEPS_LOGS" "$1"; }
-stamp() { printf '[%d s]' "$SECONDS"; }
 
 trace_dir_of() { printf '%s/trace/%s' "$DEVBOX_STEPS_LOGS" "$1"; }
 
@@ -1250,8 +1367,8 @@ fatal() {
   exit 2
 }
 
-# Carried and resumed steps end before the first fork, so a step after one of
-# them starts at once.
+# Carried and resumed steps, and a shard whose collection failed, end before
+# the first fork, so a step after one of them starts at once.
 for name in "${NAMES[@]}"; do
   if [ "${MODE[$name]}" = carry ]; then
     STATUS[$name]=ended OUTCOME[$name]=carried SECS[$name]=0 CODE[$name]=0
@@ -1262,6 +1379,11 @@ for name in "${NAMES[@]}"; do
   elif [ -n "${RESUMED_ALL[$name]+x}" ]; then
     STATUS[$name]=ended OUTCOME[$name]=resumed SECS[$name]=0 CODE[$name]=0
     echo "$(stamp) $name resumed: every file it runs passed in an earlier run of this gate"
+  elif [ -n "${COLLECT_FAILED[$name]+x}" ]; then
+    STATUS[$name]=ended OUTCOME[$name]=fail SECS[$name]="${COLLECT_FAILED[$name]}" CODE[$name]=1
+    ledger_step "$name" start
+    ledger_step "$name" fail "${SECS[$name]}"
+    echo "$(stamp) $name failed (${SECS[$name]} s, code 1): pytest could not list its test files"
   fi
 done
 

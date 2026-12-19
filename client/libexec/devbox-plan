@@ -31,7 +31,8 @@
 #                          or empty
 #   PLAN_COLLECTED         for a pytest step under PLAN_SHARD, the test files
 #                          pytest collected (devbox_plan_collected); unset when
-#                          pytest was not asked
+#                          pytest was not asked, and then the plan holds a
+#                          `collect` line for the step runner to ask it
 
 # shellcheck source=client/libexec/devbox-record
 declare -F devbox_record_find_pass >/dev/null || source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/devbox-record"
@@ -1399,13 +1400,14 @@ _devbox_plan_test_sets() {
 # the checkout root, the current directory, once and sorted. Exit 5, no test
 # collected, is no file. Any other exit, an exit 0 with no item line, a file
 # that is not there and a file outside the step's folder, which the runner
-# cannot name from that folder, return 1 with PLAN_COLLECT_WHY.
+# cannot name from that folder, return 1 with PLAN_COLLECT_WHY. The step
+# runner holds the same rule as collected_files, for a shard on a target.
 #
 # MEASURED in a consumer's CI: a shard of the name rule's list handed pytest
 # test files outside its testpaths and test files that its conftest's
-# collect_ignore left out. pytest runs every file it is handed, so two of
-# eleven jobs failed on modules only another environment has, while the
-# unsharded step, where pytest chose its files, passed.
+# collect_ignore left out. pytest runs every file it is handed, so jobs
+# failed on modules only another environment has, while the unsharded step,
+# where pytest chose its files, passed.
 # shellcheck disable=SC2034 # PLAN_COLLECT_WHY is read by devbox-verify's steps_collect_local
 devbox_plan_collected() {
   local step="$1" rc="$2" out="$3" dir="${STEP_DIR[$1]-}" base paths p ok
@@ -1669,7 +1671,7 @@ _devbox_plan_run_reason() {
 
 # Print the plan of section 5.6 for the rerun setting $1 (changed or full) over
 # the manifest $2 (devbox_sync_manifest's lines): one `step` line per step,
-# then the `file`, `test`, `memory`, `cgroup` and `workers` lines. With step names after $2, only those are
+# then the `file`, `test`, `memory`, `cgroup`, `workers` and `collect` lines. With step names after $2, only those are
 # planned, and an `after` name that is not planned is dropped, because that
 # step never runs and the runner would wait on it forever.
 #
@@ -1692,8 +1694,8 @@ _devbox_plan_run_reason() {
 devbox_plan_build() {
   local rerun="$1" manifest="$2" step var action key run after a b64 f mode trace rc
   local _plan_version _plan_config _plan_forward _plan_files _plan_reason _plan_why _plan_tests _plan_new _plan_shard _plan_branch _plan_narrow_why
-  local shard_step="" shard_i="" shard_n=""
-  local -a steps afters step_lines=() file_lines=() test_lines=() memory_lines=() cgroup_lines=() workers_lines=()
+  local shard_step="" shard_i="" shard_n="" collect
+  local -a steps afters step_lines=() file_lines=() test_lines=() memory_lines=() cgroup_lines=() workers_lines=() collect_lines=()
   local -A _plan_freason=() _plan_mapfiles=() _plan_uncollected=()
   shift 2
   case "$rerun" in
@@ -1769,7 +1771,7 @@ devbox_plan_build() {
     _devbox_plan_learn "$step"
     key="$(_devbox_plan_key "$manifest" "$step")" \
       || { echo "devbox verify: could not compute the key of step $step, so no plan was made" >&2; return 1; }
-    _plan_files="" _plan_reason="" _plan_why="" _plan_tests="" _plan_new="" _plan_narrow_why="" mode=full
+    _plan_files="" _plan_reason="" _plan_why="" _plan_tests="" _plan_new="" _plan_narrow_why="" mode=full collect=0
     unset _plan_shard
     _plan_freason=()
     if [ -n "${STEP_RUNNER[$step]-}" ]; then
@@ -1779,12 +1781,14 @@ devbox_plan_build() {
         # The files pytest collected replace the name rule's, so a shard runs
         # what the unsharded step runs. Only a gate that runs on this machine
         # can ask the step's own pytest before it plans: a target's pytest
-        # lives in its workspace, set up after the plan.
+        # lives in its workspace, set up after the plan. There the plan's
+        # `collect` line has the step runner ask that pytest and keep the
+        # files of this shard that it collects.
         if [ "${STEP_RUNNER[$step]}" = pytest ]; then
           if [ -n "${PLAN_COLLECTED+x}" ]; then
             _plan_tests="$PLAN_COLLECTED"
           else
-            echo "devbox verify: shard $shard_i/$shard_n of step $step splits the test files of pytest's file name rule, because pytest did not list its files for this plan, so pytest also runs a file that its testpaths, --ignore or collect_ignore leave out; devbox verify --local without --plan asks pytest for the list" >&2
+            collect=1
           fi
         fi
         _devbox_plan_shard "$step" "$shard_i" "$shard_n" \
@@ -1828,7 +1832,9 @@ devbox_plan_build() {
         [ -z "$f" ] || _plan_freason[$f]="shard $shard_i/$shard_n"
       done <<<"$_plan_shard"
     fi
-    if [ "$mode" = shard ] && [ "$action" = select ] && [ -z "$_plan_files" ]; then
+    # A shard that collects in the workspace runs there with no file of the
+    # name rule too: a collected file that rule missed may belong to it.
+    if [ "$mode" = shard ] && [ "$action" = select ] && [ -z "$_plan_files" ] && [ "$collect" = 0 ]; then
       action=carry _plan_reason="shard $shard_i/$shard_n holds no test file"
     fi
     [ "$mode" != shard ] || _plan_reason="shard $shard_i/$shard_n: $_plan_reason"
@@ -1857,6 +1863,7 @@ devbox_plan_build() {
     [ -z "${STEP_MEMORY[$step]-}" ] || memory_lines+=("$(printf 'memory\t%s\t%s' "$step" "${STEP_MEMORY[$step]}")")
     [ -z "${STEP_CGROUP[$step]-}" ] || cgroup_lines+=("$(printf 'cgroup\t%s\t%s' "$step" "${STEP_CGROUP[$step]}")")
     [ -z "${STEP_WORKERS[$step]-}" ] || workers_lines+=("$(printf 'workers\t%s\t%s' "$step" "${STEP_WORKERS[$step]}")")
+    [ "$collect" = 0 ] || [ "$action" = carry ] || collect_lines+=("$(printf 'collect\t%s\t%s/%s' "$step" "$shard_i" "$shard_n")")
     # shellcheck disable=SC2034 # PLAN_MODE and PLAN_TRACE are read by devbox-verify's record
     PLAN_ACTION[$step]="$action" PLAN_MODE[$step]="$mode" PLAN_TRACE[$step]="$trace"
     PLAN_REASON[$step]="$_plan_reason" PLAN_NFILES[$step]=0
@@ -1878,14 +1885,22 @@ devbox_plan_build() {
   [ "${#memory_lines[@]}" -eq 0 ] || printf '%s\n' "${memory_lines[@]}"
   [ "${#cgroup_lines[@]}" -eq 0 ] || printf '%s\n' "${cgroup_lines[@]}"
   [ "${#workers_lines[@]}" -eq 0 ] || printf '%s\n' "${workers_lines[@]}"
+  [ "${#collect_lines[@]}" -eq 0 ] || printf '%s\n' "${collect_lines[@]}"
 }
 
 # Print the plan that devbox_plan_build made for a person, for --plan: one line
 # per step, `<name>  <action>  <reason>`, then, under a narrow or select step,
 # one line per file, `  <path>  <reason>` (learned-selection spec, section 3).
-# The action of a narrow or select step carries its file count.
+# The action of a narrow or select step carries its file count. A pytest shard
+# that pytest did not list its files for gets one line on stderr that says so.
 devbox_plan_print() {
-  local step action f
+  local step action f i n
+  if [ -n "${PLAN_SHARD:-}" ] && [ -z "${PLAN_COLLECTED+x}" ]; then
+    read -r step i n <<<"$PLAN_SHARD"
+    if [ "${STEP_RUNNER[$step]-}" = pytest ] && [ "${PLAN_ACTION[$step]-}" != carry ]; then
+      echo "devbox verify: this --plan splits the test files of pytest's file name rule for shard $i/$n of step $step; a run asks the step's pytest which files it collects, in the workspace of a target or on this machine under --local, and runs only the collected files of the shard" >&2
+    fi
+  fi
   for step in "${PLAN_STEPS[@]}"; do
     action="${PLAN_ACTION[$step]}"
     case "$action" in narrow|select) action+=" ${PLAN_NFILES[$step]} files" ;; esac
