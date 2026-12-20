@@ -25,6 +25,8 @@
 # brings. The list once missed devbox-digitalocean/: an rsync with these rules over
 # fake files sent .git/devbox-digitalocean/ and worktrees/<name>/devbox-digitalocean/,
 # so a droplet's gate password reached every workspace the checkout synced to.
+# They are `H` rules, never `-` rules: a `-` rule also protects the receiver's copy
+# from `--delete`, so a record an older client had sent stayed in the workspace.
 # /.devbox/rented/ is the project's rental state, and the sync sends gitignored files.
 # The P rules protect the caches that make a warm run fast. node_modules and
 # .venv are rebuilt by devbox_setup, never synced: each is hundreds of MB,
@@ -58,12 +60,25 @@
 # only a nested `node_modules` in them, and the project's module check failed on each one
 # for a missing manifest. A live folder's node_modules stays protected.
 devbox_sync_filters() {
+  # A main checkout sends its .git in the tree, so it gets the allow list of the
+  # common-dir push in devbox_sync, with its index and no worktree folder. That
+  # comment holds the incident. `H` hides on the sender alone, so on the receiver
+  # a project's exclude line such as `logs/`, a protect rule, kept an older
+  # client's copy of .git/logs from `--delete`. `R` lets the receiver delete every
+  # entry outside the list, and these rules come before every protect rule but the
+  # rental hides. Those stay first: an older client kept a rental record, with a
+  # pod's ssh key or a gate password, in its git dir, which for a submodule is
+  # .git/modules/<sub>/, and the include of modules/ would send it. In a linked
+  # worktree .git is a file, and no rule here matches it.
+  devbox_sync_git_rules /.git
   DEVBOX_SYNC_FILTERS=(
+    --filter='H devbox-runpod/' --filter='H devbox-hetzner/' --filter='H devbox-digitalocean/'
+    "${DEVBOX_SYNC_GIT_RULES[@]}" --filter='+ /.git/index' --filter='+ /.git/sharedindex.*'
+    --filter='H /.git/*' --filter='R /.git/*'
     --filter='Pp node_modules/' --filter='Pp .venv/'
     --filter='-p .venv' --filter='-p node_modules'
     --filter='Pp .mypy_cache/' --filter='Pp .pytest_cache/' --filter='Pp .ruff_cache/'
     --filter='P /.git-common/'
-    --filter='-p devbox-runpod/' --filter='-p devbox-hetzner/' --filter='-p devbox-digitalocean/'
     --filter='-p /.devbox/rented/'
     --filter='+ .env*.example' --filter='-p .env*' --filter='-p .devbox.env'
     --filter='-p *.pem' --filter='-p *.key' --filter='-p /vendor/devbox/' --filter='-p /.build/'
@@ -72,6 +87,19 @@ devbox_sync_filters() {
     --filter='-p /.claude/settings.local.json' --filter='-p /.claude/logs/' --filter='-p /.claude/state/' --filter='-p /.claude/worktrees/'
   )
   devbox_sync_exclude_filters
+}
+
+# git's own entries of a git dir, as rsync include rules under the prefix $1:
+# empty for the common dir a linked worktree pushes, /.git for a main checkout.
+# One list for both routes, so the two cannot drift. reftable/ holds every ref
+# of a repository in the reftable format, where refs/ is only a placeholder.
+devbox_sync_git_rules() {
+  local e
+  DEVBOX_SYNC_GIT_RULES=()
+  for e in HEAD config config.worktree packed-refs shallow 'objects/***' 'refs/***' \
+    'reftable/***' 'info/***' 'modules/***'; do
+    DEVBOX_SYNC_GIT_RULES+=(--filter="+ $1/$e")
+  done
 }
 
 # The project's own exclude file, one perishable rule per line, read the way
@@ -138,9 +166,20 @@ if [ -f "$ROOT/.git" ]; then
   # laptop uplink that several parallel syncs shared. The pool held each of those
   # gates' grants idle at 0.0 cores for many minutes. `H` hides it from the
   # sender only, so `--delete` also removes the copy an older client sent.
-  devbox_sync_push .git-common -a --delete "${rsync_args[@]}" --exclude='devbox-runpod/' --exclude='devbox-hetzner/' \
-    --exclude='devbox-digitalocean/' \
-    --filter='H /devbox/' --filter="+ /worktrees/$WORKTREE/***" --filter='H /worktrees/*' \
+  #
+  # Other tools write into the git dir too: an agent tool's land-gate logs, another
+  # tool's worktree archive. Each travelled with every gate, and a folder that a tool
+  # rewrote during a sync could end it with rsync exit 24. MEASURED: a dry run of one
+  # main checkout found most of the entries it would send under .git/, among them the
+  # folders of every other worktree. A block list fails again with the next tool, so
+  # the push sends git's own entries and hides every other one. The rental hides
+  # stay first, because the include of this worktree's folder would send the record
+  # an older client kept in it.
+  devbox_sync_git_rules ""
+  devbox_sync_push .git-common -a --delete "${rsync_args[@]}" --filter='H devbox-runpod/' --filter='H devbox-hetzner/' \
+    --filter='H devbox-digitalocean/' \
+    "${DEVBOX_SYNC_GIT_RULES[@]}" --filter='+ /worktrees/' --filter="+ /worktrees/$WORKTREE/***" \
+    --filter='H /worktrees/*' --filter='H /*' \
     "$GIT_COMMON/"
 fi
 # The two gitdir pointers, the common dir's info/exclude, and the repair of a

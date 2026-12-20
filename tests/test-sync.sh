@@ -155,6 +155,11 @@ echo private > "$TMP/source/.devbox/rented/hz1.json"
 mkdir -p "$TMP/source/.git/devbox-runpod" "$TMP/source/.git/devbox-hetzner"
 echo private > "$TMP/source/.git/devbox-runpod/key"
 echo private > "$TMP/source/.git/devbox-hetzner/gate-password"
+# A submodule's git dir is .git/modules/<sub>/, so an older client's rental of a
+# submodule checkout kept its record there, inside an entry the allow list sends.
+mkdir -p "$TMP/source/.git/modules/sub/devbox-runpod" "$TMP/source/.git/modules/sub/devbox-digitalocean"
+echo private > "$TMP/source/.git/modules/sub/devbox-runpod/key"
+echo private > "$TMP/source/.git/modules/sub/devbox-digitalocean/gate-password"
 main_list="$(cd "$TMP/source" && ROOT="$TMP/source" && devbox_sync_filters \
   && rsync -a --dry-run --out-format='%n' "${DEVBOX_SYNC_FILTERS[@]}" "$TMP/source/" "$TMP/main-target/")"; rc=$?
 assert_eq 0 "$rc" 'a dry run of a main checkout with the tree rules runs'
@@ -164,4 +169,86 @@ assert_fail 'and no file of .git/devbox-hetzner/' grep -q 'devbox-hetzner' <<<"$
 assert_fail 'and no file of .git/devbox-runpod/' grep -q 'devbox-runpod' <<<"$main_list"
 assert_fail 'and no file of .devbox/rented/' grep -q 'devbox/rented' <<<"$main_list"
 assert_ok 'and the rest of .devbox/ still goes' grep -q '^\.devbox/exclude$' <<<"$main_list"
+
+# Other tools write into the git dir too: an agent tool's land-gate logs, a folder
+# no rule names, a hook. The sync sends git's own entries and hides every other one,
+# and the next sync removes the copy an older client sent.
+COMMON="$TMP/source/.git"
+mkdir -p "$COMMON/land-gates" "$COMMON/tool-archive"
+echo log > "$COMMON/land-gates/gate.log"
+echo kept > "$COMMON/tool-archive/entry"
+printf '#!/bin/sh\nexit 0\n' > "$COMMON/hooks/pre-commit"
+# Every entry of the allow list exists, so each include rule is exercised: packed
+# refs, a split index, and stand-ins for the entries a plain repository lacks.
+# git ignores config.worktree and reftable/ without their extensions, and a
+# shallow file that names HEAD changes no answer below.
+git -C "$TMP/source" pack-refs --all
+git -C "$TMP/source" config core.splitIndex true
+git -C "$TMP/source" update-index --split-index
+git -C "$TMP/source" rev-parse HEAD > "$COMMON/shallow"
+printf '[core]\n' > "$COMMON/config.worktree"
+mkdir -p "$COMMON/modules/sub" "$COMMON/reftable"
+echo sub > "$COMMON/modules/sub/HEAD"
+echo none > "$COMMON/reftable/tables.list"
+git -C "$TMP/source" worktree add -qb clean "$TMP/clean"
+ROOT="$TMP/clean"
+SYNC_DEST="$TMP/clean-target"
+mkdir -p "$SYNC_DEST/.git-common/land-gates"
+echo stale > "$SYNC_DEST/.git-common/land-gates/old.log"
+# An older client sent its rental records to the workspace. The rules that keep a
+# record on the laptop must not protect that copy from --delete.
+stale_records=".git-common/devbox-digitalocean/gate-password .git-common/worktrees/clean/devbox-runpod/key
+  .git-common/modules/sub/devbox-hetzner/gate-password"
+for f in $stale_records; do
+  mkdir -p "$(dirname "$SYNC_DEST/$f")"
+  echo private > "$SYNC_DEST/$f"
+done
+cd "$ROOT" || exit
+assert_ok 'a linked worktree syncs with other tools in the common dir' devbox_sync
+for f in $stale_records; do
+  assert_fail "the linked copy loses the stale $f" test -e "$SYNC_DEST/$f"
+done
+allowed="$(printf '%s\n' HEAD config config.worktree packed-refs shallow objects refs reftable info modules worktrees | sort)"
+assert_eq "$allowed" "$(find "$SYNC_DEST/.git-common" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)" 'the common dir copy holds the allowed entries alone'
+assert_eq clean "$(ls -A "$SYNC_DEST/.git-common/worktrees")" 'and the folder of this worktree alone'
+for e in land-gates tool-archive hooks devbox logs index; do
+  assert_fail "the common dir copy holds no $e" test -e "$SYNC_DEST/.git-common/$e"
+done
+assert_eq "$(git -C "$ROOT" rev-parse HEAD)" "$(git -C "$SYNC_DEST" log -1 --format=%H)" 'git log reads the commit in the linked copy'
+assert_eq "" "$(git -C "$SYNC_DEST" status --porcelain --untracked-files=no)" 'git status shows no change to a tracked file in the linked copy'
+
+# A main checkout sends .git with its index and the same entries, and none of the
+# rest: no tool's folder, no devbox/ and no folder of a linked worktree.
+ROOT="$TMP/source"
+SYNC_DEST="$TMP/main-sync"
+mkdir -p "$SYNC_DEST/.git/land-gates" "$SYNC_DEST/.git/logs"
+echo stale > "$SYNC_DEST/.git/land-gates/old.log"
+echo stale > "$SYNC_DEST/.git/logs/HEAD"
+# A project exclude line that names a git-dir entry protects it on the receiver,
+# so it must not keep an older client's copy of that entry.
+echo 'logs/' >> "$ROOT/.devbox/exclude"
+stale_records=".git/devbox-digitalocean/gate-password .git/modules/sub/devbox-runpod/key"
+for f in $stale_records; do
+  mkdir -p "$(dirname "$SYNC_DEST/$f")"
+  echo private > "$SYNC_DEST/$f"
+done
+cd "$ROOT" || exit
+assert_ok 'a main checkout syncs with other tools in its git dir' devbox_sync
+for f in $stale_records; do
+  assert_fail "the main checkout copy loses the stale $f" test -e "$SYNC_DEST/$f"
+done
+assert_fail 'and the laptop record under .git/modules/ is not sent' test -e "$SYNC_DEST/.git/modules/sub/devbox-digitalocean"
+for e in HEAD config config.worktree packed-refs shallow index objects refs reftable info modules; do
+  assert_ok "the main checkout copy holds .git/$e" test -e "$SYNC_DEST/.git/$e"
+done
+for e in land-gates tool-archive devbox worktrees hooks logs; do
+  assert_fail "the main checkout copy holds no .git/$e" test -e "$SYNC_DEST/.git/$e"
+done
+assert_eq "$(git -C "$ROOT" rev-parse HEAD)" "$(git -C "$SYNC_DEST" log -1 --format=%H)" 'git log reads the commit in the main checkout copy'
+assert_eq " M .devbox/exclude" "$(git -C "$SYNC_DEST" status --porcelain --untracked-files=no)" \
+  'git status in the main checkout copy reads the split index and shows only the edit the laptop holds'
+manifest="$(devbox_sync_manifest "$TMP/main-manifest-dest")"; rc=$?
+assert_eq 0 "$rc" 'the sync lists the files of a main checkout'
+assert_ok 'and the list names the tracked source' grep -q ' tracked$' <<<"$manifest"
+assert_fail 'and no file under .git/' grep -qE '(^| )\.git/' <<<"$manifest"
 printf '%d %d\n' "$TESTS_RUN" "$TESTS_FAILED"
