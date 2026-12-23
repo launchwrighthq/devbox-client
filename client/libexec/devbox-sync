@@ -96,13 +96,68 @@ devbox_sync_filters() {
 # empty for the common dir a linked worktree pushes, /.git for a main checkout.
 # One list for both routes, so the two cannot drift. reftable/ holds every ref
 # of a repository in the reftable format, where refs/ is only a placeholder.
+#
+# No git object travels, a submodule's included: the objects are the history,
+# and a workspace gets the index, HEAD and the refs, which `git ls-files` and
+# `git rev-parse HEAD` read. MEASURED: one project's history was many GB, the
+# first gate of each new worktree sent it over a home uplink, and one such sync
+# ran for tens of minutes before it was stopped. A survey of the projects found no
+# test that needs history once the checks of commit authors and trailers moved
+# to the land step. objects/ itself travels empty, because git takes a folder
+# with no objects/ for no repository at all. With DEVBOX_SYNC_HEAD_ID set
+# (DEVBOX_GIT_OBJECTS=head), objects/pack/ travels too and the receiver protects
+# that one pack, which devbox_sync sends by a second push. Every other object is
+# hidden, so `--delete` removes it.
 devbox_sync_git_rules() {
   local e
   DEVBOX_SYNC_GIT_RULES=()
-  for e in HEAD config config.worktree packed-refs shallow 'objects/***' 'refs/***' \
+  if [ -n "${DEVBOX_SYNC_HEAD_ID-}" ]; then
+    DEVBOX_SYNC_GIT_RULES+=(--filter="P $1/objects/pack/pack-$DEVBOX_SYNC_HEAD_ID.*"
+      --filter="+ $1/objects/pack/" --filter="H $1/objects/pack/*")
+  fi
+  DEVBOX_SYNC_GIT_RULES+=(--filter="+ $1/objects/" --filter="H $1/objects/*"
+    --filter="+ $1/modules/**/objects/" --filter="H $1/modules/**/objects/*")
+  for e in HEAD config config.worktree packed-refs shallow 'refs/***' \
     'reftable/***' 'info/***' 'modules/***'; do
     DEVBOX_SYNC_GIT_RULES+=(--filter="+ $1/$e")
   done
+}
+
+# Under DEVBOX_GIT_OBJECTS=head: one pack of the current commit and its whole
+# tree, in $1/send/<prefix $2>/objects/pack/, built once per HEAD by rename. It
+# sets DEVBOX_SYNC_HEAD_ID to the pack's name. The pack of an older HEAD goes
+# with the folder, so the receiver, which protects this pack alone, drops it.
+# The folder sits under <git common dir>/devbox/, which no route sends.
+devbox_sync_head_pack() {
+  local dir="$1" prefix="$2" head id tmp
+  head="$(git -C "$ROOT" rev-parse HEAD)" || return 1
+  if [ -s "$dir/head" ] && [ "$(cat "$dir/head")" = "$head" ] && [ -s "$dir/id" ]; then
+    id="$(cat "$dir/id")"
+    if [ -s "$dir/send/$prefix/objects/pack/pack-$id.pack" ]; then
+      DEVBOX_SYNC_HEAD_ID="$id"
+      return 0
+    fi
+  fi
+  mkdir -p "${dir%/*}" || return 1
+  tmp="$(mktemp -d "$dir.XXXXXX")" || return 1
+  mkdir -p "$tmp/send/$prefix/objects/pack" || return 1
+  id="$(git -C "$ROOT" rev-list --objects --no-object-names -1 HEAD \
+    | git -C "$ROOT" pack-objects -q "$tmp/send/$prefix/objects/pack/pack")" || { rm -rf "$tmp"; return 1; }
+  printf '%s\n' "$head" >"$tmp/head"
+  printf '%s\n' "$id" >"$tmp/id"
+  rm -rf "$dir" && mv "$tmp" "$dir" || return 1
+  DEVBOX_SYNC_HEAD_ID="$id"
+}
+
+# One push of the sync. rsync exit 255 is the ssh connection, never a file, and
+# rsync itself prints only "unexplained error". MEASURED: a cold sync of a
+# whole git history ended so after minutes, and its reader took it for
+# a fault of devbox.
+devbox_sync_send() {
+  local rc=0
+  devbox_sync_push "$@" || rc=$?
+  [ "$rc" -ne 255 ] || echo "devbox sync: the connection to ${TARGET:-the target} was lost during the sync (rsync exit 255); the next run sends only what is missing" >&2
+  return "$rc"
 }
 
 # The project's own exclude file, one perishable rule per line, read the way
@@ -132,9 +187,26 @@ local f
 for f in devbox_sync_push devbox_sync_finish; do
   declare -F "$f" >/dev/null || { echo "devbox sync: the caller defines no $f, so nothing was synced" >&2; return 1; }
 done
-local WORKTREE=""
+# --partial keeps the part of a large file that a stopped transfer sent, so the
+# next run sends the rest. --info=progress2 is one line of the bytes, the rate
+# and the time left, on a terminal alone: a gate's log is no place for it.
+rsync_args+=(--partial)
+[ ! -t 1 ] || rsync_args+=(--info=progress2)
+local WORKTREE="" git_dir objects_dir=""
+DEVBOX_SYNC_HEAD_ID=""
+if [ "${DEVBOX_GIT_OBJECTS:-none}" = head ]; then
+  git_dir="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)" || return 1
+  if [ -f "$ROOT/.git" ]; then
+    objects_dir="$git_dir/devbox/git-objects/wt-$(basename "$(git -C "$ROOT" rev-parse --path-format=absolute --git-dir)")"
+    devbox_sync_head_pack "$objects_dir" . || return 1
+  else
+    objects_dir="$git_dir/devbox/git-objects/main"
+    devbox_sync_head_pack "$objects_dir" .git || return 1
+  fi
+fi
 devbox_sync_filters || return 1
-devbox_sync_push "" -a --delete "${rsync_args[@]}" "${DEVBOX_SYNC_FILTERS[@]}" "$ROOT/"
+devbox_sync_send "" -a --delete "${rsync_args[@]}" "${DEVBOX_SYNC_FILTERS[@]}" "$ROOT/" || return
+[ -z "$objects_dir" ] || [ -f "$ROOT/.git" ] || devbox_sync_send "" -a "${rsync_args[@]}" "$objects_dir/send/" || return
 
 # A linked worktree's `.git` is a one-line `gitdir:` pointer at a path on THIS
 # laptop, so the copy the sync just made dangles. So send the common dir too,
@@ -178,12 +250,19 @@ if [ -f "$ROOT/.git" ]; then
   # the push sends git's own entries and hides every other one. The rental hides
   # stay first, because the include of this worktree's folder would send the record
   # an older client kept in it.
+  #
+  # --checksum, because a ref is a file of one size whatever commit it names,
+  # and a commit in the second the ref was last written leaves its mtime too:
+  # rsync's size-and-time test then kept the old commit in the copy. MEASURED in
+  # this repository's sync test, one run in four. With no git object in it, the
+  # push reads a few files, so comparing their bytes costs little.
   devbox_sync_git_rules ""
-  devbox_sync_push .git-common -a --delete "${rsync_args[@]}" --filter='H devbox-runpod/' --filter='H devbox-hetzner/' \
+  devbox_sync_send .git-common -a --checksum --delete "${rsync_args[@]}" --filter='H devbox-runpod/' --filter='H devbox-hetzner/' \
     --filter='H devbox-digitalocean/' \
     "${DEVBOX_SYNC_GIT_RULES[@]}" --filter='+ /worktrees/' --filter="+ /worktrees/$WORKTREE/***" \
     --filter='H /worktrees/*' --filter='H /*' \
-    "$GIT_COMMON/"
+    "$GIT_COMMON/" || return
+  [ -z "$objects_dir" ] || devbox_sync_send .git-common -a "${rsync_args[@]}" "$objects_dir/send/" || return
 fi
 # The two gitdir pointers, the common dir's info/exclude, and the repair of a
 # `.venv` or `node_modules` symlink, all in one round trip. The script and the

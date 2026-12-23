@@ -99,7 +99,10 @@ export function excludePatterns(text, runner, projectRoot, runRoot) {
 // can run the same file at once, so lines are written per path: `start` when
 // the first run of a path begins, and the end when the last one in flight ends,
 // `fail` when any of them failed. An end with no outcome (a skipped module)
-// writes nothing, so the path stays `start` and runs again on a resume.
+// writes `skip`, which no reader takes as a pass, so a resume runs it again.
+// It once wrote nothing, and the record read the path as still running. MEASURED:
+// a project's files that skip without a live database made every red
+// test step of a week "not attributable", which hid the files that failed.
 //
 // stepLedger is DEVBOX_LEDGER_STEP, the ledger of one step alone. It gets the
 // same lines, a `skip` line for a skipped module and a `halt` line for a
@@ -164,11 +167,13 @@ export class FileRecorder {
     agg.inflight -= 1;
     if (agg.inflight > 0) return;
     this.paths.delete(file);
+    const seconds = Math.round((this.now() - agg.started) / 1000);
     if (agg.worst === null) {
-      if (this.stepLedger && !agg.open) this.append(this.stepLedger, `skip\t${this.runner}\t${file}\n`);
+      if (agg.open) return;
+      if (this.stepLedger) this.append(this.stepLedger, `skip\t${this.runner}\t${file}\n`);
+      this.append(this.ledger, formatFileLine(this.runner, file, 'skip', seconds));
       return;
     }
-    const seconds = Math.round((this.now() - agg.started) / 1000);
     this.record(formatFileLine(this.runner, file, agg.worst, seconds));
   }
 }

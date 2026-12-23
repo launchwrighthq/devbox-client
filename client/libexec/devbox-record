@@ -338,9 +338,13 @@ devbox_record_newest() {
 
 # Print the record file $1 for a person: one line per step, `<name> <outcome>
 # <seconds>s code <code> <mode>`, then the verdict line of section 3. A failed
-# step names its failed test files by count, and each flaky file has a line
-# `flaky <step> <path>` before the verdict. A partial record never prints
-# `green`, and an incomplete one says that it does not carry, and why.
+# step names its failed test files by count, each failed file has a line
+# `failed <step> <path> <seconds>s` and each flaky file a line
+# `flaky <step> <path>` before the verdict. MEASURED: a red gate read
+# `test failed: 2 files` under a vitest summary that read every file passed,
+# and the two files were only in the record, which a person rarely opens. A
+# partial record never prints `green`, and an incomplete one says that it
+# does not carry, and why.
 #
 # A step that reads `pass` while a test file of it reads `fail` is red too.
 # MEASURED: a stopped gate's vitest step failed 2 files, its resume recorded
@@ -358,7 +362,10 @@ devbox_record_summary() {
       printf "%s %s %ss code %s %s\n", $2, $4, $5, $6, $7
       if ($4 == "carried") carried++; else ran++
     }
-    $1 == "file" && $5 == "fail" { failed_files[$2]++ }
+    $1 == "file" && $5 == "fail" {
+      failed_files[$2]++
+      printf "failed %s %s %s\n", $2, $4, ($6 ~ /^[0-9]+$/ ? $6 "s" : "-")
+    }
     $1 == "file" && $5 == "flaky" { printf "flaky %s %s\n", $2, $4 }
     END {
       if (complete != "1" && reason != "") { printf "devbox: incomplete (run %s does not carry: %s)\n", run, reason; exit }

@@ -112,6 +112,10 @@ for f in a.test.ts b.test.ts; do
     read -r -t 20 _ <>"$FAKE_SLEEP_FIFO"
     exit 0
   fi
+  # FAKE_SKIP names units whose every test skips, as the vitest recorder ends them.
+  case " ${FAKE_SKIP-} " in
+    *" $f "*) printf 'file\tvitest\t%s\tskip\t0\n' "$f" >>"$DEVBOX_LEDGER"; continue ;;
+  esac
   case " ${FAKE_FAIL-} " in
     *" $f "*) printf 'file\tvitest\t%s\tfail\t1\n' "$f" >>"$DEVBOX_LEDGER"; rc=1 ;;
     *) printf 'file\tvitest\t%s\tpass\t1\n' "$f" >>"$DEVBOX_LEDGER" ;;
@@ -220,6 +224,7 @@ assert_eq "2" "$(runs)" "D5: one resume, then no more"
 assert_ok "D5: it says why it does not resume again" \
   contains "this gate resumed 1 time(s), and DEVBOX_MAX_RESUMES in $CO/.devbox/config.env is 1, so it does not resume again" "$out"
 assert_ok "R2: a file open at both stops is named" contains "devbox verify: a.test.ts was running at both stops; it may hang" "$out"
+assert_fail "R2: and it is the one file named" contains "b.test.ts was running" "$out"
 assert_ok "D5: the marker stays after exit 10" test -f "$MARK"
 stops 0
 verify --target lan1
@@ -228,6 +233,17 @@ assert_ok "D5: it discards the ledger whose count is spent, and says why" \
   contains "the unfinished gate of this worktree resumed 1 time(s), and DEVBOX_MAX_RESUMES in $CO/.devbox/config.env is 1, so its ledger is discarded and the gate runs in full" "$out"
 assert_eq "lint build a.test.ts b.test.ts" "$(ran 3)" "D5: and runs the gate in full"
 assert_eq "0" "$(run_field 3 resume)" "D5: with DEVBOX_RESUME=0"
+
+# A file whose every test skipped ended, so it is never named as running at a
+# stop, and it is no pass, so the resume runs it again.
+reset
+stops 2
+FAKE_SKIP=a.test.ts FAKE_STOP_AT=b.test.ts verify --target lan1
+assert_ok "a file open at both stops is named" contains "devbox verify: b.test.ts was running at both stops; it may hang" "$out"
+assert_fail "a skipped file is not" contains "a.test.ts was running" "$out"
+assert_eq "a.test.ts b.test.ts" "$(ran 2)" "the resume runs the skipped file again, and not the steps that passed"
+stops 0
+verify --target lan1
 # ═══ D5: a worktree that changed while the gate ran ends at the stop ═══════
 #
 # Its key differs after the stop, so the run the resume would start discards the

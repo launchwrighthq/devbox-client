@@ -77,7 +77,7 @@ DEVBOX_FORWARD_ENV DEVBOX_RUNPOD_IMAGE \
 DEVBOX_ENVIRONMENT DEVBOX_PROVISION DEVBOX_SETUP DEVBOX_GATE_MAX_SECONDS DEVBOX_LANES \
 DEVBOX_MAX_RESUMES DEVBOX_RERUN DEVBOX_SETUP_INPUTS DEVBOX_SETUP_OUTPUTS DEVBOX_SHARED_INPUTS \
 DEVBOX_VITEST_MAIN_FILES DEVBOX_DIGEST_RULES DEVBOX_LOCAL_GATE DEVBOX_SERVICES DEVBOX_SERVICE_ENV DEVBOX_WORKER_MEMORY \
-DEVBOX_STEP_MEMORY "
+DEVBOX_STEP_MEMORY DEVBOX_GIT_OBJECTS "
 
 # The replacement of each key that release 4.0 removed from .devbox/config.env
 # (docs/specs/2026-11-14-learned-selection-design.md, section 11). Each is
@@ -257,6 +257,17 @@ devbox_config_parse() {
         *) echo "devbox: $file: refusing DEVBOX_LOCAL_GATE '$DEVBOX_LOCAL_GATE': write always, ci or never" >&2; return 2 ;;
       esac ;;
     *) DEVBOX_LOCAL_GATE=ci ;;
+  esac
+  # The git objects a workspace receives, from the committed file alone too:
+  # the project knows whether a test reads an object, and an exported value
+  # would send the current commit to a project that never asked for it.
+  case "$DEVBOX_KV_SEEN" in
+    *" DEVBOX_GIT_OBJECTS "*)
+      case "$DEVBOX_GIT_OBJECTS" in
+        none|head) ;;
+        *) echo "devbox: $file: refusing DEVBOX_GIT_OBJECTS '$DEVBOX_GIT_OBJECTS': write none or head; no value sends the git history" >&2; return 2 ;;
+      esac ;;
+    *) DEVBOX_GIT_OBJECTS=none ;;
   esac
   devbox_config_services "$file"
 }

@@ -97,7 +97,7 @@ new_repo failed
 write_record "$R1" 1000 main full 1 "step lint k-lint pass 4 0 full" \
   "step test k-test fail 30 1 full" "step typecheck k-tc fail 9 2 full" \
   "file test vitest src/a.test.ts fail" "file test vitest src/b.test.ts pass" \
-  "file test vitest src/c.test.ts fail"
+  "file test vitest src/c.test.ts fail 7"
 assert_eq "$R1 fail 1" "$(devbox_record_last_of test main)" "last_of reads the failure and its code"
 assert_eq "" "$(devbox_record_last_pass_of test)" "a failed step has no pass"
 assert_eq "src/a.test.ts
@@ -107,6 +107,9 @@ out="$(bash "$RESULT")"
 assert_ok "devbox result names the red verdict with the failed file count" \
   contains "devbox: red (test failed: 2 files; typecheck failed)" "$out"
 assert_ok "and the failed step's line" contains "test fail 30s code 1 full" "$out"
+assert_ok "a failed file with no seconds has a line before the verdict" contains "failed test src/a.test.ts -" "$out"
+assert_ok "and one with its seconds" contains "failed test src/c.test.ts 7s" "$out"
+assert_eq "devbox: red (test failed: 2 files; typecheck failed)" "$(printf '%s\n' "$out" | tail -n 1)" "the verdict stays the last line"
 assert_eq "src/a.test.ts
 src/c.test.ts" "$(bash "$RESULT" --failed-files)" "--failed-files prints every failed file"
 assert_eq "src/a.test.ts

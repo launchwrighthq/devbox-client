@@ -1076,7 +1076,7 @@ steps_record_finish() {
     STEPS_GATE_CODE=13
     echo "devbox verify: DEVBOX_STRICT_TREE=1, so this gate exits 13: every step passed, and the files are not the ones the gate ran on" >&2
   fi
-  devbox_record_summary "$rec" | awk '/^flaky / { print "devbox: " $0 }'
+  devbox_record_summary "$rec" | awk '/^(flaky|failed) / { print "devbox: " $0 }'
   line="$(devbox_record_summary "$rec" | tail -n 1)"
   printf '%s\n' "$line"
   # The code follows the verdict. A step whose result line said pass while a

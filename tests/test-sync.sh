@@ -187,8 +187,9 @@ git -C "$TMP/source" config core.splitIndex true
 git -C "$TMP/source" update-index --split-index
 git -C "$TMP/source" rev-parse HEAD > "$COMMON/shallow"
 printf '[core]\n' > "$COMMON/config.worktree"
-mkdir -p "$COMMON/modules/sub" "$COMMON/reftable"
+mkdir -p "$COMMON/modules/sub/objects/pack" "$COMMON/reftable"
 echo sub > "$COMMON/modules/sub/HEAD"
+echo pack > "$COMMON/modules/sub/objects/pack/pack-sub.pack"
 echo none > "$COMMON/reftable/tables.list"
 git -C "$TMP/source" worktree add -qb clean "$TMP/clean"
 ROOT="$TMP/clean"
@@ -198,7 +199,8 @@ echo stale > "$SYNC_DEST/.git-common/land-gates/old.log"
 # An older client sent its rental records to the workspace. The rules that keep a
 # record on the laptop must not protect that copy from --delete.
 stale_records=".git-common/devbox-digitalocean/gate-password .git-common/worktrees/clean/devbox-runpod/key
-  .git-common/modules/sub/devbox-hetzner/gate-password"
+  .git-common/modules/sub/devbox-hetzner/gate-password .git-common/objects/ab/cdef .git-common/objects/pack/pack-old.pack
+  .git-common/modules/sub/objects/pack/pack-sub.pack"
 for f in $stale_records; do
   mkdir -p "$(dirname "$SYNC_DEST/$f")"
   echo private > "$SYNC_DEST/$f"
@@ -214,8 +216,11 @@ assert_eq clean "$(ls -A "$SYNC_DEST/.git-common/worktrees")" 'and the folder of
 for e in land-gates tool-archive hooks devbox logs index; do
   assert_fail "the common dir copy holds no $e" test -e "$SYNC_DEST/.git-common/$e"
 done
-assert_eq "$(git -C "$ROOT" rev-parse HEAD)" "$(git -C "$SYNC_DEST" log -1 --format=%H)" 'git log reads the commit in the linked copy'
-assert_eq "" "$(git -C "$SYNC_DEST" status --porcelain --untracked-files=no)" 'git status shows no change to a tracked file in the linked copy'
+assert_eq "$(git -C "$ROOT" rev-parse HEAD)" "$(git -C "$SYNC_DEST" rev-parse HEAD)" 'git rev-parse HEAD reads the commit in the linked copy'
+assert_eq "$(git -C "$ROOT" ls-files)" "$(git -C "$SYNC_DEST" ls-files)" 'git ls-files lists the tracked files in the linked copy'
+assert_eq "" "$(find "$SYNC_DEST/.git-common/objects" "$SYNC_DEST/.git-common/modules/sub/objects" -mindepth 1)" \
+  'no git object reaches the linked copy, a submodule'"'"'s included, and the older copies are gone'
+assert_ok 'and a submodule keeps its empty objects folder' test -d "$SYNC_DEST/.git-common/modules/sub/objects"
 
 # A main checkout sends .git with its index and the same entries, and none of the
 # rest: no tool's folder, no devbox/ and no folder of a linked worktree.
@@ -227,7 +232,8 @@ echo stale > "$SYNC_DEST/.git/logs/HEAD"
 # A project exclude line that names a git-dir entry protects it on the receiver,
 # so it must not keep an older client's copy of that entry.
 echo 'logs/' >> "$ROOT/.devbox/exclude"
-stale_records=".git/devbox-digitalocean/gate-password .git/modules/sub/devbox-runpod/key"
+stale_records=".git/devbox-digitalocean/gate-password .git/modules/sub/devbox-runpod/key .git/objects/ab/cdef
+  .git/modules/sub/objects/pack/pack-sub.pack"
 for f in $stale_records; do
   mkdir -p "$(dirname "$SYNC_DEST/$f")"
   echo private > "$SYNC_DEST/$f"
@@ -244,11 +250,64 @@ done
 for e in land-gates tool-archive devbox worktrees hooks logs; do
   assert_fail "the main checkout copy holds no .git/$e" test -e "$SYNC_DEST/.git/$e"
 done
-assert_eq "$(git -C "$ROOT" rev-parse HEAD)" "$(git -C "$SYNC_DEST" log -1 --format=%H)" 'git log reads the commit in the main checkout copy'
-assert_eq " M .devbox/exclude" "$(git -C "$SYNC_DEST" status --porcelain --untracked-files=no)" \
-  'git status in the main checkout copy reads the split index and shows only the edit the laptop holds'
+assert_eq "$(git -C "$ROOT" rev-parse HEAD)" "$(git -C "$SYNC_DEST" rev-parse HEAD)" 'git rev-parse HEAD reads the commit in the main checkout copy'
+assert_eq "$(git -C "$ROOT" ls-files)" "$(git -C "$SYNC_DEST" ls-files)" \
+  'git ls-files in the main checkout copy reads the split index'
+assert_eq "" "$(find "$SYNC_DEST/.git/objects" "$SYNC_DEST/.git/modules/sub/objects" -mindepth 1)" \
+  'no git object reaches the main checkout copy, a submodule'"'"'s included, and the older copies are gone'
 manifest="$(devbox_sync_manifest "$TMP/main-manifest-dest")"; rc=$?
 assert_eq 0 "$rc" 'the sync lists the files of a main checkout'
 assert_ok 'and the list names the tracked source' grep -q ' tracked$' <<<"$manifest"
 assert_fail 'and no file under .git/' grep -qE '(^| )\.git/' <<<"$manifest"
+
+# DEVBOX_GIT_OBJECTS=head: one pack of the current commit, on both routes, which
+# the commands that read the commit's tree need.
+packs() { find "$1" -name 'pack-*.pack' -printf '%f\n' | sort; }
+DEVBOX_GIT_OBJECTS='head'
+ROOT="$TMP/clean"
+SYNC_DEST="$TMP/clean-target"
+cd "$ROOT" || exit
+assert_ok 'a linked worktree syncs with DEVBOX_GIT_OBJECTS=head' devbox_sync
+assert_eq 1 "$(packs "$SYNC_DEST/.git-common/objects" | wc -l)" 'the linked copy holds one pack'
+assert_eq "" "$(git -C "$SYNC_DEST" status --porcelain --untracked-files=no)" 'git status reads the commit in the linked copy'
+assert_eq "$(git -C "$ROOT" rev-parse HEAD:.devbox)" "$(git -C "$SYNC_DEST" rev-parse HEAD:.devbox)" \
+  'git rev-parse HEAD:<dir> reads the tree in the linked copy'
+cache="$COMMON/devbox/git-objects/wt-clean"
+first="$(cat "$cache/id")"
+touch -d '2000-01-01' "$cache/id"
+assert_ok 'an unchanged HEAD syncs again' devbox_sync
+assert_eq 2000-01-01 "$(date -r "$cache/id" +%F)" 'and builds no new pack'
+echo more > .devbox/added
+git add .devbox/added
+git -c user.name=Test -c user.email=test@example.invalid commit -qm second
+assert_ok 'a new HEAD syncs' devbox_sync
+assert_fail 'and builds a new pack' test "$first" = "$(cat "$cache/id")"
+assert_eq "pack-$(cat "$cache/id").pack" "$(packs "$SYNC_DEST/.git-common/objects")" 'which replaces the old one in the linked copy'
+assert_eq "$(git -C "$ROOT" rev-parse HEAD:.devbox)" "$(git -C "$SYNC_DEST" rev-parse HEAD:.devbox)" 'and the copy reads the new tree'
+ROOT="$TMP/source"
+SYNC_DEST="$TMP/main-sync"
+cd "$ROOT" || exit
+assert_ok 'a main checkout syncs with DEVBOX_GIT_OBJECTS=head' devbox_sync
+assert_eq 1 "$(packs "$SYNC_DEST/.git/objects" | wc -l)" 'the main checkout copy holds one pack'
+assert_eq " M .devbox/exclude" "$(git -C "$SYNC_DEST" status --porcelain --untracked-files=no)" \
+  'git status in the main checkout copy reads the split index and shows only the edit the laptop holds'
+assert_ok 'git archive HEAD reads every file of the commit' git -C "$SYNC_DEST" archive -o "$TMP/head.tar" HEAD
+DEVBOX_GIT_OBJECTS=none
+assert_ok 'with the default again, the main checkout syncs' devbox_sync
+assert_eq "" "$(find "$SYNC_DEST/.git/objects" -mindepth 1)" 'and the pack leaves the copy'
+
+# The transfer: every push keeps a part sent, progress waits for a terminal, and
+# rsync exit 255 names the lost connection.
+pushes="$TMP/pushes"
+# devbox_sync calls it, which shellcheck does not follow through the source.
+# shellcheck disable=SC2317
+devbox_sync_push() { shift; printf '%s\n' "$*" >>"$pushes"; command rsync "$@" "$SYNC_DEST/"; }
+: >"$pushes"
+assert_ok 'a sync with no terminal' devbox_sync
+assert_eq "$(wc -l <"$pushes")" "$(grep -c -- '--partial' "$pushes")" 'every push keeps a partly sent file'
+assert_eq 0 "$(grep -c -- '--info=progress2' "$pushes")" 'and none shows progress off a terminal'
+devbox_sync_push() { return 255; }
+out="$(TARGET=lan1 devbox_sync 2>&1)"; rc=$?
+assert_eq 255 "$rc" 'a lost connection ends the sync with rsync'"'"'s code'
+assert_ok 'and one line names it' grep -q 'the connection to lan1 was lost during the sync (rsync exit 255)' <<<"$out"
 printf '%d %d\n' "$TESTS_RUN" "$TESTS_FAILED"

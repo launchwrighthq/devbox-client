@@ -329,6 +329,28 @@ for bad in "" CI sometimes; do
     contains "$TMP/config.env: refusing DEVBOX_LOCAL_GATE '$bad': write always, ci or never" "$err"
 done
 
+# DEVBOX_GIT_OBJECTS: none by default, head on request, from the committed file alone.
+gitobjects() {  # $1 the file content
+  printf '%s\n' "$1" >"$TMP/config.env"
+  (
+    [ -z "${ENV_GIT_OBJECTS+x}" ] || export DEVBOX_GIT_OBJECTS="$ENV_GIT_OBJECTS"
+    devbox_config_parse "$TMP/config.env" || exit
+    printf '%s' "$DEVBOX_GIT_OBJECTS"
+  )
+}
+assert_eq none "$(gitobjects "$BASE")" "DEVBOX_GIT_OBJECTS is none when the file sets none"
+for v in none head; do
+  assert_eq "$v" "$(gitobjects "$BASE"$'\n'"DEVBOX_GIT_OBJECTS=$v")" "DEVBOX_GIT_OBJECTS=$v is read"
+done
+assert_eq none "$(ENV_GIT_OBJECTS='head' gitobjects "$BASE")" "an exported DEVBOX_GIT_OBJECTS does not replace the file's"
+for bad in "" full history HEAD; do
+  rc=0
+  err="$(gitobjects "$BASE"$'\n'"DEVBOX_GIT_OBJECTS=$bad" 2>&1)" || rc=$?
+  assert_eq "2" "$rc" "DEVBOX_GIT_OBJECTS='$bad' is refused"
+  assert_ok "naming the key, the file and the two values" \
+    contains "$TMP/config.env: refusing DEVBOX_GIT_OBJECTS '$bad': write none or head; no value sends the git history" "$err"
+done
+
 # ── devbox_local_gate_allowed: a checkout with no .devbox.env (spec D11) ────
 #
 # Prints "run" or "refused", then the refusal text after a bar.

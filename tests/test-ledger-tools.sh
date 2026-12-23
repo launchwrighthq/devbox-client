@@ -237,6 +237,7 @@ rec.begin('k1', f('a.test.ts')); t = 2000; rec.end('k1', 'pass');
 rec.begin('k2', f('b.test.ts')); rec.begin('k3', f('b.test.ts')); rec.end('k2', 'pass'); rec.end('k3', 'fail');
 rec.begin('k4', f('c.test.ts'));
 rec.begin('k5', f('d.test.ts')); rec.end('k5', null);
+rec.begin('k7', f('s.test.ts')); t = 3000; rec.end('k7', 'skip');
 rec.end('k1', 'fail');
 rec.begin('k1', f('a.test.ts'));
 const warned = [];
@@ -266,7 +267,9 @@ assert_eq "start pass" "$(file_outcomes "$R" vitest src/a.test.ts)" "the recorde
 assert_ok "the recorder's pass carries the elapsed whole seconds" grep -q $'^file\tvitest\tsrc/a.test.ts\tpass\t2$' "$R"
 assert_eq "start fail" "$(file_outcomes "$R" vitest src/b.test.ts)" "two runs of one path in flight write one start and fail when either fails"
 assert_eq "start" "$(file_outcomes "$R" vitest src/c.test.ts)" "a module still running at the stop stays start only"
-assert_eq "start" "$(file_outcomes "$R" vitest src/d.test.ts)" "a skipped module writes no end, so it runs again"
+assert_eq "start" "$(file_outcomes "$R" vitest src/d.test.ts)" "a module that ended with no outcome stays start, so it runs again"
+assert_eq "start skip" "$(file_outcomes "$R" vitest src/s.test.ts)" "a skipped module writes skip, so the record does not read it as running"
+assert_ok "the skip line carries its seconds" grep -q $'^file\tvitest\tsrc/s.test.ts\tskip\t1$' "$R"
 assert_eq '"yes"' "$(val "$C" tab_warned)" "a test path holding a tab is named in a warning and not recorded"
 assert_eq '"src/a.test.ts"' "$(val "$C" recorder_passed)" "after a stop mid-run only the finished passing file counts as passed"
 
@@ -342,7 +345,7 @@ assert_eq "start pass" "$(file_outcomes "$V5" vitest apps/web/src/a.test.ts)" \
 assert_eq "start fail" "$(file_outcomes "$V5" vitest apps/web/src/b.test.ts)" "vitest 3+: a failed module writes fail"
 assert_eq "start" "$(file_outcomes "$V5" vitest apps/web/src/c.test.ts)" "vitest 3+: a module running at the stop stays start only"
 assert_eq "start fail" "$(file_outcomes "$V5" vitest apps/web/src/e.test.ts)" "vitest 3+: a module that failed on import, an end with no start, writes start and fail"
-assert_eq "start" "$(file_outcomes "$V5" vitest apps/web/src/s.test.ts)" "vitest 3+: a skipped module writes no end"
+assert_eq "start skip" "$(file_outcomes "$V5" vitest apps/web/src/s.test.ts)" "vitest 3+: a skipped module writes skip"
 V2="$TMP/v2.ledger"
 assert_eq "start pass" "$(file_outcomes "$V2" vitest apps/web/src/a.test.ts)" \
   "vitest 2: a File task's run and pass write start and pass, a test task and a repeated pack add nothing"

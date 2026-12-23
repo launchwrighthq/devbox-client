@@ -110,6 +110,11 @@ if [ -n "${FAKE_TOUCH-}" ] && [ "$name" = "${FAKE_TOUCH_STEP-}" ]; then printf '
 if [ -n "${FAKE_FAILED_FILE-}" ] && [ "$name" = "${FAKE_FAILED_FILE_STEP-}" ]; then
   printf 'file\tvitest\t%s\tfail\t1\n' "$FAKE_FAILED_FILE" >>"$DEVBOX_LEDGER"
 fi
+# FAKE_SKIPPED_FILE: that step also writes a test file that began and ended
+# with no outcome, as the vitest recorder writes a module whose tests all skip.
+if [ -n "${FAKE_SKIPPED_FILE-}" ] && [ "$name" = "${FAKE_FAILED_FILE_STEP-}" ]; then
+  printf 'file\tvitest\t%s\tstart\nfile\tvitest\t%s\tskip\t0\n' "$FAKE_SKIPPED_FILE" "$FAKE_SKIPPED_FILE" >>"$DEVBOX_LEDGER"
+fi
 echo "step $name output"
 exit "${!var:-0}"
 STEP
@@ -320,6 +325,12 @@ assert_eq 'verify: failures {"lint": {"code": 1, "attributable": true, "failedFi
   "$(last_line)" "failures line: --local prints the same line"
 assert_eq "1" "$(failures_lines)" "failures line: and exactly one"
 assert_eq "1" "$rc" "D1a: and exits 1"
+FAKE_SKIPPED_FILE=tests/s.test.ts FAKE_FAILED_FILE=tests/a.test.ts FAKE_FAILED_FILE_STEP=lint verify --target lan1 --full --step lint
+assert_eq "" "$(awk -F'\t' '$1 == "file" && $4 == "tests/s.test.ts"' "$(newest_record)")" \
+  "a test file that skipped every test has no line in the record"
+assert_eq 'verify: failures {"lint": {"code": 1, "attributable": true, "failedFiles": ["tests/a.test.ts"]}}' \
+  "$(last_line)" "a skipped file beside a failed one leaves the step attributable, with its failed file"
+assert_ok "the failed file has a line before the verdict" contains "devbox: failed lint tests/a.test.ts 1s" "$out"
 
 # ═══ D10a: a file changed after the sync: the record is of the synced files ══
 printf 'four\n' >"$CO/src/a.ts"
