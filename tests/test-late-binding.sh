@@ -543,6 +543,7 @@ assert_eq "0" "$rc" "tokens: the gate runs on a pressure host"
 assert_ok "tokens: a pressure host gets its whole core count" grep -qE "devbox-gate@$A_VPS1 run [^ ]+ app 16 2 " "$SSH_LOG"
 FAKE_PROBE_DIR="$TMP/probes" verify --target vps1 --run -- true
 assert_ok "tokens: devbox run still asks for the floor alone" grep -qE "devbox-gate@$A_VPS1 run [^ ]+ app 2 2 " "$SSH_LOG"
+assert_fail "a run leaves no sync marker in the checkout" test -e "$CO/stamp"
 rm -f "$TMP/probes/$A_VPS1.probe"
 # An explicit value still wins, and a want of 1 pulls the default floor down to it.
 write_config

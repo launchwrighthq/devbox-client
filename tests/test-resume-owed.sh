@@ -176,4 +176,33 @@ assert_ok "D4: a change to what a read selects a alone" grep -qx 'test  select 1
 assert_ok "D4: by its kept read" grep -qx '  a.test.ts  read src/a.ts' <<<"$out"
 assert_fail "D4: and no file is no trace" contains "no trace" "$out"
 
+# ═══ the named files of a stopped gate, and no more than those ══════════════
+echo "-- --file, --failed and --shard over a stop"
+clean() { rm -rf "$DEVBOX_DIR/records" "$DEVBOX_DIR/maps" "$DEVBOX_DIR/passes" "$TMP/run/devbox/ledgers" "${TMP:?}/ws/"*; }
+clean
+printf '1\n' >"$FAKE_STOP_FILE"
+FAKE_STOP_AT=b.test.ts verify --target lan1 --file a.test.ts --file b.test.ts
+assert_eq "0|resume=0 a.test.ts b.test.ts|resume=1 b.test.ts" "$rc|$(tr '\n' '|' <"$VITEST_LOG" | sed 's/|$//')" \
+  "the resume of a gate with --file runs the named files that are left"
+clean
+FAKE_FAIL="a.test.ts b.test.ts c.test.ts" verify --target lan1
+printf '1\n' >"$FAKE_STOP_FILE"
+FAKE_STOP_AT=a.test.ts verify --target lan1 --failed
+assert_eq "0|resume=0 a.test.ts b.test.ts c.test.ts|resume=1 a.test.ts b.test.ts c.test.ts" "$rc|$(tr '\n' '|' <"$VITEST_LOG" | sed 's/|$//')" \
+  "the resume of --failed runs what it named, though the record of the stop names one file"
+clean
+printf 'other -- true\n' >>"$CO/.devbox/steps"
+cp "$CO/.devbox/config.env" "$TMP/config.keep"
+printf 'DEVBOX_MAX_RESUMES=0\n' >>"$CO/.devbox/config.env"
+# shellcheck disable=SC2016 # the step's own shell expands it
+printf 'vitest-late after=test -- [ -n "$FAKE_LATE" ] || exit 143\n' >>"$CO/.devbox/steps"
+printf '1\n' >"$FAKE_STOP_FILE"
+verify --target lan1 --step vitest-late --file a.test.ts
+assert_ok "a gate whose named file passed is stopped, with no resume left" test "$rc" != 0
+cp "$TMP/config.keep" "$CO/.devbox/config.env"
+: >"$FAKE_STOP_FILE"
+verify --target lan1
+assert_ok "a full gate after it runs every file, and no ledger says that the step passed" \
+  grep -qF 'a.test.ts b.test.ts c.test.ts d.test.ts' "$VITEST_LOG"
+
 printf '%d %d\n' "$TESTS_RUN" "$TESTS_FAILED"

@@ -100,9 +100,15 @@ export function excludePatterns(text, runner, projectRoot, runRoot) {
 // the first run of a path begins, and the end when the last one in flight ends,
 // `fail` when any of them failed. An end with no outcome (a skipped module)
 // writes nothing, so the path stays `start` and runs again on a resume.
+//
+// stepLedger is DEVBOX_LEDGER_STEP, the ledger of one step alone. It gets the
+// same lines, a `skip` line for a skipped module and a `halt` line for a
+// failure or a stop that no file names. devbox-steps reads it to run the
+// failed files of the step again.
 export class FileRecorder {
-  constructor({ ledger, runner, root, now = () => Date.now(), append = appendLine, warn = (msg) => process.stderr.write(`${msg}\n`) }) {
+  constructor({ ledger, stepLedger = null, runner, root, now = () => Date.now(), append = appendLine, warn = (msg) => process.stderr.write(`${msg}\n`) }) {
     this.ledger = ledger;
+    this.stepLedger = stepLedger;
     this.runner = runner;
     this.root = root;
     this.now = now;
@@ -117,11 +123,21 @@ export class FileRecorder {
     return path.relative(this.root, path.resolve(this.root, absPath)).split(path.sep).join('/');
   }
 
+  record(line) {
+    this.append(this.ledger, line);
+    if (this.stepLedger) this.append(this.stepLedger, line);
+  }
+
+  halt(reason) {
+    if (this.stepLedger) this.append(this.stepLedger, `halt\t${this.runner}\t${reason}\n`);
+  }
+
   begin(key, absPath) {
     if (this.keys.has(key) || this.done.has(key)) return;
     const file = this.relative(absPath);
     if (!validUnit(file)) {
       this.warn(`devbox-ledger: not recording ${JSON.stringify(file)}: it holds a tab or a newline, so it runs again on a resume`);
+      this.halt('a file name holds a tab or a newline');
       this.done.add(key);
       return;
     }
@@ -130,12 +146,12 @@ export class FileRecorder {
     if (!agg) {
       agg = { inflight: 0, started: this.now(), worst: 'pass' };
       this.paths.set(file, agg);
-      this.append(this.ledger, formatFileLine(this.runner, file, 'start'));
+      this.record(formatFileLine(this.runner, file, 'start'));
     }
     agg.inflight += 1;
   }
 
-  // outcome is 'pass', 'fail' or null.
+  // outcome is 'pass', 'fail', 'skip', or null for a module that did not end.
   end(key, outcome) {
     const file = this.keys.get(key);
     if (file === undefined) return;
@@ -144,12 +160,16 @@ export class FileRecorder {
     const agg = this.paths.get(file);
     if (outcome === 'fail') agg.worst = 'fail';
     else if (outcome !== 'pass' && agg.worst === 'pass') agg.worst = null;
+    if (outcome === null) agg.open = true;
     agg.inflight -= 1;
     if (agg.inflight > 0) return;
     this.paths.delete(file);
-    if (agg.worst === null) return;
+    if (agg.worst === null) {
+      if (this.stepLedger && !agg.open) this.append(this.stepLedger, `skip\t${this.runner}\t${file}\n`);
+      return;
+    }
     const seconds = Math.round((this.now() - agg.started) / 1000);
-    this.append(this.ledger, formatFileLine(this.runner, file, agg.worst, seconds));
+    this.record(formatFileLine(this.runner, file, agg.worst, seconds));
   }
 }
 

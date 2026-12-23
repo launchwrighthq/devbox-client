@@ -76,9 +76,9 @@ assert_ok "it names the run" grep -qF "\"run\":\"$R1\"" <<<"$json"
 assert_ok "the epoch second is a whole number, never 1.7e+09" grep -qF '"at":1700000000,' <<<"$json"
 assert_ok "complete is a JSON boolean" grep -qF '"complete":true,' <<<"$json"
 assert_ok "a failed step carries outcome, seconds, code and its failed files" \
-  grep -qF '{"name":"test","key":"k-test","outcome":"fail","seconds":30,"code":1,"mode":"full","failed_files":["src/a.test.ts","src/c d.test.ts"]}' <<<"$json"
+  grep -qF '{"name":"test","key":"k-test","outcome":"fail","seconds":30,"code":1,"mode":"full","failed_files":["src/a.test.ts","src/c d.test.ts"],"flaky_files":[]}' <<<"$json"
 assert_ok "a failed step with no failed file has an empty list" \
-  grep -qF '{"name":"typecheck","key":"k-tc","outcome":"fail","seconds":9,"code":2,"mode":"full","failed_files":[]}' <<<"$json"
+  grep -qF '{"name":"typecheck","key":"k-tc","outcome":"fail","seconds":9,"code":2,"mode":"full","failed_files":[],"flaky_files":[]}' <<<"$json"
 assert_ok "a carried step is listed too" grep -qF '"name":"build","key":"k-b","outcome":"carried"' <<<"$json"
 assert_ok "the unfinished files are a key of their own after the steps, each with its step" \
   grep -qF '"unfinished_files":[{"step":"test","path":"src/e.test.ts"}]}' <<<"$json"
@@ -150,5 +150,18 @@ assert_eq 2 "$rc" "--json takes no argument"
 rc=0; bash "$RESULT" --failed-steps test >/dev/null 2>&1 || rc=$?
 assert_eq 2 "$rc" "--failed-steps takes no argument"
 assert_ok "the usage line names both" sh -c "bash '$RESULT' --nope 2>&1 | grep -qF -- '--failed-steps | --failed-files [<step>] | --log <step> | --json'"
+
+echo "-- why each step ran"
+new_repo reasons
+write_record "$R1" 1 "step|lint|k-l|pass|4|0|full" "step|test|k-t|pass|30|0|selected" "step|old|k-o|pass|1|0|full" \
+  "plan|lint|full|step-line|none" "plan|test|selected|changed=1,read=2|src/a.ts" "why|test|src/a.test.ts|read|src/a.ts" "edited|3"
+json="$(bash "$RESULT" --json)"
+assert_ok "a step carries its plan, its reason and the first input that differs" \
+  grep -qF '"mode":"selected","failed_files":[],"plan":"selected","reason":"changed=1,read=2","first_diff":"src/a.ts","flaky_files":[]}' <<<"$json"
+assert_ok "no such input is null" grep -qF '"plan":"full","reason":"step-line","first_diff":null,"flaky_files":[]}' <<<"$json"
+assert_ok "a step with no reason line has none of the three" grep -qF '"name":"old","key":"k-o","outcome":"pass","seconds":1,"code":0,"mode":"full","failed_files":[],"flaky_files":[]}' <<<"$json"
+assert_ok "the count of edited files is a number" grep -qF '"edited":3}' <<<"$json"
+assert_eq "devbox: incomplete (run $R1 passed on the files it synced, and 3 of them changed while it ran)" "$(bash "$RESULT" | tail -n 1)" \
+  "and the verdict says that the tree on disk is another one"
 
 printf '%d %d\n' "$TESTS_RUN" "$TESTS_FAILED"

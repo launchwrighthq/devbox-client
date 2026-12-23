@@ -51,6 +51,8 @@
 # gate runs. MEASURED: two release gates in a row ended with "files changed while it ran" on a
 # clean tree with an unmoved base, because a session's goal-spec state file there changed
 # between the gate's first and last hash, and neither pass could carry.
+# __pycache__/ is the laptop's own bytecode. MEASURED: such files of one worktree entered
+# the file list, so an identical tree in a second worktree carried no step that listed a folder.
 # Every rule but /.git-common/ is perishable (`p`): it holds only outside a folder that
 # `--delete` removes. A protect or exclude rule also guards a path from `--delete`, so
 # a folder the laptop no longer had stayed in the workspace whenever it still held a
@@ -78,6 +80,7 @@ devbox_sync_filters() {
     --filter='Pp node_modules/' --filter='Pp .venv/'
     --filter='-p .venv' --filter='-p node_modules'
     --filter='Pp .mypy_cache/' --filter='Pp .pytest_cache/' --filter='Pp .ruff_cache/'
+    --filter='-p __pycache__/'
     --filter='P /.git-common/'
     --filter='-p /.devbox/rented/'
     --filter='+ .env*.example' --filter='-p .env*' --filter='-p .devbox.env'

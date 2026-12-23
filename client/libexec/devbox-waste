@@ -1,0 +1,146 @@
+#!/bin/bash
+# `devbox waste`: where the step-seconds of this repository's gates went.
+#
+#   devbox waste [--days <n>] [--step <name>] [--json]
+#
+# It reads the records of the last <n> days (7), of every worktree, and prints
+# the seconds by step, by plan and by reason, the largest first, then the gates
+# that ran a step again on the content an earlier gate had run it on.
+#
+# Exit 0, 1 when the period holds no record, 2 for a usage error or a
+# directory outside a git checkout.
+set -euo pipefail
+_here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=client/libexec/devbox-record
+source "$_here/devbox-record"
+
+usage() {
+  echo "usage: devbox waste [--days <n>] [--step <name>] [--json]" >&2
+  exit 2
+}
+
+days=7 step="" json=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --days) days="${2-}"; [ "$#" -ge 2 ] || usage; shift 2 ;;
+    --step) step="${2-}"; [ "$#" -ge 2 ] || usage; shift 2 ;;
+    --json) json=1; shift ;;
+    *) usage ;;
+  esac
+done
+[[ "$days" =~ ^[1-9][0-9]{0,4}$ ]] || { echo "devbox waste: --days takes a whole number of days from 1, not '$days'" >&2; usage; }
+if [ "$step" != "" ] && ! [[ "$step" =~ ^[a-z0-9][a-z0-9:_-]*$ ]]; then
+  echo "devbox waste: '$step' is not a step name" >&2
+  usage
+fi
+git rev-parse --git-dir >/dev/null 2>&1 || { echo "devbox waste: $PWD is not inside a git checkout" >&2; exit 2; }
+
+dir="$(devbox_record_dir)"
+since=$(($(date +%s) - days * 86400))
+printf -v since_text '%(%Y-%m-%d %H:%M)T' "$since"
+files=("$dir"/*.record)
+rc=0
+if [ -e "${files[0]}" ]; then
+  # A step names its plan and reason on its `plan` line. A record older than
+  # that line gives the plan by the step's mode, and the reason `unknown`.
+  # shellcheck disable=SC2016  # an awk program: awk expands its $1, never bash
+  WASTE_SINCE="$since" WASTE_STEP="$step" WASTE_JSON="$json" WASTE_DAYS="$days" WASTE_KEEP="$DEVBOX_RECORD_KEEP" \
+    LC_ALL=C awk -F'\t' "$_DEVBOX_RECORD_AWK_JSON$_DEVBOX_RECORD_AWK_HEAD"'
+    BEGIN { since = ENVIRON["WASTE_SINCE"] + 0; only = ENVIRON["WASTE_STEP"] }
+    function begin() { n = 0; tree = ""; split("", plan); split("", why); split("", tests) }
+    $1 == "tree" { tree = $2 }
+    $1 == "step" && (only == "" || $2 == only) { n++; name[n] = $2; out[n] = $4; secs[n] = $5 + 0; mode[n] = $7 }
+    $1 == "plan" { plan[$2] = $3; why[$2] = $4 }
+    $1 == "file" { tests[$2] = 1 }
+    # One table row: its seconds, its count of steps that ran, and its gates.
+    function add(table, key, s, carried) {
+      if (!((table, key) in sum)) { sum[table, key] = 0; keys[table, ++nkeys[table]] = key }
+      sum[table, key] += s
+      if (!carried) runs[table, key]++
+      if (last[table, key] != file) { last[table, key] = file; gates[table, key]++ }
+    }
+    function done(   i, p, w, c) {
+      if (at !~ /^[0-9]+$/) return
+      total_records++
+      if (oldest == "" || at + 0 < oldest) oldest = at + 0
+      if (at + 0 < since || (only != "" && n == 0)) return
+      ng++; gat[ng] = at + 0; grun[ng] = run; gtree[ng] = tree; gsteps[ng] = ""
+      for (i = 1; i <= n; i++) {
+        c = (out[i] == "carried"); p = c ? "carried" : mode[i]; w = "unknown"
+        if (name[i] in plan) { p = plan[name[i]]; w = why[name[i]] }
+        # `changed=2,read=10` counts test files: the row is the reasons alone.
+        gsub(/=[0-9]+/, "", w)
+        total += secs[i]
+        add("steps", name[i], secs[i], c); add("plans", p, secs[i], c); add("reasons", p "\t" w, secs[i], c)
+        if (p == "full" && (name[i] in tests)) fulltests += secs[i]
+        if (!c && mode[i] != "shard") gsteps[ng] = gsteps[ng] "\t" name[i] "\t" secs[i]
+      }
+    }
+    # Sort the rows of a table by seconds, then by name.
+    function order(table,   i, j, k) {
+      for (i = 2; i <= nkeys[table]; i++) {
+        k = keys[table, i]
+        for (j = i - 1; j >= 1 && (sum[table, keys[table, j]] < sum[table, k] || (sum[table, keys[table, j]] == sum[table, k] && keys[table, j] > k)); j--) keys[table, j + 1] = keys[table, j]
+        keys[table, j + 1] = k
+      }
+    }
+    function share(s) { return total ? s / total : 0 }
+    # The gates in time order: a step that an earlier gate ran on one tree ran
+    # twice there, and only its seconds count.
+    function reruns(   i, j, k, a, m, extra) {
+      for (i = 1; i <= ng; i++) seq[i] = i
+      for (i = 2; i <= ng; i++) { k = seq[i]; for (j = i - 1; j >= 1 && (gat[seq[j]] > gat[k] || (gat[seq[j]] == gat[k] && grun[seq[j]] > grun[k])); j--) seq[j + 1] = seq[j]; seq[j + 1] = k }
+      for (i = 1; i <= ng; i++) {
+        k = seq[i]; if (gtree[k] == "") continue
+        m = split(gsteps[k], a, "\t"); extra = 0; again = 0
+        for (j = 2; j < m; j += 2) {
+          if ((gtree[k], a[j]) in first) { extra += a[j + 1]; again++; prior = first[gtree[k], a[j]] }
+          else first[gtree[k], a[j]] = grun[k]
+        }
+        if (again) { nr++; rrun[nr] = grun[k]; rof[nr] = prior; rtree[nr] = gtree[k]; rsec[nr] = extra; rsteps[nr] = again; rtotal += extra }
+      }
+    }
+    function table_text(table, title,   i, k, t) {
+      printf "\n%-40s %10s %7s %6s\n", title, "seconds", "share", "gates"
+      for (i = 1; i <= nkeys[table]; i++) {
+        k = keys[table, i]; t = k; sub(/\t/, " ", t)
+        if (table == "steps" && !runs[table, k]) continue
+        printf "%-40s %10d %6.1f%% %6d\n", t, sum[table, k], 100 * share(sum[table, k]), gates[table, k]
+      }
+    }
+    function table_json(table, field,   i, k, a, s) {
+      s = ""
+      for (i = 1; i <= nkeys[table]; i++) {
+        k = keys[table, i]
+        if (table == "reasons") { split(k, a, "\t"); s = s (i > 1 ? "," : "") "{\"plan\":" js(a[1]) ",\"reason\":" js(a[2]) }
+        else s = s (i > 1 ? "," : "") "{" js(field) ":" js(k)
+        s = s sprintf(",\"seconds\":%d,\"share\":%.4f,\"gates\":%d}", sum[table, k], share(sum[table, k]), gates[table, k])
+      }
+      return "[" s "]"
+    }
+    END {
+      if (!ng) exit 3
+      order("steps"); order("plans"); order("reasons"); reruns()
+      if (ENVIRON["WASTE_JSON"] == 1) {
+        printf "{\"days\":%d,\"since\":%d,\"oldest_record\":%d,\"gates\":%d,\"seconds\":%d,\"full_test_seconds\":%d", ENVIRON["WASTE_DAYS"], since, oldest, ng, total, fulltests
+        printf ",\"steps\":%s,\"plans\":%s,\"reasons\":%s", table_json("steps", "step"), table_json("plans", "plan"), table_json("reasons", "")
+        printf ",\"rerun_seconds\":%d,\"reruns\":[", rtotal
+        for (i = 1; i <= nr; i++) printf "%s{\"run\":%s,\"earlier_run\":%s,\"tree\":%s,\"steps\":%d,\"seconds\":%d}", (i > 1 ? "," : ""), js(rrun[i]), js(rof[i]), js(rtree[i]), rsteps[i], rsec[i]
+        print "]}"
+        exit
+      }
+      printf "%d gates in %d days, %d step-seconds, %d per gate\n", ng, ENVIRON["WASTE_DAYS"], total, total / ng
+      if (total_records >= ENVIRON["WASTE_KEEP"] && oldest > since) printf "the %d newest records reach back %.1f of those days\n", total_records, ENVIRON["WASTE_DAYS"] - (oldest - since) / 86400
+      printf "full runs of steps with test files: %d seconds, %.1f%%\n", fulltests, 100 * share(fulltests)
+      table_text("reasons", "plan and reason"); table_text("plans", "plan"); table_text("steps", "step")
+      printf "\ngates that ran a step twice on one content: %d, %d seconds\n", nr, rtotal
+      for (i = 1; i <= nr; i++) printf "  run %s after run %s: %d steps, %d seconds\n", rrun[i], rof[i], rsteps[i], rsec[i]
+    }' "${files[@]}" || rc=$?
+else
+  rc=3
+fi
+if [ "$rc" = 3 ]; then
+  echo "devbox waste: no gate record${step:+ of step $step} since $since_text under $dir" >&2
+  exit 1
+fi
+exit "$rc"

@@ -56,7 +56,7 @@
 #
 # A test file's run id names the record whose manifest, `<run-id>.files`,
 # holds the hashes of the tree it passed on. A record that was pruned leaves
-# its files with no trace, so they run.
+# its files with no trace here, and devbox-passes then answers for them.
 
 # The path of one manifest line, as awk reads it: `<sha256>  <path>`, or
 # `\<sha256>  <path>` for a name sha256sum escapes, or `link <path> -> <target>`.
@@ -68,6 +68,39 @@ function path_of(l,   p, k) {
   return substr(l, 67)
 }
 '
+
+# glob_re(<pattern>): the regular expression of one pattern of _devbox_plan_match.
+_DEVBOX_PLAN_AWK_GLOB='
+function q(c) {
+  if (c == "\\" || c == "^") return "\\" c
+  if (index(".$+(){}|*?[]", c)) return "[" c "]"
+  return c
+}
+function glob_re(g,   re, i, j, n, c, cls) {
+  re = "^"; n = length(g)
+  for (i = 1; i <= n; i++) {
+    c = substr(g, i, 1)
+    if (c == "*") re = re ".*"
+    else if (c == "?") re = re "."
+    else if (c == "\\" && i < n) { i++; re = re q(substr(g, i, 1)) }
+    else if (c == "[") {
+      j = i + 1
+      if (substr(g, j, 1) == "!" || substr(g, j, 1) == "^") j++
+      if (substr(g, j, 1) == "]") j++
+      while (j <= n && substr(g, j, 1) != "]") j++
+      if (j > n) { re = re q(c); continue }
+      cls = substr(g, i + 1, j - i - 1)
+      if (substr(cls, 1, 1) == "!") cls = "^" substr(cls, 2)
+      re = re "[" cls "]"; i = j
+    }
+    else re = re q(c)
+  }
+  return (substr(g, n, 1) == "/") ? re : re "$"
+}
+'
+
+# shellcheck source=client/libexec/devbox-digest
+declare -F devbox_digest_files >/dev/null || source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/devbox-digest"
 
 # The reader of one map line, with FS a tab. A line that breaks the format sets
 # m_bad, and the caller treats the whole map as unreadable: a map read in part
@@ -112,7 +145,9 @@ function map_input(p) { return p !~ /^\.git(-common)?(\/|$)/ && !setup_dir(p) }
 function setup_dir(p) { return p ~ /\/$/ && ("/" p) ~ /\/(node_modules|\.venv)\// }
 # The setup folder of a path under a setup output, with its `/`, by the rule
 # of setupRoot in client/share/ledger/ledger-core.mjs: through the last
-# node_modules and the package name after it, else through the first .venv.
+# node_modules and the package name after it, else through the first .venv,
+# with the distribution that devbox_ledger.py names as
+# `.venv/site-packages/<name>/`, a folder that is not on disk.
 function setup_root(p,   n, c, i, k, j, nm, e, out) {
   sub(/\/+$/, "", p)
   n = split(p, c, "/"); k = 0; j = 0
@@ -121,20 +156,24 @@ function setup_root(p,   n, c, i, k, j, nm, e, out) {
     nm = k < n ? c[k + 1] : ""
     e = k + (nm ~ /^@/ ? 2 : 1)
     if (nm == "" || nm ~ /^\./ || e > n) e = k
-  } else e = j
+  } else e = (j && j + 2 <= n && c[j + 1] == "site-packages") ? j + 2 : j
   out = ""
   for (i = 1; i <= e; i++) out = out c[i] "/"
   return out
 }
 # The package a setup folder names, or "" for a `node_modules/` or `.venv/`
-# folder that names none.
+# folder that names none. A Python distribution is `py:<name>`, because a node
+# package can have the same name, and `py:?` is one that no lock file held yet.
 function setup_pkg(p,   n, c) {
   sub(/\/+$/, "", p)
   n = split(p, c, "/")
   if (n >= 2 && c[n - 1] == "node_modules" && c[n] !~ /^[.@]/) return c[n]
   if (n >= 3 && c[n - 2] == "node_modules" && c[n - 1] ~ /^@/) return c[n - 1] "/" c[n]
+  if (n >= 3 && c[n - 2] == ".venv" && c[n - 1] == "site-packages") return "py:" c[n]
   return ""
 }
+# A package name as a person reads it.
+function pkg_shown(k) { return substr(k, 1, 3) == "py:" ? substr(k, 4) : k }
 '
 
 # Print <git common dir>/devbox/maps. The common dir, as for the records: a
@@ -171,55 +210,20 @@ devbox_map_ctx() {
   printf '%s\n' "${sum:0:16}"
 }
 
-# The sed programs that print a manifest file with every line that names the
-# devbox client left out, by the package's name and never by a version.
-# package.json: its dependency line `"@launchwrighthq/devbox-client": "..."`.
-# pyproject.toml: a key line `devbox-client = ...`, such as a uv or Poetry
-# source, and each quoted array item `"devbox-client @ ..."`, alone on its
-# line or among other items, with `_` or `.` for the `-`, as the name rule
-# of Python packages allows. The character after the name must end it, so a
-# package whose name only starts with it stays.
-_DEVBOX_MAP_UNPIN_PACKAGE='/^[[:space:]]*"@launchwrighthq\/devbox-client"[[:space:]]*:/d'
-_DEVBOX_MAP_UNPIN_PYPROJECT=$'/^[[:space:]]*["\']?devbox[-_.]client["\']?[[:space:]]*=/d\ns/"devbox[-_.]client([][ @;=<>!~(][^"]*)?"[[:space:]]*,?[[:space:]]*//g\ns/\'devbox[-_.]client([][ @;=<>!~(][^\']*)?\'[[:space:]]*,?[[:space:]]*//g'
-
 # devbox_map_unpinned <manifest>
-# Print, for each package.json and pyproject.toml of the manifest, at any
-# depth, whose content names the devbox client, its manifest line with the
-# sha256 of the file read through _DEVBOX_MAP_UNPIN_*, from the checkout in
-# $PWD, where the manifest's paths start. A file that names no client prints
-# nothing: its manifest line is already that hash. devbox-plan computes these
-# lines once per gate, devbox_map_select compares them in place of the
-# manifest's own, and devbox-plan keeps them as <run-id>.unpinned beside the
-# record a map line names, so both sides of a comparison take one rule.
+# Print, for each file of the manifest that a digest rule covers, such as each
+# package.json and pyproject.toml, its manifest line with the digest of the
+# fields a test can see in place of the sha256 of the file (devbox_digest_files).
+# The devbox client's own pin is no such field. devbox-plan computes these lines
+# once per gate and keeps them as <run-id>.unpinned beside the record a map line
+# names. A file is unchanged when either hash is the same, so a pass that a
+# client with other rules stored still matches the same file.
 # MEASURED: a project pins the devbox client in package.json, and every vitest
 # test file reads package.json, so after a client bump selection picked every
 # test file with the reason `read package.json`. pytest reads pyproject.toml
-# in its own process, which counts for every test file. The record key, the
+# in its own process, which counts for every test file. The key of a step, the
 # setup key and the sync keep the real hash.
-devbox_map_unpinned() {
-  local lines line path prog sum
-  # awk picks the two names first, so the loop of bash reads below sees a few
-  # lines, never every synced file of the manifest.
-  lines="$(awk "$_DEVBOX_MAP_AWK_PATH"'{ p = path_of($0); n = split(p, c, "/"); if (c[n] == "package.json" || c[n] == "pyproject.toml") print }' "$1")" \
-    || { echo "devbox verify: could not read the file list $1" >&2; return 1; }
-  while IFS= read -r line; do
-    [[ "$line" =~ ^[0-9a-f]{64}\ \ (.+)$ ]] || continue
-    path="${BASH_REMATCH[1]}"
-    case "${path##*/}" in
-      package.json) prog="$_DEVBOX_MAP_UNPIN_PACKAGE" ;;
-      pyproject.toml) prog="$_DEVBOX_MAP_UNPIN_PYPROJECT" ;;
-      *) continue ;;
-    esac
-    grep -qE -- 'devbox[-_.]client' "$path" || {
-      [ "$?" = 1 ] && continue
-      echo "devbox verify: could not read $path, a file of the selection" >&2
-      return 1
-    }
-    sum="$(set -o pipefail; sed -E "$prog" "$path" | sha256sum)" \
-      || { echo "devbox verify: could not read $path, a file of the selection" >&2; return 1; }
-    printf '%s  %s\n' "${sum%% *}" "$path"
-  done <<<"$lines"
-}
+devbox_map_unpinned() { devbox_digest_files "$1"; }
 
 # Set the variable named $1 to the map file of step $2 under the context id
 # $3. Returns 2 for a step name or a context id that breaks its rule: both
@@ -295,8 +299,9 @@ devbox_map_state() {
 # entries, never for the content of the files under it: the key of devbox-plan
 # hashes its listing. Exits 1 with no usable trace, and the step's key then
 # covers every synced file: no map, a map that cannot be read, no step line,
-# which a step whose trace never arrived has, or a partial step line, which a
-# trace cut short leaves (4.0.1 D2a).
+# which a step whose trace never arrived has, a step line of no full run,
+# whose map lacks the test files that never ran under it, or a partial step
+# line, which a trace cut short leaves (4.0.1 D2a).
 #
 # A partial test file keeps its reads in the union (4.0.1 D2). Its trace
 # missed what a child process read, and section 5.4 of the learned-selection
@@ -312,11 +317,40 @@ devbox_map_step_inputs() {
       for (i = 1; i <= n; i++) if ((a[i] in m_path) && map_input(m_path[a[i]])) print m_path[a[i]]
     }
     function report(   i) {
-      if (!m_hasstep || m_spart == "partial") exit 1
+      if (!m_hasstep || m_srun == "-" || m_spart == "partial") exit 1
       add(m_sids)
       for (i = 1; i <= m_nf; i++) { print m_file[i]; add(m_fids[m_file[i]]) }
     }')" || return 1
   [ -z "$out" ] || printf '%s\n' "$out" | LC_ALL=C sort -u
+}
+
+# Print what the two readers around this one answer, from one read of the map:
+# `setup` when devbox_map_reads_setup is true, then `inputs` and the lines of
+# devbox_map_step_inputs when it exits 0. The run id of each test file's pass
+# goes to the file $3, `<test file>\t<run-id or ->`. Exits 1 with no usable map. A
+# plan asks all of it for each step, and the maps of a large project take a
+# while to read.
+devbox_map_learned() {
+  local out
+  out="$(MAP_PASSES="$3" _devbox_map_awk "$1" "${2-}" '
+    function put(p) { if (!(p in had)) { had[p] = 1; print "3" p } }
+    function add(ids,   n, a, i) {
+      if (ids in done) return
+      done[ids] = 1
+      n = split(ids, a, ",")
+      for (i = 1; i <= n; i++) if ((a[i] in m_path) && !(a[i] in seen)) { seen[a[i]] = 1; if (map_input(m_path[a[i]])) put(m_path[a[i]]) }
+    }
+    function report(   i, w) {
+      for (i = 1; i <= m_nf; i++) print m_file[i] "\t" m_frun[m_file[i]] > ENVIRON["MAP_PASSES"]
+      w = ("," m_sids ",") ~ /,setup,/
+      for (i = 1; i <= m_nf && !w; i++) if (("," m_fids[m_file[i]] ",") ~ /,setup,/) w = 1
+      if (w) print "1setup"
+      if (!m_hasstep || m_srun == "-" || m_spart == "partial") return
+      print "2inputs"
+      add(m_sids)
+      for (i = 1; i <= m_nf; i++) { put(m_file[i]); add(m_fids[m_file[i]]) }
+    }')" || return 1
+  [ -z "$out" ] || printf '%s\n' "$out" | LC_ALL=C sort | cut -c2-
 }
 
 # True when step $1 or any of its test files read under a setup output, so the
@@ -448,6 +482,28 @@ devbox_map_uncollected() {
   done <<<"$cands"
 }
 
+# The awk functions that compare the entries of a folder in two trees. The
+# caller gives each path to entries(<path>, ent, <run-id>), with "" for the
+# run id of the current tree.
+# shellcheck disable=SC2016  # an awk program: awk expands its $1, never bash
+_DEVBOX_MAP_AWK_DIRS='
+function entries(p, into, r,   n, c, i, d) {
+  n = split(p, c, "/"); d = "./"
+  for (i = 1; i <= n; i++) {
+    if (!((r, d, c[i]) in into)) { into[r, d, c[i]] = 1; cnt[r, d]++; kids[r, d] = kids[r, d] SUBSEP c[i] }
+    d = (d == "./" ? "" : d) c[i] "/"
+  }
+}
+function dir_changed(r, d,   n, k, i) {
+  if ((r, d) in memo) return memo[r, d]
+  memo[r, d] = 0
+  if (cnt["", d] + 0 != cnt[r, d] + 0) return memo[r, d] = 1
+  n = split(kids["", d], k, SUBSEP)
+  for (i = 2; i <= n; i++) if (!((r, d, k[i]) in ent)) return memo[r, d] = 1
+  return 0
+}
+'
+
 # devbox_map_select <step> <manifest> <ctx> [<map base> <setup key> [<unpinned> [<info>]]]
 # Print `<path>\t<reason>` for each test file of the map that this run must run,
 # by section 6: `changed` when the file itself differs from its last pass,
@@ -461,9 +517,9 @@ devbox_map_uncollected() {
 # It reads the map of context id <ctx>. With <map base> and <setup key>, it
 # returns 3 when that map's context line names another context, because then a
 # pass under the old context proves nothing. <unpinned> is devbox_map_unpinned
-# of <manifest>: each of its lines stands for the manifest's line of that path,
-# and the <run-id>.unpinned beside a pass's manifest does the same for that
-# pass. A pass with no such file compares the manifest's own line.
+# of <manifest>, and the <run-id>.unpinned beside a pass's manifest is that of
+# the pass: a path is unchanged when the two manifests hold one line for it, or
+# when these two do.
 #
 # <info> is what devbox-plan found for each last pass, one line each, which
 # this function cannot compute alone:
@@ -473,7 +529,11 @@ devbox_map_uncollected() {
 #                                      on, changed since it
 #   lock  <run-id> node|python <path>  that lock file changed since it
 #   own   <setup folder>               a folder every test file reads: the
-#                                      runner's own package
+#                                      runner's own package. `.venv/` means
+#                                      pytest when the step's own reads name
+#                                      distributions, else every one
+#   whole <path>                       a file the step names in its inputs, so
+#                                      its unpinned line is not read
 # With <info>, another setup key is no change of context: the lock lines name
 # what changed under each pass. A partial file then runs when its pass is not
 # quiet or a lock file changed since it. Without <info>, a partial file always
@@ -496,38 +556,28 @@ devbox_map_select() {
     args+=("phase=old" "R=$run" "$rdir/$run.files")
     [ ! -r "$rdir/$run.unpinned" ] || unargs+=("phase=unold" "R=$run" "$rdir/$run.unpinned")
   done < <(awk -F'\t' '$1 == "file" { print $3 }' "$file" | LC_ALL=C sort -u)
-  MAP_BASE="$base" MAP_SETUP="$setup" MAP_INFO="$hasinfo" awk -F'\t' "$_DEVBOX_MAP_AWK_PATH$_DEVBOX_MAP_AWK_READ"'
-    function entries(p, into, r,   n, c, i, d) {
-      n = split(p, c, "/"); d = "./"
-      for (i = 1; i <= n; i++) {
-        if (!((r, d, c[i]) in into)) { into[r, d, c[i]] = 1; cnt[r, d]++; kids[r, d] = kids[r, d] SUBSEP c[i] }
-        d = (d == "./" ? "" : d) c[i] "/"
-      }
-    }
-    function dir_changed(r, d,   n, k, i) {
-      if ((r, d) in memo) return memo[r, d]
-      memo[r, d] = 0
-      if (cnt["", d] + 0 != cnt[r, d] + 0) return memo[r, d] = 1
-      n = split(kids["", d], k, SUBSEP)
-      for (i = 2; i <= n; i++) if (!((r, d, k[i]) in ent)) return memo[r, d] = 1
-      return 0
-    }
+  MAP_BASE="$base" MAP_SETUP="$setup" MAP_INFO="$hasinfo" awk -F'\t' "$_DEVBOX_MAP_AWK_PATH$_DEVBOX_MAP_AWK_READ$_DEVBOX_MAP_AWK_DIRS"'
     phase == "map" { map_line(); next }
     phase == "cur" { p = path_of($0); cur[p] = $0; entries(p, ent, ""); next }
     phase == "old" { p = path_of($0); old[R, p] = $0; has[R] = 1; entries(p, ent, R); next }
-    phase == "uncur" { p = path_of($0); if (p in cur) cur[p] = $0; next }
-    phase == "unold" { p = path_of($0); if ((R, p) in old) old[R, p] = $0; next }
+    phase == "uncur" { p = path_of($0); if (p in cur) dcur[p] = $0; next }
+    phase == "unold" { p = path_of($0); if ((R, p) in old) dold[R, p] = $0; next }
     phase == "info" {
       if ($1 == "quiet") quiet[$2] = 1
       else if ($1 == "pkg") pkg[$2, $3] = 1
       else if ($1 == "lock" && !(($2, $3) in lockf)) lockf[$2, $3] = $4
       else if ($1 == "own" && setup_dir($2)) ownroot[++nown] = $2
+      else if ($1 == "whole") whole[$2] = 1
       next
+    }
+    function same(r, p) {
+      if (old[r, p] == cur[p]) return 1
+      return !(p in whole) && (p in dcur) && ((r, p) in dold) && dcur[p] == dold[r, p]
     }
     # The lock reason of a setup folder for a pass of run r, or "".
     function lock_of(r, p,   k) {
       k = setup_pkg(p)
-      if (k != "") return ((r, k) in pkg) ? "lock " k : ""
+      if (k != "") return !((r, k) in pkg) ? "" : "lock " (k == "py:?" ? lockf[r, "python"] : pkg_shown(k))
       k = (("/" p) ~ /\/node_modules\// ? "node" : "python")
       return ((r, k) in lockf) ? "lock " lockf[r, k] : ""
     }
@@ -561,13 +611,17 @@ devbox_map_select() {
       }
       own = ""
       n = split(m_sids, a, ",")
-      for (i = 1; i <= n; i++) if ((a[i] in m_path) && m_path[a[i]] !~ /\/$/ && map_input(m_path[a[i]])) own = own "," a[i]
+      for (i = 1; i <= n; i++) {
+        if (!(a[i] in m_path)) continue
+        if (m_path[a[i]] !~ /\/$/ && map_input(m_path[a[i]])) own = own "," a[i]
+        if (setup_pkg(m_path[a[i]]) ~ /^py:/) for (j = 1; j <= nown; j++) if (ownroot[j] == ".venv/") ownroot[j] = ".venv/site-packages/pytest/"
+      }
       for (i = 1; i <= m_nf; i++) {
         t = m_file[i]
         if (!(t in cur)) continue
         r = m_frun[t]
         if (r == "-" || !(r in has)) { print t "\tno trace"; continue }
-        if (old[r, t] != cur[t]) { print t "\tchanged"; continue }
+        if (!same(r, t)) { print t "\tchanged"; continue }
         locked = ((r, "node") in lockf) || ((r, "python") in lockf)
         if (m_fpart[t] == "partial" && (!(r in quiet) || locked)) { print t "\tpartial"; continue }
         first = ""
@@ -577,7 +631,7 @@ devbox_map_select() {
           p = m_path[a[j]]
           if (!map_input(p)) continue
           if (p ~ /\/$/) { if (!dir_changed(r, p)) continue }
-          else if (old[r, p] == cur[p]) continue
+          else if (same(r, p)) continue
           if (first == "" || p < first) first = p
         }
         if (first != "") { print t "\tread " first; continue }
@@ -606,13 +660,15 @@ devbox_map_select() {
 # are gone.
 #
 # A test file that ran replaces its own line, with this run id when it passed
-# and `-` when it failed. A test file that is gone loses its line. A test file
+# and `-` when it failed or passed on its retry alone. A test file that is gone loses its line. A test file
 # that did not run keeps its line, with `-` when the context changed, since its
 # pass was under another context, except after a `run` whose step passed with
 # a complete trace of its own process: that run collected every test file of
-# the step, so one it did not run loses its line. Under `resume`, a test file with no trace
-# this run whose record line says it passed keeps its reads and takes this run
-# id, and one whose record line says it failed or was open takes `-`: the
+# the step, so one it did not run loses its line. Under `resume`, a test file
+# with no trace this run whose record line says it passed keeps its reads. It
+# takes this run id when it and each path it reads are the same as in its last
+# pass, since only then are those reads the ones of this run, and `-`
+# otherwise. One whose record line says it failed or was open takes `-`: the
 # record of a resumed gate holds both parts of it, and the trace only the part
 # after the stop (gate-fixes-4.0.1 spec, D4). MEASURED: the files that passed
 # before a stop had the pass run `-` after the resume, because the map's
@@ -621,9 +677,15 @@ devbox_map_select() {
 # step `strace` could not follow, keeps the earlier inputs and marks the map
 # `untraced`, with the reason its `partial` line gives (section 5.3). A `run`
 # with reads of the step's own process records <traced under> on the step line.
+#
+# An older pytest tracer named no distribution, so its step line holds `.venv/`
+# for the scan of every one. The first trace that names them takes that folder
+# from the step line, and each test file that did not run gets it instead: its
+# own reads are still those of the older tracer.
 devbox_map_update() {
   local step="$1" run="$2" trace="$3" mode="$4" ctx="${5-}" base="${6-}" setup="${7-}" traced="${8:--}" from="${9-}"
-  local file dir rdir rec=/dev/null man=/dev/null old=/dev/null src rctx
+  local file dir rdir rec=/dev/null man=/dev/null old=/dev/null src rctx r
+  local -a was=()
   (require_run_id "$run" "the map of step $step") || return 2
   case "$mode" in run|select|narrow|resume) ;; *)
     echo "devbox verify: refusing the map mode '$mode' for step $step: write run, select, narrow or resume" >&2; return 2 ;;
@@ -646,11 +708,17 @@ devbox_map_update() {
   if rdir="$(devbox_record_dir)"; then
     [ ! -r "$rdir/$run.record" ] || rec="$rdir/$run.record"
     [ ! -r "$rdir/$run.files" ] || man="$rdir/$run.files"
+    if [ "$mode" = resume ] && [ "$old" != /dev/null ]; then
+      while IFS=$'\t' read -r r _; do
+        { [[ "$r" =~ ^[0-9a-f]{8,32}\.[0-9]{1,10}$ ]] && [ -r "$rdir/$r.files" ]; } || continue
+        was+=("phase=was" "R=$r" "$rdir/$r.files")
+      done < <(devbox_map_pass_runs "$step" "$rctx")
+    fi
   fi
   mkdir -p -- "$dir" || { echo "devbox verify: could not create $dir, so the map of step $step did not change" >&2; return 1; }
   # shellcheck disable=SC2016  # an awk program: awk expands its $1, never bash
   if ! MAP_STEP="$step" MAP_RUN="$run" MAP_MODE="$mode" MAP_BASE="$base" MAP_SETUP="$setup" MAP_TRACED="$traced" \
-    awk -F'\t' "$_DEVBOX_MAP_AWK_PATH$_DEVBOX_MAP_AWK_READ"'
+    awk -F'\t' "$_DEVBOX_MAP_AWK_PATH$_DEVBOX_MAP_AWK_READ$_DEVBOX_MAP_AWK_DIRS"'
     # A path of the trace, relative to the root: "" to drop it, "\001" for a
     # read under a setup output. A path that leaves the checkout, or names its
     # .git, is no input a sync sends.
@@ -681,7 +749,11 @@ devbox_map_update() {
       if (f == "") { add_read(o, "node_modules/"); add_read(o, ".venv/"); return }
       add_read(o, f)
     }
-    function add_read(o, p) { if (!((o, p) in oread)) { oread[o, p] = 1; olist[o] = olist[o] SUBSEP p } }
+    function add_read(o, p) {
+      if ((o, p) in oread) return
+      oread[o, p] = 1; opend[o] = opend[o] SUBSEP p
+      if (length(opend[o]) > 8000) { olist[o] = olist[o] opend[o]; opend[o] = "" }
+    }
     function owner_of(o) {
       if (o == "-") return o
       while (substr(o, 1, 2) == "./") o = substr(o, 3)
@@ -713,26 +785,31 @@ devbox_map_update() {
       return nid[p]
     }
     # The new id list of a string of paths joined by SUBSEP, and a setup flag.
-    function ids_new(list, s,   n, a, i, out) {
-      out = ""
+    # The three below join a long list in parts, because each append copies
+    # the whole string.
+    function ids_new(list, s,   n, a, i, out, t) {
+      out = ""; t = ""
       n = split(list, a, SUBSEP)
-      for (i = 2; i <= n; i++) out = out "," id_of(a[i])
+      for (i = 2; i <= n; i++) { t = t "," id_of(a[i]); if (length(t) > 2000) { out = out t; t = "" } }
+      out = out t
       if (s) out = out ",setup"
       return out == "" ? "-" : substr(out, 2)
     }
     # The new id list of an old id list.
-    function ids_old(ids,   n, a, i, out) {
+    function ids_old(ids,   n, a, i, out, t) {
       if (ids == "-") return "-"
-      out = ""
+      out = ""; t = ""
       n = split(ids, a, ",")
-      for (i = 1; i <= n; i++) out = out "," (a[i] == "setup" ? "setup" : id_of(m_path[a[i]]))
+      for (i = 1; i <= n; i++) { t = t "," (a[i] == "setup" ? "setup" : id_of(m_path[a[i]])); if (length(t) > 2000) { out = out t; t = "" } }
+      out = out t
       return out == "" ? "-" : substr(out, 2)
     }
     # The id lists $1 and $2 joined, each id once.
-    function ids_join(x, y,   n, a, i, s, out) {
-      out = ""
+    function ids_join(x, y,   n, a, i, s, out, t) {
+      out = ""; t = ""
       n = split((x == "-" ? "" : x) "," (y == "-" ? "" : y), a, ",")
-      for (i = 1; i <= n; i++) if (a[i] != "" && !(a[i] in s)) { s[a[i]] = 1; out = out "," a[i] }
+      for (i = 1; i <= n; i++) if (a[i] != "" && !(a[i] in s)) { s[a[i]] = 1; t = t "," a[i]; if (length(t) > 2000) { out = out t; t = "" } }
+      out = out t
       return out == "" ? "-" : substr(out, 2)
     }
     phase == "map" { map_line(); next }
@@ -742,7 +819,21 @@ devbox_map_update() {
       if ($1 == "file" && $2 == ENVIRON["MAP_STEP"]) fout[$4] = $5
       next
     }
-    phase == "man" { have_man = 1; man[path_of($0)] = 1; next }
+    phase == "man" { have_man = 1; p = path_of($0); man[p] = $0; if (ENVIRON["MAP_MODE"] == "resume") entries(p, ent, ""); next }
+    phase == "was" { p = path_of($0); was[R, p] = $0; has[R] = 1; entries(p, ent, R); next }
+    function now(p) { return (p in man) ? man[p] : "" }
+    # True when test file t and each path it reads are the same in run r.
+    function same_reads(t, r,   n, a, i, p) {
+      if (r == "-" || !(r in has) || was[r, t] != now(t)) return 0
+      n = split(m_fids[t] "," m_sids, a, ",")
+      for (i = 1; i <= n; i++) {
+        if (!(a[i] in m_path)) continue
+        p = m_path[a[i]]
+        if (!map_input(p)) continue
+        if (p ~ /\/$/ ? dir_changed(r, p) : was[r, p] != now(p)) return 0
+      }
+      return 1
+    }
     END {
       map_check()
       if (m_bad != "") exit 2
@@ -761,6 +852,14 @@ devbox_map_update() {
       if (base == "") { base = "-"; setup = "-" }
       if (setup == "") setup = "-"
       print "context\t" base "\t" setup
+      names = 0
+      n = split(olist["-"] opend["-"], a, SUBSEP)
+      for (i = 2; i <= n; i++) if (setup_pkg(a[i]) ~ /^py:/) names = 1
+      if (names && !(("-", ".venv/") in oread)) {
+        n = split(m_sids, a, ","); s = ""
+        for (i = 1; i <= n; i++) if ((a[i] in m_path) && m_path[a[i]] == ".venv/") unnamed = 1; else s = s "," a[i]
+        if (unnamed) m_sids = s == "" ? "-" : substr(s, 2)
+      }
       if (!data) {
         if (reason == "") reason = "the runner sent no trace"
         gsub(/\t/, " ", reason)
@@ -773,9 +872,9 @@ devbox_map_update() {
           t = owners[i]
           o = fout[t]
           if (o == "pass") r = run
-          else if (o == "fail" || o == "open") r = "-"
+          else if (o == "fail" || o == "open" || o == "flaky") r = "-"
           else r = (stepout == "pass" || stepout == "resumed") ? run : "-"
-          fl[++nf] = "file\t" t "\t" r "\t" (opart[t] ? "partial" : "complete") "\t" ids_new(olist[t], osetup[t])
+          fl[++nf] = "file\t" t "\t" r "\t" (opart[t] ? "partial" : "complete") "\t" ids_new(olist[t] opend[t], osetup[t])
           done[t] = 1
         }
       }
@@ -794,21 +893,23 @@ devbox_map_update() {
         # exit 4 and no failed file.
         if (mode == "run" && data && stepout == "pass" && !opart["-"] && !(t in fout)) continue
         r = changed ? "-" : m_frun[t]
-        if (mode == "resume" && (t in fout)) r = (fout[t] == "pass") ? run : "-"
-        fl[++nf] = "file\t" t "\t" r "\t" m_fpart[t] "\t" ids_old(m_fids[t])
+        if (mode == "resume" && (t in fout)) r = (fout[t] == "pass" && same_reads(t, m_frun[t])) ? run : "-"
+        x = ids_old(m_fids[t])
+        if (unnamed) x = ids_join(x, id_of(".venv/") ",setup")
+        fl[++nf] = "file\t" t "\t" r "\t" m_fpart[t] "\t" x
       }
       if (!data) {
         if (m_hasstep) sl = "step\t" m_srun "\t" m_spart "\t" ids_old(m_sids) "\t" m_straced
       } else if (mode == "run") {
-        sl = "step\t" run "\t" (opart["-"] ? "partial" : "complete") "\t" ids_new(olist["-"], osetup["-"]) "\t" ENVIRON["MAP_TRACED"]
+        sl = "step\t" run "\t" (opart["-"] ? "partial" : "complete") "\t" ids_new(olist["-"] opend["-"], osetup["-"]) "\t" ENVIRON["MAP_TRACED"]
       } else {
-        sids = ids_join(m_hasstep ? ids_old(m_sids) : "-", ids_new(olist["-"], osetup["-"]))
+        sids = ids_join(m_hasstep ? ids_old(m_sids) : "-", ids_new(olist["-"] opend["-"], osetup["-"]))
         sl = "step\t" (m_hasstep ? m_srun : "-") "\t" ((m_spart == "partial" || opart["-"]) ? "partial" : "complete") "\t" sids "\t" (m_hasstep ? m_straced : "-")
       }
       for (i = 1; i <= nids; i++) print (npath[i] ~ /\/$/ ? "dir" : "path") "\t" i "\t" npath[i]
       for (i = 1; i <= nf; i++) print fl[i]
       if (sl != "") print sl
-    }' phase=map "$old" phase=trace "$trace" phase=rec "$rec" phase=man "$man" >"$dir/.$step.map.$$" \
+    }' phase=map "$old" phase=trace "$trace" phase=rec "$rec" phase=man "$man" ${was[@]+"${was[@]}"} >"$dir/.$step.map.$$" \
     || ! mv -f -- "$dir/.$step.map.$$" "$file"; then
     rm -f -- "$dir/.$step.map.$$"
     echo "devbox verify: could not write the map of step $step to $file, so the next plan of it uses the last map" >&2
@@ -817,4 +918,40 @@ devbox_map_update() {
   # The map is written, and a map the prune could not remove costs disk alone:
   # the prune named it, and the result of this update stands.
   _devbox_map_prune "$step" "$file" || :
+}
+
+# devbox_map_taint <step> <ctx> <run-id> <paths file> <all>
+# Give each test file of the map whose last pass is <run-id> the pass `-` when
+# it read a path of <paths file>, one path or folder with its `/` per line, or
+# is one: that path changed while the run read the live tree, so the content
+# it passed on is unknown. With <all> 1, an input of the step is among the
+# paths, so each partial file loses its pass too.
+devbox_map_taint() {
+  local file tmp
+  _devbox_map_file file "$1" "$2" || return
+  [ -e "$file" ] || return 0
+  tmp="${file%/*}/.$1.taint.$$"
+  if ! MAP_RUN="$3" MAP_ALL="$5" awk -F'\t' -v OFS='\t' "$_DEVBOX_MAP_AWK_READ"'
+    phase == "bad" { bad[$0] = 1; next }
+    { map_line(); line[++n] = $0 }
+    function hit(ids, own,   k, a, i, p) {
+      k = split(ids, a, ",")
+      for (i = 1; i <= k; i++) { p = m_path[a[i]]; if ((a[i] in m_path) && (p in bad) && !(own && p ~ /\/$/)) return 1 }
+      return 0
+    }
+    END {
+      map_check()
+      if (m_bad != "") exit 2
+      all = hit(m_sids, 1)
+      for (i = 1; i <= n; i++) {
+        k = split(line[i], c, "\t")
+        if (c[1] == "file" && c[3] == ENVIRON["MAP_RUN"] && (all || (c[2] in bad) || hit(c[5], 0) || (c[4] == "partial" && ENVIRON["MAP_ALL"] == 1)))
+          line[i] = c[1] "\t" c[2] "\t-\t" c[4] "\t" c[5]
+        print line[i]
+      }
+    }' phase=bad "$4" phase=map "$file" >"$tmp" || ! mv -f -- "$tmp" "$file"; then
+    rm -f -- "$tmp" "$file"
+    echo "devbox verify: could not take the passes of the changed files from the map of step $1, so the map is removed and the step runs in full once" >&2
+    return 1
+  fi
 }

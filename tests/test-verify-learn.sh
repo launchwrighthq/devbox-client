@@ -148,39 +148,7 @@ file	verify	vitest	tools/u.test.ts	pass	1" "$(steps_file_lines)" \
 DBX="$TMP/dbx"
 mkdir -p "$DBX"
 cp -r "$REPO/client" "$REPO/lib" "$REPO/VERSION" "$DBX/"
-cat >"$DBX/client/share/steps/devbox-steps" <<'RUNNER'
-#!/bin/bash
-# A stub of the step runner, for tests/test-verify-learn.sh.
-set -u
-log="$FAKE_RUNNER_LOG"
-names=()
-declare -A act=() cmd=() tr=()
-while IFS=$'\t' read -r kind name a key runner after b64 dir trace; do
-  case "$kind" in
-    step)
-      names+=("$name"); act[$name]="$a"; tr[$name]="$trace"
-      cmd[$name]="$(printf '%s' "$b64" | base64 -d)"
-      printf 'plan %s %s %s %s %s\n' "$name" "$a" "$runner" "$dir" "$trace" >>"$log" ;;
-    file|test) printf '%s %s %s\n' "$kind" "$name" "$a" >>"$log" ;;
-  esac
-done <"$DEVBOX_STEPS_PLAN"
-res=() all=0
-for n in "${names[@]}"; do
-  if [ "${act[$n]}" = carry ]; then res+=("$n carried 0 0"); continue; fi
-  bash -c "${cmd[$n]}"; rc=$?
-  if [ "$rc" = 0 ]; then res+=("$n pass 1 0"); else res+=("$n fail 1 $rc"); all=1; fi
-done
-for n in "${names[@]}"; do
-  [ "${tr[$n]}" = 1 ] && [ -r "$FAKE_TRACES/$n.trace" ] || continue
-  seq=1
-  while IFS= read -r c; do
-    [ "$n:$seq" = "${FAKE_TRACE_GAP-}" ] || printf 'devbox-steps: trace %s %s %s\n' "$n" "$seq" "$c"
-    seq=$((seq + 1))
-  done < <(gzip -c <"$FAKE_TRACES/$n.trace" | base64 | tr -d '\n' | fold -w 24; echo)
-done
-for r in "${res[@]}"; do printf 'devbox-steps: result %s\n' "$r"; done
-exit "$all"
-RUNNER
+cp ./step-runner-stub.sh "$DBX/client/share/steps/devbox-steps"
 
 CO="$TMP/co"
 mkdir -p "$CO/.devbox" "$CO/src" "$CO/tests" "$CO/data" "$CO/docs"

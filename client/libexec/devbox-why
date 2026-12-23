@@ -1,0 +1,19 @@
+#!/bin/bash
+# `devbox why <step> [<test file>]`: the nearest stored pass of a step, or of
+# one of its test files, and the paths whose content differs in this checkout.
+#
+# devbox-verify loads the config and the steps and plans the step as a gate
+# does, then devbox_plan_why prints the comparison. Nothing runs and no target
+# is asked. Exit 0, 1 when no stored pass is known, 2 for a usage error.
+set -euo pipefail
+
+usage() {
+  echo "usage: devbox why <step> [<test file>]" >&2
+  exit 2
+}
+case "$#" in 1|2) ;; *) usage ;; esac
+[[ "$1" =~ ^[a-z0-9][a-z0-9:_-]*$ ]] || { echo "devbox why: '$1' is not a step name" >&2; usage; }
+case "${2-x}" in
+  ""|/*|./*|*$'\t'*|*$'\n'*) echo "devbox why: name the test file by its path from the root of the checkout" >&2; usage ;;
+esac
+exec bash "$(dirname "$(readlink -f "$0")")/devbox-verify" --why "$@"

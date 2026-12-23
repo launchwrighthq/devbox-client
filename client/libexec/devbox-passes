@@ -1,0 +1,1175 @@
+#!/bin/bash
+# The pass store: the newest clean pass of each test file and each step, per
+# branch, with the content it passed on. Sourced by devbox-plan, after
+# devbox-record and devbox-map. docs/reference.md "The pass store" describes it.
+# shellcheck shell=bash
+#
+# MEASURED: a map keeps one pass per test file, the last one of any worktree,
+# so after a gate of another branch each file that branch had changed a read of
+# ran again here. A pass was also lost with its record, which goes past the
+# newest 200.
+
+# Seconds a gate waits for another one to finish its write.
+DEVBOX_PASS_LOCK_WAIT=60
+
+# Print <git common dir>/devbox/passes, one store for every worktree. Each file
+# has a `passes` header line, one field per tab, and an `end` line:
+#   names          <id> <path or folder/>: every path a stored pass read
+#   trees          `line <id> <manifest line>`, and one `tree` per gate, whose
+#                  content is ranges of those ids
+#   steps/<step>   `set` (the paths a test read, a difference to a base set),
+#                  `file` (a pass of a test file) and `step` (a pass of the step)
+#   branches/<id>  the lines of `steps/` that are the newest passes of one
+#                  branch, and the test files with none (`miss`)
+# A pass is one line however many branches name it, and goes with the last one.
+devbox_pass_dir() {
+  local common
+  common="$(git rev-parse --path-format=absolute --git-common-dir)" || return 1
+  printf '%s/devbox/passes\n' "$common"
+}
+
+# False in a CI job, whose checkout lives for one job, so a store there would
+# be written and never read.
+devbox_pass_on() { [ -z "${CI:-}" ]; }
+
+# Print the name this checkout's passes are kept under: its branch, or for a
+# detached HEAD `~<worktree>`, with `~` alone for the main checkout. No branch
+# name can hold a `~`. So detached gates keep one set of passes per worktree,
+# never one per commit, and the set goes with the worktree.
+devbox_pass_branch() {
+  local ref gitdir
+  if ref="$(git symbolic-ref -q HEAD)"; then
+    printf '%s\n' "${ref#refs/heads/}"
+    return 0
+  fi
+  gitdir="$(git rev-parse --path-format=absolute --git-dir)" || return 1
+  case "$gitdir" in */worktrees/*) printf '~%s\n' "${gitdir##*/}" ;; *) printf '~\n' ;; esac
+}
+
+# Print `live <name>` for each name that keeps its passes: every branch, every
+# worktree's detached name, and $1, which has no ref before its first commit.
+_devbox_pass_live() {
+  local common w
+  common="$(git rev-parse --path-format=absolute --git-common-dir)" || return 1
+  printf 'live\t%s\nlive\t~\n' "$1"
+  git for-each-ref --format='live%09%(refname:lstrip=2)' refs/heads || return 1
+  for w in "$common"/worktrees/*/; do
+    [ ! -d "$w" ] || { w="${w%/}"; printf 'live\t~%s\n' "${w##*/}"; }
+  done
+}
+
+# Print the first 16 hex digits of the sha256 of $1.
+devbox_pass_hash() {
+  local sum
+  sum="$(printf '%s' "$1" | sha256sum)" || return 1
+  printf '%s\n' "${sum:0:16}"
+}
+
+# The awk functions that read the store. A file that breaks its format, or
+# that has no `end` line, is bad as a whole.
+#
+# Readers take no lock. A writer replaces whole files by rename, names first
+# and the branch last. An id is never used twice, and each file names the
+# generation of the ids it holds, so a reader that meets two versions finds a
+# missing line, which matches nothing, and never a wrong one.
+# shellcheck disable=SC2016  # an awk program: awk expands its $1, never bash
+_DEVBOX_PASS_AWK_READ='
+function pass_bad(why) { if (!(FILENAME in isbad)) { isbad[FILENAME] = 1; print "bad\t" FILENAME "\t" why } }
+function pass_line(   k) {
+  if (FNR == 1) {
+    pfile = FILENAME; opened[pfile] = 1
+    if ($1 != "passes" || $2 != "1" || $3 != phase) { pass_bad("its first line is no header of this client"); return }
+    if (phase == "names") { ngen = $4; nnext = $5; hasnames = 1 }
+    if (phase == "trees") lnext = $4
+    if (phase == "step") { st = $4; sfile[st] = FILENAME; sngen[st] = $5; sgen[st] = $6; snext[st] = $7 }
+    if (phase == "branch") { br = $4; bfile[br] = FILENAME; blist[++nbr] = br }
+    return
+  }
+  if (FILENAME in isbad) return
+  if ($1 == "end" && NF == 1) { closed[pfile] = 1; return }
+  if (phase == "names" && NF == 2 && $1 ~ /^[0-9]+$/) { nid[$2] = $1; nm[$1] = $2; if (setup_dir($2)) sroot[++nroot] = $2; return }
+  if (phase == "trees" && $1 == "line" && $2 ~ /^[0-9]+$/) { k = substr($0, length($2) + 7); ltext[$2] = k; lof[k] = $2; return }
+  if (phase == "trees" && $1 == "tree" && NF == 12) {
+    if (!($2 in tsel)) tlist[++ntree] = $2
+    tat[$2] = $3; tbranch[$2] = $4; ttarget[$2] = $5; tclient[$2] = $6; tcfg[$2] = $7; tfwd[$2] = $8; tcommit[$2] = $9
+    tsel[$2] = $10; tpins[$2] = $11; tlocks[$2] = $12; return
+  }
+  if (phase == "step" && $1 == "set" && NF == 6) { sbase[st, $2] = $3; sadd[st, $2] = $4; sdel[st, $2] = $5; sword[st, $2] = $6; sets[st, ++nset[st]] = $2; return }
+  if (phase == "step" && $1 == "file" && NF == 10) {
+    etest[st, $2] = $3; ebase[st, $2] = $4; esid[st, $2] = $5; eown[st, $2] = $6; epart[st, $2] = $7
+    etree[st, $2] = $8; eby[st, $2] = $9; etarget[st, $2] = $10; eids[st, ++neid[st]] = $2; return
+  }
+  if (phase == "step" && $1 == "step" && NF == 12) {
+    pbase[st, $2] = $3; psrc[st, $2] = $4; pkind[st, $2] = $5; psetup[st, $2] = $6; psid[st, $2] = $7; etree[st, $2] = $8
+    eby[st, $2] = $9; etarget[st, $2] = $10; pfull[st, $2] = $11; pfiles[st, $2] = $12; pids[st, ++npid[st]] = $2; return
+  }
+  if (phase == "branch" && $1 == "step" && NF == 7) {
+    bgen[br, $2] = $3; bbase[br, $2] = $4; bpid[br, $2] = $5; bfull[br, $2] = $6; beids[br, $2] = $7; bstep[br, ++nbs[br]] = $2; return
+  }
+  if (phase == "branch" && $1 == "miss" && NF == 3) { bmiss[br, $2] = bmiss[br, $2] SUBSEP $3; return }
+  pass_bad("line " FNR " breaks its format")
+}
+function pass_check(   f, i) {
+  for (f in opened) if (!(f in closed) && !(f in isbad)) { isbad[f] = 1; print "bad\t" f "\tit has no end line" }
+}
+# True when a step file and the names it was written with can be read.
+function step_ok(s) { return (s in sfile) && !(sfile[s] in isbad) && sngen[s] == ngen }
+# True when a set of step s holds an id that the names file does not. A reader
+# takes no lock, so a gate that ended after it read the step file can have
+# dropped the name since. A path with no id is in no set, so its edit would
+# not show, and no pass of the step counts.
+function names_gone(s,   i, k, n, x) {
+  if (!hasheld) { hasheld = 1; for (i = 1; i < nnext; i++) held[i] = held[i - 1] + (i in nm) }
+  for (i = 1; i <= nset[s]; i++) for (k = 1; k <= 2; k++) {
+    n = rload("g", k == 1 ? sadd[s, sets[s, i]] : sdel[s, sets[s, i]])
+    for (x = 1; x <= n; x++) if (held[rhi["g", x]] - held[rlo["g", x] - 1] != rhi["g", x] - rlo["g", x] + 1) return 1
+  }
+  return 0
+}
+# True when branch b holds passes of step s in the step file as it is.
+function ref_ok(b, s) { return !(bfile[b] in isbad) && ((b, s) in bgen) && step_ok(s) && bgen[b, s] == sgen[s] }
+
+# Ranges: `3,5-9` in ascending order, `-` for none. rload keeps one under a
+# key, rin asks it by bisection, radd appends an id to a string of ranges.
+function rload(key, s,   n, a, i, k) {
+  n = (s == "-") ? 0 : split(s, a, ",")
+  for (i = 1; i <= n; i++) {
+    k = index(a[i], "-")
+    rlo[key, i] = (k ? substr(a[i], 1, k - 1) : a[i]) + 0
+    rhi[key, i] = (k ? substr(a[i], k + 1) : a[i]) + 0
+  }
+  return rn[key] = n
+}
+function rin(key, id,   lo, hi, m) {
+  lo = 1; hi = rn[key]
+  while (lo <= hi) {
+    m = int((lo + hi) / 2)
+    if (id < rlo[key, m]) hi = m - 1
+    else if (id > rhi[key, m]) lo = m + 1
+    else return 1
+  }
+  return 0
+}
+function qsort(a, l, r,   i, j, p, t) {
+  while (l < r) {
+    i = l; j = r; p = a[int((l + r) / 2)]
+    while (i <= j) {
+      while (a[i] < p) i++
+      while (a[j] > p) j--
+      if (i <= j) { t = a[i]; a[i] = a[j]; a[j] = t; i++; j-- }
+    }
+    if (j - l < r - i) { qsort(a, l, j); l = i } else { qsort(a, i, r); r = j }
+  }
+}
+# The ranges of the n ids in a, which it sorts. A long list is joined in
+# parts: each append copies the whole string, so one string of tens of
+# thousands of ids took seconds per test file.
+function rstr(a, n,   i, s, lo, out) {
+  if (!n) return "-"
+  qsort(a, 1, n)
+  s = ""; out = ""; lo = a[1]
+  for (i = 1; i <= n; i++) {
+    if (i < n && a[i + 1] == a[i]) { if (lo == a[i]) lo = a[i + 1]; continue }
+    if (i < n && a[i + 1] == a[i] + 1) continue
+    s = s "," (lo == a[i] ? lo : lo "-" a[i])
+    lo = a[i + 1]
+    if (length(s) > 2000) { out = out s; s = "" }
+  }
+  return substr(out s, 2)
+}
+'
+
+# The awk functions that compare the tree of a pass with the current one. The
+# caller loads the current manifest in curtext[<path>] through cur_line, its
+# real lines of the unpinned files in curreal, and calls cur_done once. Only
+# the paths that differ are listed, so a tree costs its difference and not its
+# size: a store of many branches is compared in one plan.
+# shellcheck disable=SC2016  # an awk program: awk expands its $1, never bash
+_DEVBOX_PASS_AWK_DIFF='
+function cur_line(l,   p) { p = path_of(l); if (!(p in curtext)) curl[++ncur] = p; curtext[p] = l }
+function cur_unpin(l,   p) { p = path_of(l); if (p in curtext) { curreal[p] = curtext[p]; curtext[p] = l } }
+function cur_done(   i, p, n, c, d, j, a, m) {
+  for (i = 1; i <= ncur; i++) {
+    p = curl[i]
+    n = split(p, c, "/"); d = ""
+    for (j = 1; j < n; j++) { d = d c[j]; cnt[d]++; d = d "/" }
+    cnt[p]++
+    if (curtext[p] in lof) { a[++m] = lof[curtext[p]] + 0; incur[lof[curtext[p]]] = 1 }
+    else fresh[++nfresh] = p
+  }
+  ncurid = m
+  rload("cur", rstr(a, m))
+  for (i = 1; i < lnext; i++) pre[i] = pre[i - 1] + (i in incur)
+}
+# The paths of cur or old lines whose place in the other tree decides them.
+function diff_dirs(key, p, by,   n, c, i, d, k) {
+  n = split(p, c, "/"); d = ""
+  for (i = 1; i <= n; i++) { k = d c[i]; if (!((key, k) in moved)) { moved[key, k] = 0; mlist[++nmoved] = k } moved[key, k] += by; d = k "/" }
+}
+function list_add(key, p) { if (!((key, p) in inlist)) { inlist[key, p] = 1; ln[key]++; lnm[key, ln[key]] = p; lid[key, ln[key]] = (p in nid) ? nid[p] : 0 } }
+# Fill the list `sel <T>` with each path whose line differs in tree T, and
+# each folder whose entries differ, and `real <T>` with the real lines read.
+function tree_diff(t,   key, n, i, j, k, lo, hi, both, p, m, cn, had, has, x, a, rk) {
+  key = "sel" SUBSEP t
+  if (key in listed) return
+  listed[key] = 1; ln[key] = 0
+  n = (tpins[t] == "-") ? 0 : split(tpins[t], x, ",")
+  for (i = 1; i <= n; i++) pinof[t, path_of(ltext[x[i]])] = ltext[x[i]]
+  n = rload("t", tsel[t]); both = 0; m = 0
+  for (i = 1; i <= n; i++) {
+    lo = rlo["t", i]; hi = rhi["t", i]
+    k = pre[hi] - pre[lo - 1]; both += k
+    if (k == hi - lo + 1) continue
+    for (j = lo; j <= hi; j++) if (!(j in incur) && (j in ltext)) { p = path_of(ltext[j]); a[++m] = p; oldof[key, p] = 1; oldline[key, p] = ltext[j] }
+  }
+  for (k in mlist) delete mlist[k]
+  nmoved = 0
+  if (both != ncurid) {
+    k = 1; cn = rn["cur"]
+    for (i = 1; i <= cn; i++) for (j = rlo["cur", i]; j <= rhi["cur", i]; j++) {
+      while (k <= n && rhi["t", k] < j) k++
+      if (k <= n && rlo["t", k] <= j) { if (rhi["t", k] < rhi["cur", i]) j = rhi["t", k]; else j = rhi["cur", i]; continue }
+      tree_new(t, key, path_of(ltext[j]))
+    }
+  }
+  for (i = 1; i <= nfresh; i++) tree_new(t, key, fresh[i])
+  for (i = 1; i <= m; i++) if (!((key, a[i]) in inlist) && !((t, a[i]) in rawsame)) { list_add(key, a[i]); how[key, a[i]] = "deleted"; diff_dirs(key, a[i], 1) }
+  for (i = 1; i <= nmoved; i++) {
+    k = mlist[i]
+    has = cnt[k] > 0; had = cnt[k] + moved[key, k] > 0
+    if (has != had) parent_add(key, k)
+  }
+  # A folder in the place of a file, or the reverse, is another entry too.
+  for (i = ln[key]; i >= 1; i--) {
+    k = lnm[key, i]
+    if (how[key, k] == "deleted" && cnt[k] > 0) parent_add(key, k)
+    if (how[key, k] == "added" && cnt[k] + moved[key, k] > 0) parent_add(key, k)
+  }
+  rk = "real" SUBSEP t; ln[rk] = 0
+  for (i = 1; i <= ln[key]; i++) { list_add(rk, lnm[key, i]); how[rk, lnm[key, i]] = how[key, lnm[key, i]] }
+  n = (tpins[t] == "-") ? 0 : split(tpins[t], x, ",")
+  for (i = 1; i <= n; i++) { p = path_of(ltext[x[i]]); if (p in curtext) real_diff(t, rk, p) }
+  for (p in curreal) real_diff(t, rk, p)
+}
+function parent_add(key, p) {
+  if (!sub(/[^\/]*$/, "", p) || p == "") p = "./"
+  if (!((key, p) in inlist)) { list_add(key, p); how[key, p] = "entries" }
+}
+# A file whose real line is the same is no difference, whatever digest the
+# client that stored the pass gave it.
+function tree_new(t, key, p) {
+  if ((key, p) in oldof) {
+    if ((((t, p) in pinof) ? pinof[t, p] : oldline[key, p]) == ((p in curreal) ? curreal[p] : curtext[p])) { rawsame[t, p] = 1; return }
+    list_add(key, p); how[key, p] = "changed"
+  } else { list_add(key, p); how[key, p] = "added"; diff_dirs(key, p, -1) }
+}
+function real_diff(t, rk, p,   o, c) {
+  if (((rk, p) in inlist) || ((t, p) in rawsame)) return
+  o = ((t, p) in pinof) ? pinof[t, p] : curtext[p]
+  c = (p in curreal) ? curreal[p] : curtext[p]
+  if (o != c) { list_add(rk, p); how[rk, p] = "changed" }
+}
+# The paths of list key that set sid of step s holds: the smallest one, and
+# their count in nhits. With quick, "?" for the first one met.
+function set_hits(key, s, sid, quick,   b, n, a, i, k, best, m) {
+  m = key SUBSEP s SUBSEP sid
+  if (quick && (m in hitmemo)) return hitmemo[m]
+  nhits = 0; best = ""; b = sbase[s, sid]
+  if (b != "-") {
+    n = split(base_hits(key, s, b), a, ",")
+    if (n > 1) rload("d", sdel[s, sid])
+    for (i = 2; i <= n; i++) {
+      k = a[i]
+      if (rin("d", lid[key, k])) continue
+      if (quick) return hitmemo[m] = "?"
+      nhits++; hitl[nhits] = lnm[key, k]
+      if (best == "" || lnm[key, k] < best) best = lnm[key, k]
+    }
+  }
+  if (sadd[s, sid] != "-") {
+    rload("a", sadd[s, sid])
+    for (k = 1; k <= ln[key]; k++) {
+      if (!lid[key, k] || !rin("a", lid[key, k])) continue
+      if (quick) return hitmemo[m] = "?"
+      nhits++; hitl[nhits] = lnm[key, k]
+      if (best == "" || lnm[key, k] < best) best = lnm[key, k]
+    }
+  }
+  if (quick) hitmemo[m] = best
+  return best
+}
+function base_hits(key, s, b,   m, k, out, rk) {
+  m = key SUBSEP s SUBSEP b
+  if (m in basememo) return basememo[m]
+  rk = "base" SUBSEP s SUBSEP b
+  if (!(rk in rn)) rload(rk, sadd[s, b])
+  out = ""
+  for (k = 1; k <= ln[key]; k++) if (lid[key, k] && rin(rk, lid[key, k])) out = out "," k
+  return basememo[m] = out
+}
+function lock_text(t,   n, a, i, s) {
+  if (t in locktext) return locktext[t]
+  s = ""; n = (tlocks[t] == "-") ? 0 : split(tlocks[t], a, ",")
+  for (i = 1; i <= n; i++) s = s (i > 1 ? "\002" : "") ltext[a[i]]
+  return locktext[t] = s
+}
+'
+
+# What decides a match, by the rules of devbox_map_select: a pass of a test
+# file matches when nothing its set or its step's own set holds differs. A
+# partial one also needs every input of the step the same, and any one needs
+# the lock files the same, or a difference that names no package it read. The
+# caller gives those differences (`v*` lines): with none for a lock state, it
+# is asked for with a `want` line and the pass does not match yet.
+# shellcheck disable=SC2016  # an awk program: awk expands its $1, never bash
+_DEVBOX_PASS_AWK_MATCH='
+function is_test(p, s,   b) {
+  if (wdir[s] != "-" && substr(p, 1, length(wdir[s])) != wdir[s]) return 0
+  b = p; sub(/^.*\//, "", b)
+  if (wrunner[s] == "pytest") return b ~ /^test_.*\.py$/ || b ~ /_test\.py$/
+  return wrunner[s] == "vitest" && b ~ /\.(test|spec)\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/
+}
+# The first configuration file of the runner of step s in list key, by the
+# rule of _devbox_plan_config_changed: a pass under other collection rules
+# proves nothing about this tree.
+function config_hit(key, s,   m, i, p, k, b, best) {
+  m = key SUBSEP s
+  if (m in confmemo) return confmemo[m]
+  best = ""
+  if (wrunner[s] != "-") for (i = 1; i <= ln[key]; i++) {
+    p = lnm[key, i]; k = p; sub(/[^\/]*$/, "", k)
+    if (k != "" && substr(wdir[s], 1, length(k)) != k) continue
+    b = substr(p, length(k) + 1)
+    if (wrunner[s] == "pytest" ? (b == "pytest.ini" || b == ".pytest.ini" || b == "pyproject.toml" || b == "tox.ini" || b == "setup.cfg") \
+      : (b ~ /^(vitest|vite)\.config\.(ts|mts|cts|js|mjs|cjs)$/ || b ~ /^vitest\.workspace\.(ts|mts|cts|js|mjs|cjs|json)$/)) best = low(best, p)
+  }
+  return confmemo[m] = best
+}
+# The smallest path of list key that a pattern of the step, or of the shared
+# inputs, holds, with their count in nhits.
+function pat_hits(key, s, shared,   k, p, i, n, best) {
+  best = ""; nhits = 0; n = shared ? nshared : npat[s]
+  if (!n) return ""
+  for (k = 1; k <= ln[key]; k++) {
+    p = lnm[key, k]
+    if (p ~ /\/$/) continue
+    for (i = 1; i <= n; i++) if (p ~ (shared ? sharedre[i] : patre[s, i])) { nhits++; hitl[nhits] = p; if (best == "" || p < best) best = p; break }
+  }
+  return best
+}
+function low(a, b) { return a == "" ? b : (b == "" || a < b) ? a : b }
+function test_hits(key, s,   k, best) {
+  best = ""
+  if (wrunner[s] == "-") return ""
+  for (k = 1; k <= ln[key]; k++) if (how[key, lnm[key, k]] != "changed" && is_test(lnm[key, k], s)) best = low(best, lnm[key, k])
+  return best
+}
+# The first input of step s that differs in list key, for a partial test file.
+function input_change(key, s,   m, i, e, best, any) {
+  m = key SUBSEP s
+  if (m in inputmemo) return inputmemo[m]
+  best = pat_hits(key, s, 1)
+  if (npat[s]) best = low(best, pat_hits(key, s, 0))
+  else {
+    any = 0
+    for (i = 1; i <= npid[s]; i++) { e = pids[s, i]; if (pkind[s, e] == "learned" && (s, e) in liveid) { any = 1; best = low(best, set_hits(key, s, psid[s, e], 0)) } }
+    if (!any) for (i = 1; i <= ln[key]; i++) best = low(best, lnm[key, i])
+    best = low(best, test_hits(key, s))
+  }
+  return inputmemo[m] = best
+}
+function lock_of(v, p,   k, r) {
+  k = setup_pkg(p)
+  if (k != "") return !((v, k) in vpkg) ? "" : k == "py:?" ? vlock[v, "python"] : pkg_shown(k)
+  r = (("/" p) ~ /\/node_modules\//) ? "node" : "python"
+  return ((v, r) in vlock) ? vlock[v, r] : ""
+}
+# The list of the setup folders a lock state v changes.
+function lock_list(v,   key, i) {
+  key = "lock" SUBSEP v
+  if (key in listed) return key
+  listed[key] = 1; ln[key] = 0
+  for (i = 1; i <= nroot; i++) if (lock_of(v, sroot[i]) != "") list_add(key, sroot[i])
+  return key
+}
+# The list `sel <T>` for step s, with each file the step names in its inputs
+# whose real line differs.
+function sel_of(t, s,   key, all, rk, i, p) {
+  all = "sel" SUBSEP t
+  if (!nwhole[s]) return all
+  key = "whole" SUBSEP t SUBSEP s
+  if (key in listed) return key
+  listed[key] = 1; ln[key] = 0; rk = "real" SUBSEP t
+  for (i = 1; i <= ln[rk]; i++) {
+    p = lnm[rk, i]
+    if (((all, p) in inlist) || ((s, p) in whole)) { list_add(key, p); how[key, p] = how[rk, p] }
+  }
+  return key
+}
+# "" when file pass e of step s matches the current tree, else why not:
+# `gone`, or `<reason> <path>`, or "?" with quick.
+function file_why(s, e, quick,   t, key, h, v, lk) {
+  t = etree[s, e]
+  if (!(t in tsel)) return "gone"
+  tree_diff(t)
+  key = sel_of(t, s)
+  if ((key, etest[s, e]) in inlist) return "changed " etest[s, e]
+  if ((h = config_hit(key, s)) != "") return "runner-config " h
+  h = set_hits(key, s, esid[s, e], quick)
+  if (eown[s, e] != "-" && !(quick && h != "")) h = low(h, set_hits(key, s, eown[s, e], quick))
+  if (h != "") return quick ? h : "read " h
+  if (epart[s, e] == "partial" && (h = input_change(key, s)) != "") return "partial " h
+  v = lock_text(t)
+  if (v == curlock) return ""
+  if (!(v in vknown)) { if (!((s, v) in asked)) { asked[s, v] = 1; print "want\t" s "\t" v } return "lock -" }
+  if (vknown[v] == "same") return ""
+  if (vknown[v] == "bad" || (s, v) in vmain) return "lock -"
+  if (epart[s, e] == "partial") return "partial " lock_any(v)
+  lk = lock_list(v)
+  h = set_hits(lk, s, esid[s, e], quick)
+  if (eown[s, e] != "-" && !(quick && h != "")) h = low(h, set_hits(lk, s, eown[s, e], quick))
+  if (h == "" && (sword[s, esid[s, e]] == "w" || (eown[s, e] != "-" && sword[s, eown[s, e]] == "w"))) return "lock " lock_any(v)
+  if (h != "") return quick ? h : "lock " lock_of(v, h)
+  h = lock_of(v, wrunner[s] == "vitest" ? "node_modules/vitest/" : names_dists(s, eown[s, e]) ? ".venv/site-packages/pytest/" : ".venv/")
+  return h == "" ? "" : "lock " h
+}
+# True when a set of step s names a Python distribution, as the reads of a
+# pytest process do unless an older tracer took them.
+function names_dists(s, sid,   m, i, x) {
+  if (sid == "-") return 0
+  m = s SUBSEP sid
+  if (m in distmemo) return distmemo[m]
+  for (i = 1; i <= nroot; i++) if (setup_pkg(sroot[i]) ~ /^py:/ && set_has(s, sid, nid[sroot[i]])) return distmemo[m] = 1
+  return distmemo[m] = 0
+}
+function set_has(s, sid, id,   i, k, n, part) {
+  n = split("add" SUBSEP sadd[s, sid] SUBSEP "del" SUBSEP sdel[s, sid] SUBSEP "add" SUBSEP (sbase[s, sid] == "-" ? "-" : sadd[s, sbase[s, sid]]), part, SUBSEP)
+  for (i = 2; i <= n; i += 2) {
+    k = "has" SUBSEP part[i]
+    if (!(k in rn)) rload(k, part[i])
+    if (rin(k, id)) return part[i - 1] == "add"
+  }
+  return 0
+}
+function lock_any(v) { return ((v, "node") in vlock) ? vlock[v, "node"] : vlock[v, "python"] }
+# "" when step pass e matches, else `<cause> <path>`; the count of differing
+# inputs in nwhy, and the paths in whyl. The cause of a different base is the
+# part of it that differs, since a step runs again for that part alone.
+function step_why(s, e,   t, key, h, i, k) {
+  t = etree[s, e]; nwhy = 0
+  if (!(t in tsel)) return "gone"
+  tree_diff(t)
+  key = ((s in wdigest) ? "sel" : "real") SUBSEP t; h = ""
+  if (pkind[s, e] == "all") { for (i = 1; i <= ln[key]; i++) if (lnm[key, i] !~ /\/$/) { whyl[++nwhy] = lnm[key, i]; h = low(h, lnm[key, i]) } }
+  else {
+    h = (pkind[s, e] == "patterns") ? pat_hits(key, s, 0) : set_hits(key, s, psid[s, e], 0)
+    for (i = 1; i <= nhits; i++) whyl[++nwhy] = hitl[i]
+    if (pkind[s, e] == "learned" && (i = test_hits(key, s)) != "") { if (!nwhy) whyl[++nwhy] = i; h = low(h, i) }
+    i = pat_hits(key, s, 1)
+    if (i != "") { for (k = 1; k <= nhits; k++) whyl[++nwhy] = hitl[k]; if (pbase[s, e] == wbase[s]) return "shared-inputs " i; h = low(h, i) }
+  }
+  if ((i = config_hit(sel_of(t, s), s)) != "") { if (!nwhy) whyl[++nwhy] = i; h = low(h, i) }
+  if (h == "") h = "-"
+  if (pbase[s, e] != wbase[s]) {
+    if (tcfg[t] != cfg) return "config " h
+    if (psrc[s, e] != wsrc[s]) return "step-line " h
+    if (tclient[t] != client) return "client-version " h
+    if (tfwd[t] != fwd) return "forward " h
+    return "step-line " h
+  }
+  if (h != "-") return (pkind[s, e] == "all" || patall[s] ? "inputs-all " : "inputs ") h
+  if (psetup[s, e] == 1 && lock_text(t) != curlock) return "setup " lock_path(t)
+  return ""
+}
+# The first setup input whose line differs in tree t.
+function lock_path(t,   n, a, i, b, m, x, old, best) {
+  best = ""
+  n = split(lock_text(t), a, "\002"); m = split(curlock, b, "\002")
+  for (i = 1; i <= n; i++) old[a[i]] = 1
+  for (i = 1; i <= m; i++) { x[b[i]] = 1; if (!(b[i] in old)) best = low(best, path_of(b[i])) }
+  for (i = 1; i <= n; i++) if (!(a[i] in x)) best = low(best, path_of(a[i]))
+  return best == "" ? "-" : best
+}
+# What the caller gives: the current state, the live names and the steps.
+function opt_line(   k) {
+  if ($1 == "now") { cfg = $2; fwd = $3; client = $4; self = $5; mode = $6; return }
+  if ($1 == "live") { live[$2] = 1; return }
+  if ($1 == "shared") { sharedre[++nshared] = glob_re($2); return }
+  if ($1 == "step") { wlist[++nw] = $2; wmap[$2] = $3; wbase[$2] = $4; wsrc[$2] = $5; wrunner[$2] = $6; wdir[$2] = $7; return }
+  if ($1 == "pat") { patre[$2, ++npat[$2]] = glob_re($3); if ($3 == "*") patall[$2] = 1; return }
+  if ($1 == "whole") { whole[$2, $3] = 1; nwhole[$2]++; return }
+  if ($1 == "digest") { wdigest[$2] = 1; return }
+  if ($1 == "ask") { askstep = $2; asktest = $3; return }
+  if ($1 == "vknown") { vknown[$2] = $3; return }
+  if ($1 == "vlock") { if (!(($2, $3) in vlock)) vlock[$2, $3] = $4; return }
+  if ($1 == "vpkg") { vpkg[$2, $3] = 1; return }
+  if ($1 == "vmain") { vmain[$2, $3] = 1; return }
+  if ($1 == "lock") { curlock = curlock (haslock++ ? "\002" : "") substr($0, 6); return }
+}
+# Mark the lines the live branches name, this branch first, then the branches
+# in the order of their files, and keep which branch names each.
+function load_refs(   i, b, j, s, n, a, k, lo, hi, x) {
+  for (i = 0; i <= nbr; i++) {
+    b = i ? blist[i] : self
+    if ((i && b == self) || !(b in live) || !(b in bfile)) continue
+    for (j = 1; j <= nbs[b]; j++) {
+      s = bstep[b, j]
+      if (!ref_ok(b, s)) continue
+      if (bpid[b, s] != "-") mark(b, s, bpid[b, s])
+      n = rload("r", beids[b, s])
+      for (k = 1; k <= n; k++) for (x = rlo["r", k]; x <= rhi["r", k]; x++) mark(b, s, x)
+    }
+  }
+}
+function mark(b, s, x) {
+  if ((s, x) in liveid) return
+  if (!((s, x) in etree)) return
+  liveid[s, x] = b
+  if ((s, x) in etest) cand[s, etest[s, x]] = cand[s, etest[s, x]] "," x
+}
+'
+
+# The glob and path functions the programs above call.
+_devbox_pass_awk() { printf '%s' "$_DEVBOX_MAP_AWK_PATH$_DEVBOX_MAP_AWK_READ$_DEVBOX_PLAN_AWK_GLOB$_DEVBOX_PASS_AWK_READ$_DEVBOX_PASS_AWK_DIFF$_DEVBOX_PASS_AWK_MATCH"; }
+
+# Rename each file that a `bad` line on stdin names to <name>.bad, with one
+# line on stderr, and pass every other line on. The next gate writes a new one.
+_devbox_pass_sift() {
+  local line file why
+  while IFS= read -r line; do
+    if [[ "$line" != bad$'\t'* ]]; then printf '%s\n' "$line"; continue; fi
+    IFS=$'\t' read -r _ file why <<<"$line"
+    [ -e "$file" ] || continue
+    if mv -f -- "$file" "$file.bad"; then
+      echo "devbox verify: could not read the stored passes in $file ($why), so it is now $file.bad and this plan goes without them" >&2
+    else
+      echo "devbox verify: could not read the stored passes in $file ($why), and could not rename it" >&2
+    fi
+  done
+}
+
+# devbox_pass_match <options file> <manifest> <unpinned text>
+# Compare the stored passes with the tree of <manifest>. <options file> holds
+# the lines opt_line reads. Prints `bad` files on stderr and one line per
+# answer: `gen`, `carry` or `near` for a step, `hit`, `miss` and `own` for a
+# test file, `full` for a full run of a branch, and `want` for a lock state
+# whose differences the caller must give first. With an `ask <step> [<test>]`
+# line it prints one `pass` line and its `diff` lines instead, for devbox why.
+devbox_pass_match() {
+  local dir f err rc=0 tries="${4:-3}"
+  local -a args=()
+  dir="$(devbox_pass_dir)" || return 1
+  [ -d "$dir/branches" ] || return 0
+  # The branches first and the names last, the reverse of a write.
+  for f in "$dir"/branches/*; do [[ "$f" == *.bad || ! -f "$f" ]] || args+=("$f"); done
+  [ "${#args[@]}" -gt 0 ] || return 0
+  args=(phase=opt "$1" phase=branch "${args[@]}" phase=step)
+  while IFS= read -r f; do
+    [ ! -r "$dir/steps/$f" ] || args+=("$dir/steps/$f")
+  done < <(awk -F'\t' '$1 == "step" { print $2 }' "$1")
+  { [ -r "$dir/trees" ] && [ -r "$dir/names" ]; } || return 0
+  # Every answer is printed at the end, so a run that failed printed none.
+  { err="$({
+    set -o pipefail
+    LC_ALL=C awk -F'\t' "$(_devbox_pass_awk)"'
+      phase == "opt" { opt_line(); next }
+      phase == "man" { cur_line($0); next }
+      phase == "unpin" { if ($0 != "") cur_unpin($0); next }
+      { pass_line() }
+      # hit <step> <test> <id> <branch>, or miss <step> <test> <reason> <path>
+      # for the pass of this branch, else of the first other one.
+      function each_file(s,   k, i, n, a, t, e, w, hit, m, x) {
+        for (i = 1; i <= neid[s]; i++) {
+          e = eids[s, i]; t = etest[s, e]
+          if (!((s, e) in liveid) || ((s, t) in told)) continue
+          told[s, t] = 1
+          if (!(t in curtext)) continue
+          n = split(cand[s, t], a, ","); hit = ""; first = ""
+          for (k = 2; k <= n; k++) {
+            if (ebase[s, a[k]] != wmap[s]) continue
+            if (first == "") first = a[k]
+            w = file_why(s, a[k], 1)
+            if (w == "") { hit = a[k]; break }
+          }
+          if (hit != "") { print "hit\t" s "\t" t "\t" hit "\t" liveid[s, hit]; continue }
+          if (first == "") continue
+          w = file_why(s, first, 0); x = index(w, " ")
+          print "miss\t" s "\t" t "\t" (x ? substr(w, 1, x - 1) : "no-trace") "\t" (x ? substr(w, x + 1) : "-")
+        }
+      }
+      # carry <step> <id> <run> <branch> <file ids>, or near <step> <run>
+      # <branch> <cause> <path> for the pass with the fewest differences.
+      function each_step(s,   i, j, e, w, best, bn, n, seen, x) {
+        for (i = 1; i <= npid[s]; i++) {
+          e = pids[s, i]
+          if (!((s, e) in liveid) || pbase[s, e] != wbase[s]) continue
+          if (step_why(s, e) == "") { print "carry\t" s "\t" e "\t" eby[s, e] "\t" liveid[s, e] "\t" pfiles[s, e]; return 1 }
+        }
+        # The newest passes alone: the nearest one names a first difference,
+        # and devbox why compares every pass.
+        best = ""; n = 0
+        for (i = npid[s]; i >= 1; i--) {
+          e = pids[s, i]
+          if (!((s, e) in liveid) || (n >= 8 && liveid[s, e] != self)) continue
+          n++
+          w = step_why(s, e)
+          if (w == "gone") continue
+          if (best == "" || nwhy < bn) { best = w; bn = nwhy; x = e }
+        }
+        if (best != "") { i = index(best, " "); print "near\t" s "\t" eby[s, x] "\t" liveid[s, x] "\t" substr(best, 1, i - 1) "\t" substr(best, i + 1) }
+        return 0
+      }
+      # own <step> <test> for each test file this branch knows, and full <step>
+      # <tree> <branch> for the last full run of each branch.
+      function roster(s,   i, b, n, a, k, x) {
+        for (i = 0; i <= nbr; i++) {
+          b = i ? blist[i] : self
+          if ((i && b == self) || !(b in live) || !(b in bfile) || !ref_ok(b, s) || bbase[b, s] != wmap[s]) continue
+          if (bfull[b, s] != "-" && (bfull[b, s] in tsel)) print "full\t" s "\t" bfull[b, s] "\t" b
+          if (b != self) continue
+          n = rload("r", beids[b, s])
+          for (k = 1; k <= n; k++) for (x = rlo["r", k]; x <= rhi["r", k]; x++) if (((s, x) in etest) && (etest[s, x] in curtext)) print "own\t" s "\t" etest[s, x]
+          n = split(bmiss[b, s], a, SUBSEP)
+          for (k = 2; k <= n; k++) if (a[k] in curtext) print "own\t" s "\t" a[k]
+        }
+      }
+      # pass <step> <test or -> <run> <branch> <target> <at> <count> <reason>,
+      # then diff <how> <path> for each path that differs.
+      function ask(s, test,   i, k, e, w, best, bn, x, n, nd, d, cd, seen, t) {
+        best = ""
+        if (test == "") {
+          for (i = 1; i <= npid[s]; i++) {
+            e = pids[s, i]
+            if (!((s, e) in liveid)) continue
+            w = step_why(s, e); if (w == "gone") continue
+            n = nwhy + (w ~ /^(step-line|config|client-version|forward|setup) /)
+            if (x == "" || n < bn) { best = w; bn = n; x = e; nd = nwhy; for (k = 1; k <= nwhy; k++) d[k] = whyl[k]; if (!nd && w != "" && w !~ / -$/) d[nd = 1] = substr(w, index(w, " ") + 1) }
+          }
+        } else {
+          for (i = 1; i <= neid[s]; i++) {
+            e = eids[s, i]
+            if (!((s, e) in liveid) || etest[s, e] != test) continue
+            w = file_why(s, e, 0); if (w == "gone") continue
+            n = 0; t = etree[s, e]; split("", seen)
+            if (w ~ /^changed /) { seen[test] = 1; cd[++n] = test }
+            set_hits(sel_of(t, s), s, esid[s, e], 0)
+            for (k = 1; k <= nhits; k++) if (!(hitl[k] in seen)) { seen[hitl[k]] = 1; cd[++n] = hitl[k] }
+            if (eown[s, e] != "-") { set_hits(sel_of(t, s), s, eown[s, e], 0); for (k = 1; k <= nhits; k++) if (!(hitl[k] in seen)) { seen[hitl[k]] = 1; cd[++n] = hitl[k] } }
+            if (w != "" && !n) { cd[++n] = substr(w, index(w, " ") + 1) }
+            if (ebase[s, e] != wmap[s]) { if (w == "") w = "step-line -"; n++; cd[n] = "" }
+            if (x == "" || n < bn) { best = w; bn = n; x = e; nd = 0; for (k = 1; k <= n; k++) if (cd[k] != "") d[++nd] = cd[k] }
+          }
+        }
+        if (x == "") return
+        t = etree[s, x]
+        print "pass\t" s "\t" (test == "" ? "-" : test) "\t" eby[s, x] "\t" liveid[s, x] "\t" etarget[s, x] "\t" tat[t] "\t" nd "\t" (best == "" ? "-" : best)
+        for (k = 1; k <= nd; k++) { w = how["real" SUBSEP t, d[k]]; print "diff\t" (w == "" ? "changed" : w) "\t" d[k] }
+      }
+      END {
+        pass_check()
+        if (opened_bad()) exit
+        load_refs(); cur_done()
+        if (askstep != "") { if (step_ok(askstep) && !names_gone(askstep)) ask(askstep, asktest); exit }
+        for (i = 1; i <= nw; i++) {
+          s = wlist[i]
+          if (!step_ok(s) || names_gone(s)) continue
+          if (mode != "files") print "gen\t" s "\t" sgen[s]
+          if (mode != "files") found = each_step(s)
+          if (wrunner[s] == "-") continue
+          if (mode != "files") roster(s)
+          if (mode == "files" || !found) each_file(s)
+        }
+      }
+      # With no trees or no names, nothing can be compared.
+      function opened_bad(   f) { for (f in isbad) if (f ~ /\/(trees|names)$/) return 1; return 0 }
+      ' "${args[@]}" phase=trees "$dir/trees" phase=names "$dir/names" \
+      phase=man "$2" phase=unpin <(printf '%s\n' "$3") | _devbox_pass_sift
+  } 2>&1 >&3)"; } 3>&1 || rc=$?
+  if [ "$rc" != 0 ] && [ "$tries" -gt 0 ]; then
+    # Another gate removed a file of a branch or a step that is gone.
+    for f in "${args[@]}"; do
+      [[ "$f" != /* ]] || [ -e "$f" ] || { devbox_pass_match "$1" "$2" "$3" $((tries - 1)); return; }
+    done
+  fi
+  [ -z "$err" ] || printf '%s\n' "$err" >&2
+  return "$rc"
+}
+
+# devbox_pass_tree <tree> <file>
+# Print the manifest of the stored tree <tree>, and write the digest lines of
+# its files (devbox_map_unpinned) to <file>. Returns 1 when the store has none.
+devbox_pass_tree() {
+  local dir
+  dir="$(devbox_pass_dir)" || return 1
+  [ -r "$dir/trees" ] || return 1
+  : >"$2" || return 1
+  PASS_RUN="$1" PASS_DIGESTS="$2" LC_ALL=C awk -F'\t' "$_DEVBOX_MAP_AWK_PATH$_DEVBOX_MAP_AWK_READ$_DEVBOX_PASS_AWK_READ"'
+    $1 == "line" { ltext[$2] = substr($0, length($2) + 7); next }
+    $1 == "tree" && $2 == ENVIRON["PASS_RUN"] { sel = $10; pins = $11; found = 1 }
+    END {
+      if (!found) exit 1
+      n = (pins == "-") ? 0 : split(pins, x, ",")
+      for (i = 1; i <= n; i++) real[path_of(ltext[x[i]])] = ltext[x[i]]
+      n = rload("t", sel)
+      for (i = 1; i <= n; i++) for (j = rlo["t", i]; j <= rhi["t", i]; j++) if (j in ltext) {
+        p = path_of(ltext[j])
+        if (p in real) { print ltext[j] > ENVIRON["PASS_DIGESTS"]; print real[p] } else print ltext[j]
+      }
+    }' "$dir/trees"
+}
+
+# devbox_pass_roster <step> <branch>
+# Print the test files of <step> that <branch> knows, those with no pass too.
+devbox_pass_roster() {
+  local dir id
+  dir="$(devbox_pass_dir)" && id="$(devbox_pass_hash "$2")" || return 1
+  { [ -r "$dir/branches/$id" ] && [ -r "$dir/steps/$1" ]; } || return 1
+  PASS_STEP="$1" LC_ALL=C awk -F'\t' "$_DEVBOX_MAP_AWK_READ$_DEVBOX_PASS_AWK_READ"'
+    phase == "branch" && $1 == "step" && $2 == ENVIRON["PASS_STEP"] { rload("r", $7) }
+    phase == "branch" && $1 == "miss" && $2 == ENVIRON["PASS_STEP"] { print $3 }
+    phase == "step" && $1 == "file" && rin("r", $2) { print $3 }' \
+    phase=branch "$dir/branches/$id" phase=step "$dir/steps/$1"
+}
+
+# Take passes.lock, a folder with the holder's pid and its start time, and
+# take over the lock of a process that is gone. mkdir and not flock, because
+# macOS ships no flock. Returns 1 with a line past DEVBOX_PASS_LOCK_WAIT.
+_devbox_pass_lock() {
+  local lock="$1" left=$((DEVBOX_PASS_LOCK_WAIT * 5)) owner
+  while ! mkdir -- "$lock" 2>/dev/null; do
+    owner=""
+    [ ! -r "$lock/pid" ] || read -r owner <"$lock/pid" || owner=""
+    if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+      # The rename has one winner, so two waiters never both remove a lock,
+      # the second one that the first has taken again.
+      if mv -- "$lock" "$lock.gone.$$" 2>/dev/null; then rm -rf -- "$lock.gone.$$"; fi
+      continue
+    fi
+    if [ "$left" -le 0 ]; then
+      echo "devbox verify: another gate has held $lock for ${DEVBOX_PASS_LOCK_WAIT}s (pid ${owner:-unknown}), so this gate stores no passes" >&2
+      return 1
+    fi
+    left=$((left - 1))
+    sleep 0.2
+  done
+  printf '%s\n' "$$" >"$lock/pid" || { rm -rf -- "$lock"; return 1; }
+}
+
+# devbox_pass_write <work dir> <manifest> <unpinned text>
+# Store the results of one gate. <work dir> holds `do`, the lines of the
+# program below, and one map per step that ran. Returns 1 with a line when the
+# store could not be written: the gate's result stands.
+devbox_pass_write() {
+  local work="$1" dir lock rc=0
+  dir="$(devbox_pass_dir)" || return 1
+  mkdir -p -- "$dir/steps" "$dir/branches" || { echo "devbox verify: could not create $dir, so this gate stores no passes" >&2; return 1; }
+  lock="${dir%/*}/passes.lock"
+  _devbox_pass_lock "$lock" || return 1
+  _devbox_pass_write_locked "$work" "$dir" "$2" "$3" || {
+    rc=1
+    echo "devbox verify: could not write the pass store in $dir, so a later gate may run a test this one passed" >&2
+  }
+  rm -rf -- "$lock"
+  return "$rc"
+}
+
+_devbox_pass_write_locked() {
+  local work="$1" dir="$2" man="$3" unpin="$4" f name id gone="" self
+  local -a refs=() args=() steps=()
+  local -A alive=()
+  self="$(awk -F'\t' '$1 == "now" { print $5; exit }' "$work/do")" || return 1
+  id="$(devbox_pass_hash "$self")" || return 1
+  while IFS=$'\t' read -r _ name; do alive[$name]=1; done < <(_devbox_pass_live "$self")
+  for f in "$dir"/branches/*; do
+    [[ "$f" == *.bad || ! -f "$f" ]] && continue
+    IFS=$'\t' read -r _ _ _ name <"$f" || name=""
+    # A file with no name in its header is a bad one, which the reader names.
+    if [ -n "$name" ] && [ -z "${alive[$name]+x}" ]; then
+      rm -f -- "$f" || return 1
+      gone=1
+      continue
+    fi
+    refs+=("$f")
+  done
+  # Every step file is read when a branch is gone, because its passes go too.
+  if [ -n "$gone" ]; then
+    for f in "$dir"/steps/*; do [[ "$f" == *.bad || ! -f "$f" ]] || steps+=("$f"); done
+  else
+    while IFS= read -r name; do
+      [ ! -f "$dir/steps/$name" ] || steps+=("$dir/steps/$name")
+    done < <(awk -F'\t' '$1 == "do" { print $2 }' "$work/do")
+  fi
+  args=(phase=do "$work/do")
+  [ "${#refs[@]}" -eq 0 ] || args+=(phase=branch "${refs[@]}")
+  [ "${#steps[@]}" -eq 0 ] || args+=(phase=step "${steps[@]}")
+  [ ! -f "$dir/trees" ] || args+=(phase=trees "$dir/trees")
+  [ ! -f "$dir/names" ] || args+=(phase=names "$dir/names")
+  for f in "$work"/*.map; do [ ! -f "$f" ] || { name="${f##*/}"; args+=(phase=map "mstep=${name%.map}" "$f"); }; done
+  mkdir -p -- "$work/new/steps" || return 1
+  (set -o pipefail; PASS_OUT="$work/new" LC_ALL=C awk -F'\t' "$(_devbox_pass_awk)$_DEVBOX_PASS_AWK_WRITE" "${args[@]}" \
+    phase=man "$man" phase=unpin <(printf '%s\n' "$unpin") | _devbox_pass_sift) || return 1
+  _devbox_pass_install "$work/new/names" "$dir/names" || return 1
+  _devbox_pass_install "$work/new/trees" "$dir/trees" || return 1
+  for f in "$work"/new/steps/*; do
+    [ ! -f "$f" ] || _devbox_pass_install "$f" "$dir/steps/${f##*/}" || return 1
+  done
+  _devbox_pass_install "$work/new/branch" "$dir/branches/$id" || return 1
+  # Step files that hold no pass now, then the trees no pass names any more.
+  while IFS= read -r name; do rm -f -- "$dir/steps/$name" || return 1; done < <(cat "$work/new/empty" 2>/dev/null)
+  [ ! -e "$work/new/dropped" ] || _devbox_pass_gc "$work" "$dir"
+}
+
+# Move $1 to $2 by a rename inside the store's own file system.
+_devbox_pass_install() {
+  [ -f "$1" ] || return 0
+  ! cmp -s -- "$1" "$2" || return 0
+  { cp -- "$1" "$2.$$.tmp" && mv -f -- "$2.$$.tmp" "$2"; } || { rm -f -- "$2.$$.tmp"; return 1; }
+}
+
+# Write `trees` again without the trees that no pass and no branch names, and
+# without the lines no tree holds. When most ids are gone, the lines are
+# numbered again in path order: the ranges of a tree break at each line that
+# changed, so without it a tree's line would grow with the age of the store.
+# `names` keeps its ids, which the step files hold, and is left as it is until
+# half of it is unused.
+_devbox_pass_gc() {
+  local work="$1" dir="$2" f
+  local -a steps=() refs=()
+  for f in "$dir"/steps/*; do [[ "$f" == *.bad || ! -f "$f" ]] || steps+=("$f"); done
+  for f in "$dir"/branches/*; do [[ "$f" == *.bad || ! -f "$f" ]] || refs+=("$f"); done
+  [ -f "$dir/trees" ] && [ "${#refs[@]}" -gt 0 ] || return 0
+  LC_ALL=C awk -F'\t' "$_DEVBOX_MAP_AWK_PATH$_DEVBOX_MAP_AWK_READ$_DEVBOX_PASS_AWK_READ"'
+    phase == "use" {
+      if ($1 == "file") used[$8] = 1
+      else if ($1 == "step" && NF == 12) { used[$8] = 1; used[$11] = 1 }
+      else if ($1 == "step" && NF == 7) used[$6] = 1
+      next
+    }
+    $1 == "line" { ltext[$2] = substr($0, length($2) + 7); order[++nl] = $2; next }
+    $1 == "tree" && ($2 in used) { keep[++nk] = $0; next }
+    END {
+      top = 0
+      for (i = 1; i <= nk; i++) {
+        split(keep[i], c, "\t")
+        for (k = 10; k <= 12; k++) { n = rload("t", c[k]); for (j = 1; j <= n; j++) { on[rlo["t", j]]++; on[rhi["t", j] + 1]-- } }
+      }
+      nlive = 0; d = 0
+      for (i = 1; i <= nl; i++) { while (top < order[i]) { top++; d += on[top] } if (d > 0) alive[++nlive] = order[i] }
+      again = (top > 4 * nlive)
+      if (again) {
+        for (i = 1; i <= nlive; i++) { p = path_of(ltext[alive[i]]); key[i] = p "\001" sprintf("%09d", alive[i]) }
+        qsort(key, 1, nlive)
+        for (i = 1; i <= nlive; i++) { k = substr(key[i], length(key[i]) - 8) + 0; newid[k] = i; alive[i] = k }
+      }
+      print "passes\t1\ttrees\t" (again ? nlive + 1 : top + 1)
+      for (i = 1; i <= nlive; i++) print "line\t" (again ? i : alive[i]) "\t" ltext[alive[i]]
+      for (i = 1; i <= nk; i++) {
+        if (!again) { print keep[i]; continue }
+        split(keep[i], c, "\t"); s = c[1]
+        for (k = 2; k <= 9; k++) s = s "\t" c[k]
+        for (k = 10; k <= 12; k++) {
+          n = rload("t", c[k]); m = 0; o = ""
+          for (j = 1; j <= n; j++) for (x = rlo["t", j]; x <= rhi["t", j]; x++) if (x in newid) { a[++m] = newid[x]; o = o "," newid[x] }
+          s = s "\t" (k == 10 ? rstr(a, m) : (m ? substr(o, 2) : "-"))
+        }
+        print s
+      }
+      print "end"
+    }' phase=use ${steps[@]+"${steps[@]}"} "${refs[@]}" phase=trees "$dir/trees" >"$work/new/trees.gc" || return 1
+  _devbox_pass_install "$work/new/trees.gc" "$dir/trees" || return 1
+  { [ -f "$dir/names" ] && [ "${#steps[@]}" -gt 0 ]; } || return 0
+  LC_ALL=C awk -F'\t' "$_DEVBOX_MAP_AWK_READ$_DEVBOX_PASS_AWK_READ"'
+    phase == "use" {
+      if ($1 == "set") for (k = 4; k <= 5; k++) { n = rload("t", $k); for (j = 1; j <= n; j++) { on[rlo["t", j]]++; on[rhi["t", j] + 1]-- } }
+      next
+    }
+    FNR == 1 { head = $0; next }
+    $1 == "end" { next }
+    { while (top < $1) { top++; d += on[top] } total++; if (d > 0) keep[++n2] = $0 }
+    END {
+      if (total <= 2 * n2) exit 1
+      print head
+      for (i = 1; i <= n2; i++) print keep[i]
+      print "end"
+    }' phase=use "${steps[@]}" phase=names "$dir/names" >"$work/new/names.gc" || return 0
+  _devbox_pass_install "$work/new/names.gc" "$dir/names"
+}
+
+# The program that merges one gate, from the `do` file of devbox_plan_store and
+# the map of each step that ran, as it is after the gate: a file whose last
+# pass there is this run passed in it. Any other pass in the map that the plan
+# did not select for is one the plan proved for this tree, unless another gate
+# wrote the map since: then the reads are of another pass, and the file keeps
+# what the branch had.
+#
+# A failed file drops the pass its content matched: that content now has both
+# results, so no branch may carry it.
+# shellcheck disable=SC2016  # an awk program: awk expands its $1, never bash
+_DEVBOX_PASS_AWK_WRITE='
+phase == "do" {
+  # A run id ends in a process id, which comes again. The store outlives the
+  # records, so the time of the gate makes the name of its tree its own.
+  if ($1 == "run") { run = $2; runat = $3; runtarget = $4; runcommit = $5; tid = run "@" runat; next }
+  # do <step> <outcome> <map base> <base> <trace base> <kind> <setup> <1 for a
+  # full run that passed, or -> <matched step pass or -> <by run> <by target>.
+  # The outcome `skip` is a step whose own result proves nothing here: a shard,
+  # or an input that changed under it.
+  if ($1 == "do") {
+    s = $2; dlist[++nd] = s; dout[s] = $3; dmap[s] = $4; dbase[s] = $5; dsrc[s] = $6; dkind[s] = $7; dsetup[s] = $8
+    dfull[s] = $9; dpid[s] = $10; dby[s] = $11; dtarget[s] = $12; next
+  }
+  if ($1 == "in") {
+    dpart[$2] = dpart[$2] SUBSEP $3
+    if (length(dpart[$2]) > 8000) { din[$2] = din[$2] dpart[$2]; dpart[$2] = "" }
+    next
+  }
+  # know: a test file of the step. hit: a pass the plan matched to this tree.
+  # clean: the pass its map named when the plan read it. ran: a file with no
+  # pass that this run answers for, or `*` for each file of the step.
+  if ($1 == "know") { know[$2, ++nknow[$2]] = $3; next }
+  if ($1 == "hit") { hit[$2, $3] = $4; next }
+  if ($1 == "clean") { clean[$2, $3] = $4; next }
+  if ($1 == "ran") { ran[$2, $3] = 1; next }
+  if ($1 == "fail") { failed[$2, $3] = 1; next }
+  if ($1 == "gen") { dgen[$2] = $3; next }
+  if ($1 == "by") { bytarget[$2] = $3; next }
+  opt_line(); next
+}
+phase == "map" {
+  if (FNR == 1) { split("", mp); hasmap[mstep] = 1 }
+  if ($1 == "path" || $1 == "dir") mp[$2] = $3
+  if ($1 == "file") { mfile[mstep, ++nmf[mstep]] = $2; mrun[mstep, $2] = $3; mpart[mstep, $2] = $4; mids[mstep, $2] = map_paths($5) }
+  if ($1 == "step") mown[mstep] = map_paths($4)
+  next
+}
+phase == "man" { cur_line($0); next }
+phase == "unpin" { if ($0 != "") cur_unpin($0); next }
+{ pass_line() }
+# The paths of a map id list as name ids, the inputs and the setup folders.
+function map_paths(ids,   n, a, i, p, out, w, f, s) {
+  out = ""; s = ""; w = 0; f = 0
+  n = (ids == "-") ? 0 : split(ids, a, ",")
+  for (i = 1; i <= n; i++) {
+    if (a[i] == "setup") { w = 1; continue }
+    if (!(a[i] in mp)) continue
+    p = mp[a[i]]
+    if (setup_dir(p)) f = 1
+    else if (!map_input(p)) continue
+    s = s "," name_of(p)
+    if (length(s) > 2000) { out = out s; s = "" }
+  }
+  return ((w && !f) ? "w" : "-") out s
+}
+function name_of(p) {
+  if (!(p in nid)) {
+    if (!nnext) { ngen = tid; nnext = 1 }
+    nid[p] = nnext++; nm[nid[p]] = p; newnames = newnames nid[p] "\t" p "\n"
+  }
+  return nid[p]
+}
+function expand(s, sid,   key, n, i, x, m) {
+  key = s SUBSEP sid
+  if (key in xn) return
+  n = rload("x", sadd[s, sid]); m = 0
+  for (i = 1; i <= n; i++) for (x = rlo["x", i]; x <= rhi["x", i]; x++) { xs[key, ++m] = x; xin[key, x] = 1 }
+  xn[key] = m
+  bases[s, ++nbases[s]] = sid
+}
+# The id of the set of the name ids in list, a new one when the step file has
+# none. It is a difference to a base set of the step, that of the set prev
+# first, or a new base when each difference is over half of it.
+function set_of(s, list, prev,   n, a, i, w, m, in_, b, c, best, bestn, bk, add, del, na, nx, key, id, k, u) {
+  n = split(list, a, ","); w = a[1]; m = 0
+  for (i = 2; i <= n; i++) if (!(a[i] in in_)) { in_[a[i]] = 1; u[++m] = a[i] + 0 }
+  best = ""; bestn = m / 2
+  if (prev != "" && prev != "-") c[1] = (sbase[s, prev] == "-") ? prev : sbase[s, prev]
+  for (k = 0; k < 4 && nbases[s] - k >= 1; k++) c[k + 2] = bases[s, nbases[s] - k]
+  for (k = 1; k <= 5; k++) {
+    if (!(k in c)) continue
+    b = c[k]; expand(s, b); bk = s SUBSEP b; na = 0
+    for (i = 1; i <= m && na <= bestn; i++) if (!((bk, u[i]) in xin)) na++
+    if (na > bestn) continue
+    # Both sizes and the common part give the paths only the base holds.
+    nx = xn[bk] - (m - na)
+    if (na + nx <= bestn) { best = b; bestn = na + nx; if (bestn <= m / 8) break }
+  }
+  if (best != "") {
+    bk = s SUBSEP best; na = 0; nx = 0
+    for (i = 1; i <= m; i++) if (!((bk, u[i]) in xin)) add[++na] = u[i]
+    for (i = 1; i <= xn[bk]; i++) if (!(xs[bk, i] in in_)) del[++nx] = xs[bk, i]
+    key = best "\t" rstr(add, na) "\t" rstr(del, nx) "\t" w
+  } else key = "-\t" rstr(u, m) "\t-\t" w
+  if ((s, key) in setid) return setid[s, key]
+  id = snext[s]++
+  sets[s, ++nset[s]] = id
+  split(key, a, "\t"); sbase[s, id] = a[1]; sadd[s, id] = a[2]; sdel[s, id] = a[3]; sword[s, id] = a[4]
+  setid[s, key] = id; newset[s, id] = 1
+  if (a[1] == "-") expand(s, id)
+  return id
+}
+function step_open(s,   i, e) {
+  if (!step_ok(s)) {
+    if (!nnext) { ngen = tid; nnext = 1 }
+    sgen[s] = tid; sngen[s] = ngen; snext[s] = 1; nset[s] = 0; neid[s] = 0; npid[s] = 0; sfile[s] = "new"
+  }
+  for (i = 1; i <= nset[s]; i++) {
+    e = sets[s, i]; setid[s, sbase[s, e] "\t" sadd[s, e] "\t" sdel[s, e] "\t" sword[s, e]] = e
+    if (sbase[s, e] == "-") bases[s, ++nbases[s]] = e
+  }
+}
+function file_new(s, t, sid, own, part, by,   e) {
+  e = snext[s]++; eids[s, ++neid[s]] = e
+  etest[s, e] = t; ebase[s, e] = dmap[s]; esid[s, e] = sid; eown[s, e] = own; epart[s, e] = part
+  etree[s, e] = tid; eby[s, e] = by; etarget[s, e] = (by == run) ? runtarget : ((by in bytarget) ? bytarget[by] : "-"); usetree = 1
+  return e
+}
+function merge(s,   i, t, n, own, prevown, sid, h, e, p, keepl, m, x, k, know_, nk, files, mode, a) {
+  # The ids the plan named are of a step file that was lost since.
+  if (dgen[s] != "" && !(step_ok(s) && sgen[s] == dgen[s])) { dpid[s] = "-"; stale = 1 } else stale = 0
+  step_open(s)
+  split("", prev); prevfull = "-"; prevpid = "-"
+  if ((self in bfile) && ref_ok(self, s)) {
+    prevpid = bpid[self, s]; prevfull = bfull[self, s]
+    if (bbase[self, s] == dmap[s]) { n = rload("r", beids[self, s]); for (k = 1; k <= n; k++) for (x = rlo["r", k]; x <= rhi["r", k]; x++) if ((s, x) in etest) prev[etest[s, x]] = x }
+  }
+  refpid[s] = "-"; reffull[s] = (dfull[s] == "-") ? prevfull : tid
+  if (dfull[s] != "-") usetree = 1
+  if (dout[s] == "fail" && dpid[s] != "-") killed[s, dpid[s]] = 1
+  # A step pass the plan matched names the test file passes under it.
+  if (dout[s] == "carry" && dpid[s] != "-" && ((s, dpid[s]) in pkind)) {
+    refpid[s] = dpid[s]
+    if (pfiles[s, dpid[s]] != "-" || wrunner[s] == "-") { refids[s] = pfiles[s, dpid[s]]; return }
+  }
+  nk = 0
+  for (i = 1; i <= nknow[s]; i++) if ((know[s, i] in curtext) && !(know[s, i] in know_)) { know_[know[s, i]] = 1; files[++nk] = know[s, i] }
+  for (i = 1; i <= nmf[s]; i++) if ((mfile[s, i] in curtext) && !(mfile[s, i] in know_)) { know_[mfile[s, i]] = 1; files[++nk] = mfile[s, i] }
+  own = "-"; m = 0
+  for (i = 1; i <= nk; i++) {
+    t = files[i]; h = (!stale && ((s, t) in hit)) ? hit[s, t] : ""
+    if (h != "" && !((s, h) in etest)) h = ""
+    p = (t in prev) ? prev[t] : ""; e = ""
+    if ((s, t) in failed) { if (h != "") killed[s, h] = 1; if (p != h) e = p }
+    else if (hasmap[s] && mrun[s, t] == run) {
+      if (own == "-" && mown[s] != "-" && mown[s] != "") own = set_of(s, own_paths(mown[s]), p == "" ? "" : eown[s, p])
+      sid = set_of(s, mids[s, t] "," name_of(t), h != "" ? esid[s, h] : (p != "" ? esid[s, p] : ""))
+      if (h != "" && esid[s, h] == sid && eown[s, h] == own && epart[s, h] == mpart[s, t]) e = h
+      else e = file_new(s, t, sid, own, mpart[s, t], run)
+    }
+    else if (((s, t) in ran) || ((s, "*") in ran)) e = p
+    else if (h != "") e = h
+    else if (hasmap[s] && ((s, t) in clean) && mrun[s, t] == clean[s, t]) {
+      if (own == "-" && mown[s] != "-" && mown[s] != "") own = set_of(s, own_paths(mown[s]), "")
+      e = file_new(s, t, set_of(s, mids[s, t] "," name_of(t), ""), own, mpart[s, t], mrun[s, t])
+    }
+    else e = p
+    if (e != "") keepl[++m] = e + 0
+    else refmiss[s] = refmiss[s] SUBSEP t
+  }
+  refids[s] = rstr(keepl, m)
+  if (refpid[s] != "-") return
+  if (dout[s] == "pass" || dout[s] == "carry") {
+    e = snext[s]++; pids[s, ++npid[s]] = e
+    pbase[s, e] = dbase[s]; psrc[s, e] = dsrc[s]; pkind[s, e] = dkind[s]; psetup[s, e] = dsetup[s]; psid[s, e] = "-"
+    if (dkind[s] == "learned") {
+      n = split(din[s] dpart[s], a, SUBSEP); p = "-"; h = ""
+      for (i = 2; i <= n; i++) { h = h "," name_of(a[i]); if (length(h) > 2000) { p = p h; h = "" } }
+      psid[s, e] = set_of(s, p h, (prevpid != "-" && ((s, prevpid) in psid)) ? psid[s, prevpid] : "")
+    }
+    etree[s, e] = tid; eby[s, e] = dby[s]; etarget[s, e] = dtarget[s]; pfull[s, e] = reffull[s]; pfiles[s, e] = refmiss[s] == "" ? refids[s] : "-"
+    refpid[s] = e; usetree = 1
+  } else if (prevpid != "-" && ((s, prevpid) in pkind)) refpid[s] = prevpid
+}
+# A folder the step process itself listed counts for the step and not for each
+# test file, as in devbox_map_select.
+function own_paths(l,   n, a, i, out) {
+  n = split(l, a, ","); out = a[1]
+  for (i = 2; i <= n; i++) if (nm[a[i]] !~ /\/$/ || setup_dir(nm[a[i]])) out = out "," a[i]
+  return out
+}
+function wanted(s, x) { if (((s, x) in etree) && !((s, x) in killed)) keepe[s, x] = 1 }
+function wanted_ref(s, pid, ids,   n, k, x) {
+  if (pid != "-") { wanted(s, pid); if ((s, pid) in pfiles) wanted_ids(s, pfiles[s, pid]) }
+  wanted_ids(s, ids)
+}
+function wanted_ids(s, ids,   n, k, x) { n = rload("w", ids); for (k = 1; k <= n; k++) for (x = rlo["w", k]; x <= rhi["w", k]; x++) wanted(s, x) }
+function write_step(s,   i, e, out, kept, b, r, j) {
+  for (i = 1; i <= nbr; i++) { b = blist[i]; if (b != self && ref_ok(b, s)) wanted_ref(s, bpid[b, s], beids[b, s]) }
+  if (s in dout) wanted_ref(s, refpid[s], refids[s])
+  else if ((self in bfile) && ref_ok(self, s)) wanted_ref(s, bpid[self, s], beids[self, s])
+  kept = 0
+  for (i = 1; i <= neid[s]; i++) { e = eids[s, i]; if ((s, e) in keepe) { kept++; needset(s, esid[s, e]); needset(s, eown[s, e]) } else dropped = 1 }
+  for (i = 1; i <= npid[s]; i++) { e = pids[s, i]; if ((s, e) in keepe) { kept++; needset(s, psid[s, e]) } else dropped = 1 }
+  if (!kept) { if (sfile[s] != "new") print s > (dirout "/empty"); return }
+  out = dirout "/steps/" s
+  print "passes\t1\tstep\t" s "\t" sngen[s] "\t" sgen[s] "\t" snext[s] > out
+  for (i = 1; i <= nset[s]; i++) { e = sets[s, i]; if ((s, e) in need) print "set\t" e "\t" sbase[s, e] "\t" sadd[s, e] "\t" sdel[s, e] "\t" sword[s, e] > out }
+  for (i = 1; i <= neid[s]; i++) {
+    e = eids[s, i]
+    if ((s, e) in keepe) print "file\t" e "\t" etest[s, e] "\t" ebase[s, e] "\t" esid[s, e] "\t" eown[s, e] "\t" epart[s, e] "\t" etree[s, e] "\t" eby[s, e] "\t" etarget[s, e] > out
+  }
+  for (i = 1; i <= npid[s]; i++) {
+    e = pids[s, i]
+    if ((s, e) in keepe) print "step\t" e "\t" pbase[s, e] "\t" psrc[s, e] "\t" pkind[s, e] "\t" psetup[s, e] "\t" psid[s, e] "\t" etree[s, e] "\t" eby[s, e] "\t" etarget[s, e] "\t" pfull[s, e] "\t" pfiles[s, e] > out
+  }
+  print "end" > out
+  close(out)
+}
+function needset(s, sid) { if (sid == "-" || !((s, sid) in sbase)) return; need[s, sid] = 1; if (sbase[s, sid] != "-") need[s, sbase[s, sid]] = 1 }
+function line_id(l) {
+  if (!(l in lof)) { if (!lnext) lnext = 1; lof[l] = lnext; ltext[lnext] = l; newlines = newlines "line\t" lnext "\t" l "\n"; lnext++ }
+  return lof[l] + 0
+}
+function write_trees(   out, i, p, a, m, pins, locks, n, b) {
+  out = dirout "/trees"
+  for (i = 1; i <= ncur; i++) a[++m] = line_id(curtext[curl[i]])
+  sel = rstr(a, m); pins = ""; locks = ""
+  for (p in curreal) if (curreal[p] != curtext[p]) pins = pins "," line_id(curreal[p])
+  n = haslock ? split(curlock, b, "\002") : 0
+  for (i = 1; i <= n; i++) locks = locks "," line_id(b[i])
+  print "passes\t1\ttrees\t" lnext > out
+  for (i = 1; i < lnext; i++) if (i in ltext) print "line\t" i "\t" ltext[i] > out
+  for (i = 1; i <= ntree; i++) { p = tlist[i]; if (p != tid) print "tree\t" p "\t" tat[p] "\t" tbranch[p] "\t" ttarget[p] "\t" tclient[p] "\t" tcfg[p] "\t" tfwd[p] "\t" tcommit[p] "\t" tsel[p] "\t" tpins[p] "\t" tlocks[p] > out }
+  print "tree\t" tid "\t" runat "\t" self "\t" runtarget "\t" client "\t" cfg "\t" fwd "\t" runcommit "\t" sel "\t" (pins == "" ? "-" : substr(pins, 2)) "\t" (locks == "" ? "-" : substr(locks, 2)) > out
+  print "end" > out
+  close(out)
+}
+END {
+  dirout = ENVIRON["PASS_OUT"]
+  pass_check()
+  for (f in isbad) {
+    # The ids of the step files name lines of the lost file, so none is kept.
+    if (f ~ /\/names$/) { nnext = 0; ngen = ""; hasnames = 0; split("", nid); newnames = "" }
+    if (f ~ /\/trees$/) { ntree = 0; lnext = 0; split("", lof); split("", ltext) }
+    # Its own passes are unknown, so what it named may go with the rest.
+  }
+  if (!nnext) { for (s in hasmap) { delete hasmap[s] } }
+  for (i = 1; i <= nd; i++) merge(dlist[i])
+  for (s in sfile) if (step_ok(s) || sfile[s] == "new") write_step(s)
+  if (newnames != "" || (nnext && !hasnames)) {
+    out = dirout "/names"
+    print "passes\t1\tnames\t" ngen "\t" nnext > out
+    for (i = 1; i < nnext; i++) if (i in nm) print i "\t" nm[i] > out
+    print "end" > out; close(out)
+  }
+  if (usetree) write_trees()
+  out = dirout "/branch"
+  print "passes\t1\tbranch\t" self > out
+  for (i = 1; i <= nd; i++) {
+    s = dlist[i]
+    if (refpid[s] != "-" && (s, refpid[s]) in killed) refpid[s] = "-"
+    print "step\t" s "\t" sgen[s] "\t" dmap[s] "\t" refpid[s] "\t" (reffull[s] == "" ? "-" : reffull[s]) "\t" (refids[s] == "" ? "-" : refids[s]) > out
+    n = split(refmiss[s], a, SUBSEP)
+    for (k = 2; k <= n; k++) print "miss\t" s "\t" a[k] > out
+  }
+  # A step this gate did not plan keeps what the branch had.
+  if ((self in bfile) && !(bfile[self] in isbad)) for (j = 1; j <= nbs[self]; j++) {
+    s = bstep[self, j]
+    if (s in dout) continue
+    print "step\t" s "\t" bgen[self, s] "\t" bbase[self, s] "\t" bpid[self, s] "\t" bfull[self, s] "\t" beids[self, s] > out
+    n = split(bmiss[self, s], a, SUBSEP)
+    for (k = 2; k <= n; k++) print "miss\t" s "\t" a[k] > out
+  }
+  print "end" > out; close(out)
+  if (dropped) { print "1" > (dirout "/dropped"); close(dirout "/dropped") }
+}
+'

@@ -988,7 +988,7 @@ refused "a select step with no runner" 2 'names no runner' "$(plan_step x select
 refused "a file that starts with -" 3 'starts with -' "$(plan_step x narrow vitest - 'npx vitest run'; plan_file x --reporter=json)"
 refused "a test file that starts with -" 3 'starts with -' "$(plan_step x run vitest - 'npx vitest run'; plan_test x -x)"
 refused "a file outside the dir of its step" 3 'is outside service/' "$(plan_step x narrow pytest - pytest service/; plan_file x tests/test_a.py)"
-refused "a line of another kind" 2 'starts with step, file, test, memory, cgroup, workers or collect' 'hello'
+refused "a line of another kind" 2 'starts with step, file, test, memory, cgroup, workers, retry or collect' 'hello'
 refused "a collect line before its step" 2 'no step line above it' "$(printf 'collect\tx\t1/2\n'; plan_step x select pytest - pytest; plan_file x a_test.py)"
 refused "a collect line of a vitest step" 3 'whose runner is not pytest' "$(plan_step x select vitest - 'npx vitest run'; printf 'collect\tx\t1/2\n'; plan_file x a.test.ts)"
 refused "a collect line of a carried step" 3 'whose plan is carry, not select' "$(plan_step x carry pytest - pytest; printf 'collect\tx\t1/2\n')"

@@ -32,7 +32,7 @@ assert_eq "" "$hits" "no cron entry, systemd timer, launchd job or interval time
 echo "-- the files that make the plan read no clock"
 plan_files=()
 for f in "$REPO"/client/libexec/devbox-plan "$REPO"/client/libexec/devbox-steps-file \
-  "$REPO"/client/libexec/devbox-record "$REPO"/client/libexec/devbox-map*; do
+  "$REPO"/client/libexec/devbox-record "$REPO"/client/libexec/devbox-passes "$REPO"/client/libexec/devbox-digest "$REPO"/client/libexec/devbox-map*; do
   [ -e "$f" ] && plan_files+=("$f")
 done
 assert_ok "devbox-plan, devbox-steps-file and devbox-record are there to read" test "${#plan_files[@]}" -ge 3

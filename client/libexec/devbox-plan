@@ -22,6 +22,7 @@
 #   DEVBOX_SETUP_INPUTS    the files the setup installs from, separated by spaces
 #   DEVBOX_VITEST_MAIN_FILES  the patterns of the files the main vitest
 #                          process loads, separated by spaces
+#   DEVBOX_DIGEST_RULES    the digest rules of the project (devbox-digest)
 #   RERUN_FLAG             `full` or `changed` from --full, --fresh or --changed
 #   DEVBOX_RERUN_ENV       DEVBOX_RERUN as the environment held it when the
 #                          process started, read before the config parser
@@ -38,6 +39,8 @@
 declare -F devbox_record_find_pass >/dev/null || source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/devbox-record"
 # shellcheck source=client/libexec/devbox-map
 declare -F devbox_map_select >/dev/null || source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/devbox-map"
+# shellcheck source=client/libexec/devbox-passes
+declare -F devbox_pass_match >/dev/null || source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/devbox-passes"
 
 # The client's VERSION, the first part of every key: a new client may run a
 # step another way, so its passes start over.
@@ -94,33 +97,7 @@ devbox_plan_is_test_file() {
 # everything under it. Any other pattern is a bash pattern in which `*` also
 # matches `/`.
 _devbox_plan_match() {
-  PLAN_PATTERNS="$2" awk "$_DEVBOX_PLAN_AWK_PATH"'
-    function q(c) {
-      if (c == "\\" || c == "^") return "\\" c
-      if (index(".$+(){}|*?[]", c)) return "[" c "]"
-      return c
-    }
-    function glob_re(g,   re, i, j, n, c, cls) {
-      re = "^"; n = length(g)
-      for (i = 1; i <= n; i++) {
-        c = substr(g, i, 1)
-        if (c == "*") re = re ".*"
-        else if (c == "?") re = re "."
-        else if (c == "\\" && i < n) { i++; re = re q(substr(g, i, 1)) }
-        else if (c == "[") {
-          j = i + 1
-          if (substr(g, j, 1) == "!" || substr(g, j, 1) == "^") j++
-          if (substr(g, j, 1) == "]") j++
-          while (j <= n && substr(g, j, 1) != "]") j++
-          if (j > n) { re = re q(c); continue }
-          cls = substr(g, i + 1, j - i - 1)
-          if (substr(cls, 1, 1) == "!") cls = "^" substr(cls, 2)
-          re = re "[" cls "]"; i = j
-        }
-        else re = re q(c)
-      }
-      return (substr(g, n, 1) == "/") ? re : re "$"
-    }
+  PLAN_PATTERNS="$2" awk "$_DEVBOX_PLAN_AWK_PATH$_DEVBOX_PLAN_AWK_GLOB"'
     BEGIN {
       n = split(ENVIRON["PLAN_PATTERNS"], pats, "\n")
       for (i = 1; i <= n; i++) if (pats[i] != "") res[++m] = glob_re(pats[i])
@@ -398,6 +375,17 @@ devbox_plan_store_locks() {
   done
 }
 
+# Print the sha256 of each lock file that a tree of the pass store names.
+_devbox_plan_store_lock_refs() {
+  local dir
+  dir="$(devbox_pass_dir)" || return 1
+  [ -r "$dir/trees" ] || return 0
+  awk -F'\t' "$_DEVBOX_PLAN_AWK_PATH"'
+    $1 == "line" { l = substr($0, length($2) + 7); n = split(path_of(l), c, "/"); if (c[n] == "package-lock.json" || c[n] == "pnpm-lock.yaml" || c[n] == "yarn.lock" || c[n] == "uv.lock") sha[$2] = substr(l, 1, 64); next }
+    $1 == "tree" { n = split($12, a, ","); for (i = 1; i <= n; i++) if (a[i] in sha) use[sha[a[i]]] = 1 }
+    END { for (h in use) if (h !~ /[^0-9a-f]/) print h }' "$dir/trees"
+}
+
 # Print the sha256 of each package-lock.json, pnpm-lock.yaml, yarn.lock and
 # uv.lock in the record manifest of a run that a pass of a map names, the map
 # of any step and context, once each. Returns 1 when a map or a manifest
@@ -407,6 +395,7 @@ _devbox_plan_lock_refs() {
   local mdir rdir f run runs out
   local -a maps=() mans=()
   mdir="$(devbox_map_dir)" && rdir="$(devbox_record_dir)" || return 1
+  _devbox_plan_store_lock_refs || return 1
   for f in "$mdir"/*.map; do [ ! -e "$f" ] || maps+=("$f"); done
   [ "${#maps[@]}" -gt 0 ] || return 0
   runs="$(awk -F'\t' '$1 == "file" && $3 ~ /^[0-9a-f]+\.[0-9]+$/ { print $3 }' "${maps[@]}")" || return 1
@@ -581,26 +570,111 @@ function closure(   n, i, j, m, a, x, q) {
   for (i = 1; i <= n; i++) print "name " q[i]
 }'
 
+# uv.lock: a `[[package]]` block with its `[package.*]` tables is the entry of
+# one distribution, printed as `py:<name>`, the name of a setup folder
+# (setup_pkg). A block with an `editable` or `virtual` source is a package of
+# this repository, whose files the sync hashes: only its dependency lines
+# count, each as a change of the distribution it names, because that line can
+# install a distribution that had an entry before. The dependency lines of every
+# other block count the same way. Every line before the first package, such as
+# `requires-python`, and every other table is the header, except the list of the
+# repository's own packages.
+#
+# `py:?` stands for a distribution that can be new in the environment: a test
+# file whose import found no module may find one now. pytest loads each plugin
+# it finds, so a change of a distribution that needs pytest is one of pytest.
+# The names in `plugins` are plugins whose entry does not say so. Another plugin
+# of that kind that a lock file edit adds selects no test file by itself.
+#
+# A package from another registry or repository, or a registry the old lock file
+# did not name, is bad: its version says nothing about what changed.
+# shellcheck disable=SC2016  # an awk program: awk expands its $0, never bash
+_DEVBOX_PLAN_LOCK_UV='
+function flush(   i, x) {
+  if (name == "") { nl = 0; nd = 0; return }
+  if (src ~ /^(editable|virtual) /) { if (side == "new") member[name] = 1 }
+  else {
+    all[name] = 1
+    for (i = 1; i <= nl; i++) body[side, name] = body[side, name] "\n" line[i]
+    for (i = 1; i <= nd; i++) if (!((dto[i], name) in edge)) { edge[dto[i], name] = 1; rev["py:" dto[i]] = rev["py:" dto[i]] SUBSEP "py:" name }
+    if (src != "") srcs[side, name] = srcs[side, name] SUBSEP src
+    if (src ~ /^registry / ) reg[side, src] = 1
+  }
+  for (i = 1; i <= nd; i++) { x = name SUBSEP dline[i]; if (!((side, x) in dep)) { dep[side, x] = 1; deps[++ndeps] = x; dname[x] = dto[i] } }
+  name = ""; src = ""; nl = 0; nd = 0
+}
+function source_of(l,   k, v) {
+  sub(/^source = \{ */, "", l); k = l; sub(/ .*/, "", k)
+  v = l; sub(/^[^"]*"/, "", v); sub(/".*/, "", v)
+  if (k == "git") sub(/[?#].*/, "", v)
+  else if (k != "registry") v = ""
+  return k " " v
+}
+phase != side { flush(); side = phase; sec = "header"; list = "" }
+/^[ \t]*(#.*)?$/ { next }
+/^\[\[package\]\]/ { flush(); sec = "package"; tab = ""; list = ""; seen[side] = 1; next }
+/^\[/ {
+  if (sec == "package" && $0 ~ /^\[\[?package\./) { tab = $0; list = ""; line[++nl] = $0; next }
+  flush(); sec = "header"; hdr[side] = hdr[side] "\n" $0; list = ""; man = ($0 ~ /^\[manifest\]/); next
+}
+sec == "header" {
+  if (man && $0 ~ /^members = \[/) { list = "members"; if ($0 ~ /\]/) list = ""; next }
+  if (list == "members") { if ($0 ~ /^\]/) list = ""; next }
+  hdr[side] = hdr[side] "\n" $0; next
+}
+{
+  line[++nl] = $0
+  if (tab == "" && name == "" && $0 ~ /^name = "/) { name = $0; sub(/^name = "/, "", name); sub(/".*/, "", name); next }
+  if (tab == "" && $0 ~ /^source = \{/) { src = source_of($0); next }
+  if (list == "" && (tab == "" ? $0 ~ /^dependencies = \[/ : (tab !~ /metadata/ && $0 ~ /^[^ ]+ = \[/))) list = "deps"
+  if (list == "deps") {
+    t = $0
+    while (match(t, /\{ *name = "[^"]*"[^}]*\}/)) {
+      x = substr(t, RSTART, RLENGTH); t = substr(t, RSTART + RLENGTH)
+      dline[++nd] = tab " " x; sub(/^\{ *name = "/, "", x); sub(/".*/, "", x); dto[nd] = x
+    }
+    if ($0 ~ /\][ \t]*$/) list = ""
+  }
+}
+END {
+  flush()
+  if (!seen["old"] || !seen["new"]) { print "bad it holds no [[package]] entry"; exit }
+  for (k in all) if ((("old", k) in srcs) && (("new", k) in srcs) && srcs["old", k] != srcs["new", k]) { print "bad the source of " k " changed"; exit }
+  for (k in reg) { split(k, a, SUBSEP); if (a[1] == "new" && !(("old", a[2]) in reg)) { print "bad it names a new package index"; exit } }
+  if (hdr["old"] != hdr["new"]) print "header"
+  split("anyio faker hypothesis jaxtyping langsmith logfire respx typeguard", a, " ")
+  for (k in a) plugins[a[k]] = 1
+  for (k in all) { if (!(("old", k) in body)) chg["py:?"] = 1; if (body["old", k] != body["new", k]) chg["py:" k] = 1 }
+  for (i = 1; i <= ndeps; i++) {
+    k = deps[i]
+    if ((("old", k) in dep) == (("new", k) in dep)) continue
+    chg["py:" dname[k]] = 1
+    if (("new", k) in dep) chg["py:?"] = 1
+  }
+  # An extra of a package of this repository installs what that extra lists.
+  do {
+    more = 0
+    for (i = 1; i <= ndeps; i++) { split(deps[i], a, SUBSEP); if ((a[1] in member) && (("py:" a[1]) in chg) && !(("py:" dname[deps[i]]) in chg)) { chg["py:" dname[deps[i]]] = 1; more = 1 } }
+  } while (more)
+  for (k in chg) { x = substr(k, 4); if ((("pytest", x) in edge) || x ~ /^pytest-/ || (x in plugins)) p = 1 }
+  if (p) chg["py:pytest"] = 1
+  closure()
+}'
+
 # _devbox_plan_lock_diff <path> <old sha256>
 # Print what changed in the lock file <path> of this tree since the copy of
 # content <old sha256> (devbox_plan_store_locks): the `name` lines of the
-# programs above, or `changed` for a uv.lock whose content
-# changed, and nothing when only the devbox client's entries changed. Returns
+# programs above, and nothing when only the devbox client's entries changed. Returns
 # 3 with one line, the reason, for a change it cannot map to packages: a
 # setup input that is no lock file, a yarn.lock, whose entries it does not
-# read, a missing copy, or a file not in the form it reads. A uv.lock names
-# no package, because the pytest trace names none (setupRoot). MEASURED with
-# pytest 9 and its plugin autoload: the pytest process itself, before any
-# test file, read the .dist-info folder of every installed distribution and
-# listed site-packages. Its reads count for every test file, so a trace by
-# package would still select every file for any uv.lock change.
+# read, a missing copy, or a file not in the form it reads.
 _devbox_plan_lock_diff() {
   local path="$1" sha="$2" copy oldtext out sans prog o n
   case "${path##*/}" in
     package-lock.json) sans="$_DEVBOX_PLAN_SANS_CLIENT_JSON" prog="$_DEVBOX_PLAN_LOCK_JSON" ;;
     pnpm-lock.yaml) sans="$_DEVBOX_PLAN_SANS_CLIENT_YAML" prog="$_DEVBOX_PLAN_LOCK_YAML" ;;
     yarn.lock) sans="$_DEVBOX_PLAN_SANS_CLIENT_YAML" prog=yarn ;;
-    uv.lock) sans="$_DEVBOX_PLAN_SANS_CLIENT_TOML" prog=uv ;;
+    uv.lock) sans="$_DEVBOX_PLAN_SANS_CLIENT_TOML" prog="$_DEVBOX_PLAN_LOCK_UV" ;;
     *) printf '%s, a setup input, changed, and it is no lock file\n' "$path"; return 3 ;;
   esac
   copy="$(_devbox_plan_lock_dir)/$sha.gz" || return 1
@@ -612,10 +686,10 @@ _devbox_plan_lock_diff() {
     return 3
   fi
   [ "$o" != "$n" ] || return 0
-  case "$prog" in
-    uv) echo changed; return 0 ;;
-    yarn) printf '%s changed, and the client reads no package entry of yarn.lock\n' "$path"; return 3 ;;
-  esac
+  if [ "$prog" = yarn ]; then
+    printf '%s changed, and the client reads no package entry of yarn.lock\n' "$path"
+    return 3
+  fi
   out="$(awk "$prog$_DEVBOX_PLAN_LOCK_CLOSURE" phase=old <(printf '%s\n' "$oldtext" | awk "$sans") \
     phase=new <(awk "$sans" "$path"))" || { printf 'could not read %s\n' "$path"; return 3; }
   case $'\n'"$out" in
@@ -623,6 +697,56 @@ _devbox_plan_lock_diff() {
     *$'\n'header*) printf '%s: a line outside its package entries changed\n' "$path"; return 3 ;;
   esac
   [ -z "$out" ] || printf '%s\n' "$out"
+}
+
+# Set _plan_lres to what _devbox_plan_lock_diff <path> <old sha256> prints and
+# return its code, computed once per plan: every step asks for the same files.
+_devbox_plan_lock_res() {
+  local k="$1"$'\t'"$2" rc=0
+  if [ -z "${_plan_lcode[$k]+x}" ]; then
+    _plan_lcache[$k]="$(_devbox_plan_lock_diff "$1" "$2")" || rc=$?
+    _plan_lcode[$k]="$rc"
+  fi
+  _plan_lres="${_plan_lcache[$k]}"
+  return "${_plan_lcode[$k]}"
+}
+
+# Print each unpinned path of this plan that step $1 names in its `inputs=`, by
+# a pattern whose last part is more than `*`: the step then counts the whole
+# file. `modules/a/` or `*.json` under a folder names a file, and `*` alone or a
+# folder does not.
+_devbox_plan_whole() {
+  local pat
+  local -a pats=()
+  [ -n "${STEP_INPUTS[$1]-}" ] && [ -n "${PLAN_UNPINNED-}" ] || return 0
+  while IFS= read -r pat; do
+    case "${pat##*/}" in ''|'*'|'**') ;; *) pats+=("$pat") ;; esac
+  done <<<"${STEP_INPUTS[$1]}"
+  [ "${#pats[@]}" -eq 0 ] || _devbox_plan_match <(printf '%s\n' "$PLAN_UNPINNED") "$(printf '%s\n' "${pats[@]}")" | cut -c67-
+}
+
+# Print the lines of a _devbox_plan_diff on stdin less each `changed` path whose
+# digest is the same in the unpinned lines of the earlier run, the file $1, and
+# in those of this plan. The paths of $2 keep their line.
+_devbox_plan_sift() {
+  awk "$_DEVBOX_PLAN_AWK_PATH"'
+    phase == "old" { if ($0 != "") old[path_of($0)] = $0; next }
+    phase == "cur" { if ($0 != "") cur[path_of($0)] = $0; next }
+    phase == "whole" { whole[$0] = 1; next }
+    { p = substr($0, index($0, " ") + 1) }
+    /^changed / && (p in old) && (p in cur) && !(p in whole) && old[p] == cur[p] { next }
+    { print }' phase=old "$1" phase=cur <(printf '%s\n' "${PLAN_UNPINNED-}") phase=whole <(printf '%s\n' "$2") phase=in -
+}
+
+# True for a step with no runner whose learned inputs take the digest of a
+# manifest file. Any command can read any field: a check of the scripts list, a
+# linter with its own table in pyproject.toml, `pnpm run`. So a plain step counts
+# the whole file, except one whose command is a single `tsc`, which reads the
+# fields of the default rules alone. A character of shell syntax can start
+# another command, so such a command is not a single one.
+_devbox_plan_digest_step() {
+  local re='^((pnpm|npm|yarn) exec (-- )?|npx (--no-install |--no )?|(\./)?node_modules/\.bin/)?tsc( [A-Za-z0-9_./=:@, -]*)?$'
+  [ -z "${STEP_RUNNER[$1]-}" ] && [ -z "${STEP_INPUTS[$1]-}" ] && [[ "${STEP_CMD[$1]-}" =~ $re ]]
 }
 
 # Print the manifest lines $1 with each line of the file $2 in place of the
@@ -707,7 +831,9 @@ _devbox_plan_pkg_name() {
 # (import ... from, import(), require()), `setup <string>` for each string of
 # a `globalSetup:` value, `bad globalSetup` for such a value with no string,
 # `coverage` for a `coverage:` key and `projects` for a `projects:` or
-# `workspace:` key. A match inside a comment counts, which only runs more.
+# `workspace:` key. A match inside a comment counts, which only runs more. A
+# relative import inside a quoted string is `quoted <specifier>`: a plugin can
+# hold the code of another module there, so it counts only when it names a file.
 # shellcheck disable=SC2016  # an awk program: awk expands its $0, never bash
 _DEVBOX_PLAN_JS_SCAN='
 BEGIN {
@@ -731,16 +857,28 @@ function setup_value(s,   i, c, L, d, n, j) {
   }
   return n
 }
-function flush(   s, m, q, pre) {
+function in_string(at,   i, c, open) {
+  i = at
+  while (i > 1 && substr(t, i - 1, 1) != "\n") i--
+  for (open = ""; i < at; i++) {
+    c = substr(t, i, 1)
+    if (c == "\\") i++
+    else if (open != "") { if (c == open) open = "" }
+    else if (c == "\"" || c == sq || c == "`") open = c
+  }
+  return open != ""
+}
+function flush(   s, m, q, pre, at) {
   if (f == "") return
   s = t
   while (match(s, re_imp)) {
+    at = length(t) - length(s) + RSTART
     pre = RSTART > 1 ? substr(s, RSTART - 1, 1) : ""
     m = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
     if (pre ~ /[A-Za-z0-9_$.]/) continue
     q = m; sub("^[^\"" sq "]*" qc, "", q); q = substr(q, 1, length(q) - 1); sub(/[?#].*/, "", q)
     if (substr(m, 1, 3) == "URL") { if (q ~ /^\.\.?\//) print f "\turl\t" q }
-    else if (q ~ /^\.\.?\// || q ~ /^\//) print f "\tlocal\t" q
+    else if (q ~ /^\.\.?\// || q ~ /^\//) print f (in_string(at) ? "\tquoted\t" : "\tlocal\t") q
     else if (q !~ /^[A-Za-z][A-Za-z0-9+.-]*:/) print f "\tbare\t" q
   }
   s = t
@@ -924,7 +1062,7 @@ _devbox_plan_vitest_main() {
           if [[ "$val" == /* ]] || ! r="$(_devbox_plan_resolve "$d" "$val")"; then
             printf 'the import %s of %s names no file of the checkout\n' "$val" "$f"; return 3
           fi ;;
-        url) r="$(_devbox_plan_resolve "$d" "$val")" || continue ;;
+        url|quoted) r="$(_devbox_plan_resolve "$d" "$val")" || continue ;;
         setup)
           r="$(_devbox_plan_resolve "$dir" "./$val")" || r="$(_devbox_plan_resolve "$d" "./$val")" || r=""
           if [ -z "$r" ]; then
@@ -970,30 +1108,61 @@ _devbox_plan_vitest_main() {
   done
 }
 
+# Return 1 with _plan_why set when the main process of the vitest step $1 can
+# load one of the packages on stdin, vitest itself and the type packages
+# aside, or when the client cannot read what it loads, and 2 when the manifest
+# $2 cannot be read. What the process loads is read once per plan and step.
+_devbox_plan_main_loads() {
+  local step="$1" rc=0 p main
+  if [ -z "${_plan_vcode[$step]+x}" ]; then
+    _plan_vmain[$step]="$(_devbox_plan_vitest_main "$step" "$2" </dev/null)" || rc=$?
+    _plan_vcode[$step]="$rc"
+  fi
+  main="${_plan_vmain[$step]}"
+  case "${_plan_vcode[$step]}" in
+    0) ;;
+    # The `pkg` lines printed before the failure precede the reason, and a
+    # reason with them printed a stray line under the step's plan line.
+    3) _plan_why="the client cannot read what the vitest main process loads: ${main##*$'\n'}"; return 1 ;;
+    *) return 2 ;;
+  esac
+  while IFS= read -r p; do
+    case "$p" in ''|vitest|@types/*|py:*) continue ;; esac
+    if [[ $'\n'"$main"$'\n' == *$'\n'"pkg $p"$'\n'* ]] || { [[ "$p" == @vitest/coverage-* ]] && [[ $'\n'"$main"$'\n' == *$'\ncoverage\n'* ]]; }; then
+      _plan_why="a changed package that the vitest main process loads: $p"
+      return 1
+    fi
+  done
+}
+
 # _devbox_plan_lock_info <step> <manifest>
 # Set _plan_info to the lines devbox_map_select reads beside the map of step
 # <step> (its <info>), for each last pass of a test file of that map:
 #   quiet <run-id>, when the pass is partial and no input of the step
 #     changed since it: its learned inputs, its test files and the shared
-#     inputs, with the devbox client pin left out (devbox_map_unpinned);
+#     inputs, by the digest rules (devbox_map_unpinned);
 #   lock <run-id> node|python <path> and pkg <run-id> <package>, when the map
 #     reads under a setup output and a lock file changed since it
 #     (_devbox_plan_lock_diff);
+#   whole <path>, for each file the step names in its inputs
+#     (_devbox_plan_whole);
 # and one `own` line, the setup folder every test file of the runner reads:
-# `node_modules/vitest/` or `.venv/`. Returns 1 with _plan_why set when a lock
+# `node_modules/vitest/`, or `.venv/` for pytest. Returns 1 with _plan_why set when a lock
 # file change cannot be mapped to packages, because then any test file that
 # read under a setup output may see it, or when the main process of a vitest
 # step can load a changed package other than vitest (_devbox_plan_vitest_main)
 # or the client cannot read what it loads, and 2 when the records cannot be
 # read.
 _devbox_plan_lock_info() {
-  local step="$1" manifest="$2" runs run part rdir cur old p ol cl res fam rc line curin main
-  local -A res_of=() oldl=() newl=() changed=()
+  local step="$1" manifest="$2" runs run part rdir cur old p ol cl res fam rc line curin whole
+  local -A oldl=() newl=() changed=()
   _plan_info=""
   case "${STEP_RUNNER[$step]-}" in
     vitest) _plan_info+=$'own\tnode_modules/vitest/\n' ;;
     pytest) _plan_info+=$'own\t.venv/\n' ;;
   esac
+  whole="$(_devbox_plan_whole "$step")" || return 2
+  while IFS= read -r p; do [ -z "$p" ] || _plan_info+="whole"$'\t'"$p"$'\n'; done <<<"$whole"
   runs="$(devbox_map_pass_runs "$step" "${PLAN_RCTX[$step]}")" || return 2
   [ -n "$runs" ] || return 0
   rdir="$(devbox_record_dir)" || return 2
@@ -1005,15 +1174,17 @@ _devbox_plan_lock_info() {
     { [[ "$run" =~ ^[0-9a-f]{8,32}\.[0-9]{1,10}$ ]] && [ -r "$rdir/$run.files" ]; } || continue
     if [ "$part" = partial ] && [[ "$_plan_info" != *$'quiet\t'"$run"$'\n'* ]]; then
       if [ -z "${curin+x}" ]; then
-        curin="$(set -o pipefail; { _devbox_plan_inputs_of "$manifest" "$step" && _devbox_plan_shared_of "$manifest"; } \
-          | _devbox_plan_unpin /dev/stdin <(printf '%s\n' "${PLAN_UNPINNED-}"))" || return 2
+        curin="$(_devbox_plan_inputs_of "$manifest" "$step" && _devbox_plan_shared_of "$manifest")" || return 2
       fi
       ol="$rdir/$run.unpinned"
       [ -r "$ol" ] || ol=/dev/null
-      res="$(set -o pipefail; { _devbox_plan_inputs_of "$rdir/$run.files" "$step" && _devbox_plan_shared_of "$rdir/$run.files"; } \
-        | _devbox_plan_unpin /dev/stdin "$ol")" || return 2
-      res="$(_devbox_plan_diff <(printf '%s\n' "$res") <(printf '%s\n' "$curin"))" || return 2
-      [ -n "$res" ] || _plan_info+="quiet"$'\t'"$run"$'\n'
+      res="$(_devbox_plan_inputs_of "$rdir/$run.files" "$step" && _devbox_plan_shared_of "$rdir/$run.files")" || return 2
+      res="$(set -o pipefail; _devbox_plan_diff <(printf '%s\n' "$res") <(printf '%s\n' "$curin") | _devbox_plan_sift "$ol" "$whole")" || return 2
+      if [ -z "$res" ]; then
+        _plan_info+="quiet"$'\t'"$run"$'\n'
+      else
+        _plan_noisy[$run]="$(_devbox_plan_first "$res")" || return 2
+      fi
     fi
     [ -n "${PLAN_SETUP_READ[$step]-}" ] || continue
     old="$(_devbox_plan_setup_lines "$rdir/$run.files")" || return 2
@@ -1027,45 +1198,39 @@ _devbox_plan_lock_info() {
       [ "$ol" != "$cl" ] || continue
       if ! [[ "$ol" =~ ^[0-9a-f]{64}\ \  ]] || [ -z "$cl" ]; then
         _plan_why="a lock file change the client cannot map to packages: $p was added, removed or renamed since run $run"
+        _plan_code=lock-unmapped _plan_first="$p"
         return 1
       fi
-      if [ -z "${res_of[$p$'\t'$ol]+x}" ]; then
-        rc=0
-        res="$(_devbox_plan_lock_diff "$p" "${ol:0:64}")" || rc=$?
-        if [ "$rc" != 0 ]; then
-          _plan_why="a lock file change the client cannot map to packages: $res"
-          return 1
-        fi
-        res_of[$p$'\t'$ol]="$res"
+      if ! _devbox_plan_lock_res "$p" "${ol:0:64}"; then
+        _plan_why="a lock file change the client cannot map to packages: $_plan_lres"
+        _plan_code=lock-unmapped _plan_first="$p"
+        return 1
       fi
-      res="${res_of[$p$'\t'$ol]}"
+      res="$_plan_lres"
       [ -n "$res" ] || continue
+      _plan_lockpath="$p"
       case "${p##*/}" in uv.lock) fam=python ;; *) fam=node ;; esac
       _plan_info+="lock"$'\t'"$run"$'\t'"$fam"$'\t'"$p"$'\n'
       while IFS= read -r line; do
         case "$line" in
-          "name "*) _plan_info+="pkg"$'\t'"$run"$'\t'"${line#name }"$'\n'; changed[${line#name }]=1 ;;
+          "name "*)
+            _plan_info+="pkg"$'\t'"$run"$'\t'"${line#name }"$'\n'
+            # Node loads no Python distribution, so uv.lock says nothing about the main process.
+            [ "$fam" = python ] || changed[${line#name }]=1 ;;
         esac
       done <<<"$res"
     done < <(printf '%s\n' "${!oldl[@]}" "${!newl[@]}" | LC_ALL=C sort -u)
   done <<<"$runs"
   { [ "${STEP_RUNNER[$step]-}" = vitest ] && [ "${#changed[@]}" -gt 0 ]; } || return 0
   rc=0
-  main="$(_devbox_plan_vitest_main "$step" "$manifest")" || rc=$?
-  case "$rc" in
-    0) ;;
-    # The `pkg` lines printed before the failure precede the reason, and a
-    # reason with them printed a stray line under the step's plan line.
-    3) _plan_why="the client cannot read what the vitest main process loads: ${main##*$'\n'}"; return 1 ;;
-    *) return 2 ;;
-  esac
-  while IFS= read -r p; do
-    case "$p" in vitest|@types/*) continue ;; esac
-    if grep -Fxq -- "pkg $p" <<<"$main" || { [[ "$p" == @vitest/coverage-* ]] && grep -Fxq coverage <<<"$main"; }; then
-      _plan_why="a changed package that the vitest main process loads: $p"
-      return 1
-    fi
-  done < <(printf '%s\n' "${!changed[@]}" | LC_ALL=C sort)
+  _devbox_plan_main_loads "$step" "$manifest" < <(printf '%s\n' "${!changed[@]}" | LC_ALL=C sort) || rc=$?
+  [ "$rc" != 1 ] || { _plan_code=main-process-package _plan_first="$_plan_lockpath"; }
+  return "$rc"
+}
+
+# Print the first path, in byte order, of the lines of _devbox_plan_diff $1.
+_devbox_plan_first() {
+  LC_ALL=C awk '{ p = substr($0, index($0, " ") + 1); if (NR == 1 || p < best) best = p } END { if (NR) print best }' <<<"$1"
 }
 
 # Compare the manifest lines on stdin of file descriptor $1 (the earlier run)
@@ -1158,36 +1323,80 @@ _devbox_plan_ctx() {
 
 # Print step $2's key over the manifest $1: its base, the setup key when its
 # map says it read under a setup output (D4a), its inputs and the shared
-# inputs.
+# inputs. The learned inputs of a _devbox_plan_digest_step are its digests.
 _devbox_plan_key() {
   local manifest="$1" step="$2" sum
   sum="$(set -o pipefail; {
     printf 'base\n%s\n' "${PLAN_BASE[$step]}"
     [ -z "${PLAN_SETUP_READ[$step]-}" ] || printf 'setup\n%s\n' "$PLAN_SETUP_KEY"
-    printf 'inputs\n' && _devbox_plan_inputs_of "$manifest" "$step"
+    if _devbox_plan_digest_step "$step"; then
+      printf 'digests\n' && _devbox_plan_inputs_of "$manifest" "$step" | _devbox_plan_unpin /dev/stdin <(printf '%s\n' "${PLAN_UNPINNED-}")
+    else
+      printf 'inputs\n' && _devbox_plan_inputs_of "$manifest" "$step"
+    fi
     printf 'shared\n' && _devbox_plan_shared_of "$manifest"
   } | sha256sum)" || return 1
   printf '%s\n' "${sum%% *}"
 }
 
-# Fill PLAN_LEARNED[$1] and PLAN_SETUP_READ[$1] from step $1's map.
+# Fill PLAN_LEARNED[$1] and PLAN_SETUP_READ[$1] from step $1's map, and the
+# file $2, when given, with the run of each test file's pass. A step in
+# PLAN_BORROWED carries a test file by a stored pass that its map does not
+# hold, so the map does not name that file's reads: every synced file and the
+# setup count.
 _devbox_plan_learn() {
-  local step="$1" inputs
+  local step="$1" out
   unset 'PLAN_LEARNED[$step]' 'PLAN_SETUP_READ[$step]'
-  if [ -z "${STEP_INPUTS[$step]-}" ] && inputs="$(devbox_map_step_inputs "$step" "${PLAN_RCTX[$step]}")"; then
-    PLAN_LEARNED[$step]="${inputs:+$inputs$'\n'}"
-  fi
-  if devbox_map_reads_setup "$step" "${PLAN_RCTX[$step]}"; then PLAN_SETUP_READ[$step]=1; fi
+  [ -z "${PLAN_BORROWED[$step]-}" ] || { PLAN_SETUP_READ[$step]=1; return 0; }
+  out="$(devbox_map_learned "$step" "${PLAN_RCTX[$step]}" "${2:-/dev/null}")" || return 0
+  case "$out" in setup|setup$'\n'*) PLAN_SETUP_READ[$step]=1; out="${out#setup}"; out="${out#$'\n'}" ;; esac
+  [ -z "${STEP_INPUTS[$step]-}" ] || return 0
+  case "$out" in inputs|inputs$'\n'*) out="${out#inputs}"; out="${out#$'\n'}"; PLAN_LEARNED[$step]="${out:+$out$'\n'}" ;; esac
 }
 
-# devbox_plan_rekey <step> <manifest>
+# _devbox_plan_relearn <step> <run-id> <record file>
+# _devbox_plan_learn after run <run-id> of a runner step. The map may hold reads
+# of other content for a test file of this step: a gate of another worktree
+# writes the same map, and a resumed gate lost the trace of the files that ended
+# before the stop. A key over those reads would carry the step over an edit of
+# a path that a test reads here. So the map counts only when each test file has
+# the pass of this run, or the one the plan compared with this tree
+# (PLAN_CLEAN). Otherwise every synced file counts.
+_devbox_plan_relearn() {
+  local step="$1" passes
+  if [ -z "${STEP_RUNNER[$step]-}" ] || [ -n "${PLAN_BORROWED[$step]-}" ]; then _devbox_plan_learn "$step"; return; fi
+  if passes="$(mktemp)"; then
+    _devbox_plan_learn "$step" "$passes"
+    PLAN_STEP="$step" PLAN_RUN="$2" PLAN_ALL="${PLAN_ACTION[$step]}" awk -F'\t' '
+      phase == "rec" { if ($1 == "file" && $2 == ENVIRON["PLAN_STEP"] && $5 == "pass") ran[$4] = 1; next }
+      phase == "clean" { clean[$1] = $2; next }
+      phase == "map" { run[$1] = $2; next }
+      $0 != "" { test[$0] = 1 }
+      END {
+        for (t in ran) if (run[t] != ENVIRON["PLAN_RUN"]) exit 1
+        for (t in test) {
+          if (t in ran) continue
+          # A full run leaves the files its runner does not collect out.
+          if (!(t in run)) { if (ENVIRON["PLAN_ALL"] == "run") continue; exit 1 }
+          if (run[t] != ENVIRON["PLAN_RUN"] && (run[t] == "-" || run[t] != clean[t])) exit 1
+        }
+      }' phase=rec "$3" phase=clean <(printf '%s\n' "${PLAN_CLEAN[$step]-}") phase=map "$passes" \
+      phase=test <(printf '%s\n' "${PLAN_TESTS[$step]-}") || PLAN_BORROWED[$step]=1
+    rm -f -- "$passes"
+  else
+    PLAN_BORROWED[$step]=1
+  fi
+  [ -z "${PLAN_BORROWED[$step]-}" ] || _devbox_plan_learn "$step"
+}
+
+# devbox_plan_rekey <step> <manifest> <run-id> <record file>
 # Print step <step>'s key again, after devbox_map_update learned its inputs
 # from this run, with the base and setup key devbox_plan_build computed. A
 # step that passed on the tree of <manifest> passed on every input the new
 # trace names, so its record carries under this key, and the next plan, which
 # reads the same map, computes the same key and carries.
 devbox_plan_rekey() {
-  _devbox_plan_learn "$1"
+  _devbox_plan_relearn "$1" "$3" "$4"
   _devbox_plan_key "$2" "$1"
 }
 
@@ -1200,8 +1409,8 @@ devbox_plan_rekey() {
 # earlier inputs. With DEVBOX_PLAN_RESUMED=1 the gate resumed a stopped one,
 # so a step ran only the files the stop left, and its trace merges as the
 # part run `resume`: a test file that passed before the stop would otherwise
-# read as one the step never runs, and it keeps its reads and takes this run
-# id (gate-fixes-4.0.1 spec, D4). The caller writes <record file> again
+# read as one the step never runs, and it keeps its reads, and takes this run
+# id when they did not change. The caller writes <record file> again
 # afterwards. A map that cannot be written names itself and changes no result:
 # the gate's result is the gate's.
 #
@@ -1210,15 +1419,21 @@ devbox_plan_rekey() {
 # (devbox_map_unpinned). With none, no file: each manifest line is then its own.
 # Last, after the maps name this run, it keeps a copy of each lock file of
 # this tree (devbox_plan_store_locks).
+#
+# DEVBOX_PLAN_TAINTED names a file of the paths that changed while a gate read
+# the live tree. PLAN_TAINTED[<step>] is then set for each step that ran and
+# read one, and each test file that read one has no pass in the map.
 devbox_plan_learn() {
   local run="$1" manifest="$2" tdir="$3" rec="$4" step mode trace key rdir
   shift 4
   if [ -n "${PLAN_UNPINNED-}" ] && rdir="$(devbox_record_dir)"; then
     { printf '%s\n' "$PLAN_UNPINNED" >"$rdir/.$run.unpinned.$$" \
       && mv -f -- "$rdir/.$run.unpinned.$$" "$rdir/$run.unpinned"; } \
-      || echo "devbox verify: could not write $rdir/$run.unpinned, so a test file that read a package.json or pyproject.toml runs again after a client bump" >&2
+      || echo "devbox verify: could not write $rdir/$run.unpinned, so a test file that read a package.json or pyproject.toml runs again after any edit of it" >&2
   fi
+  declare -gA PLAN_TAINTED=()
   for step in "$@"; do
+    [ -z "${DEVBOX_PLAN_TAINTED:-}" ] || _devbox_plan_taint "$step"
     mode="${PLAN_ACTION[$step]-}"
     [ "${PLAN_TRACE[$step]-0}" = 1 ] || continue
     case "$mode" in run|select|narrow) ;; *) continue ;; esac
@@ -1231,9 +1446,13 @@ devbox_plan_learn() {
     devbox_map_update "$step" "$run" "$trace" "$mode" "${PLAN_CTX[$step]}" "${PLAN_MAP_BASE[$step]}" "$PLAN_MAP_SETUP_KEY" \
       "${PLAN_TRACE_BASE[$step]:--}" "${PLAN_RCTX[$step]-}" || continue
     PLAN_RCTX[$step]="${PLAN_CTX[$step]}"
+    if [ -n "${DEVBOX_PLAN_TAINTED:-}" ]; then
+      _devbox_plan_taint "$step"
+      devbox_map_taint "$step" "${PLAN_CTX[$step]}" "$run" "$DEVBOX_PLAN_TAINTED" "${PLAN_TAINTED[$step]-0}" || :
+    fi
     [ "${PLAN_MODE[$step]-}" != shard ] || continue
     awk -F'\t' -v s="$step" '$1 == "step" && $2 == s && $4 == "pass" { f = 1 } END { exit !f }' "$rec" || continue
-    key="$(devbox_plan_rekey "$step" "$manifest")" || continue
+    key="$(devbox_plan_rekey "$step" "$manifest" "$run" "$rec")" || continue
     PLAN_REKEY="$key" awk -F'\t' -v OFS='\t' -v s="$step" \
       '$1 == "step" && $2 == s { $3 = ENVIRON["PLAN_REKEY"] } { print }' "$rec" >"$rec.new" \
       && mv -f -- "$rec.new" "$rec" \
@@ -1243,15 +1462,115 @@ devbox_plan_learn() {
   return 0
 }
 
+# Set PLAN_TAINTED[$1] when step $1 reads a path of DEVBOX_PLAN_TAINTED, by its
+# inputs as its map holds them now.
+_devbox_plan_taint() {
+  local step="$1" lines hits
+  _devbox_plan_learn "$step"
+  lines="$(awk '$0 !~ /\/$/ { printf "%064d  %s\n", 0, $0 }' "$DEVBOX_PLAN_TAINTED")"
+  hits="$(_devbox_plan_shared_of /dev/stdin <<<"$lines")"
+  if [ -n "${STEP_INPUTS[$step]-}" ]; then
+    hits+="$(_devbox_plan_match /dev/stdin "${STEP_INPUTS[$step]}" <<<"$lines")"
+  elif [ -n "${PLAN_LEARNED[$step]+x}" ]; then
+    hits+="$(awk 'NR == FNR { bad[$0] = 1; next } $0 != "" && ($0 in bad)' "$DEVBOX_PLAN_TAINTED" <(printf '%s' "${PLAN_LEARNED[$step]}"))"
+  else
+    hits+="$lines"
+  fi
+  [ -z "$hits" ] || PLAN_TAINTED[$step]=1
+}
+
+# devbox_plan_store <run-id> <manifest> <record file>
+# Keep the passes of the gate whose record is <record file> in the pass store,
+# after devbox_plan_learn. A step that read a path that changed under it, and
+# a shard, keep the passes of their test files alone. So does a step with a
+# flaky file, which has no pass itself.
+devbox_plan_store() {
+  local run="$1" manifest="$2" rec="$3" work step rc=0 out kind full by f file
+  local -A outcome=() flaky=()
+  [ "${PLAN_STORE:-0}" = 1 ] || return 0
+  work="$(mktemp -d)" || { echo "devbox verify: mktemp -d failed, so this gate stores no passes" >&2; return 1; }
+  while IFS=$'\t' read -r step out; do outcome[$step]="$out"; done < <(awk -F'\t' '$1 == "step" { print $2 "\t" $4 }' "$rec")
+  while IFS= read -r step; do flaky[$step]=1; done < <(awk -F'\t' '$1 == "file" && $5 == "flaky" { print $2 }' "$rec")
+  {
+    _devbox_plan_store_options "$manifest" - "${PLAN_STEPS[@]}"
+    awk -F'\t' '{ v[$1] = $2 } $1 == "step" { exit } END { print "run\t" v["run"] "\t" v["at"] "\t" (v["target"] == "" ? "-" : v["target"]) "\t" v["commit"] }' "$rec"
+    for f in "${!PLAN_RUN_TARGET[@]}"; do printf 'by\t%s\t%s\n' "$f" "${PLAN_RUN_TARGET[$f]:--}"; done
+    for step in "${PLAN_STEPS[@]}"; do
+      case "${outcome[$step]-}" in carried) out=carry ;; pass|fail) out="${outcome[$step]}" ;; *) continue ;; esac
+      [ -z "${PLAN_CLEAN[$step]-}" ] || printf '%s\n' "${PLAN_CLEAN[$step]}" | PLAN_STEP="$step" awk '{ print "clean\t" ENVIRON["PLAN_STEP"] "\t" $0 }'
+      full=- by="$run"
+      if [ "$out" = carry ]; then
+        by="${PLAN_BY[$step]:-$run}"
+        [ "${PLAN_CODE[$step]}" != empty-shard ] || out=skip
+      else
+        _devbox_plan_relearn "$step" "$run" "$rec"
+        if [ "${PLAN_ACTION[$step]}" = run ] && [ -n "${STEP_RUNNER[$step]-}" ] && [ "$out" = pass ] && [ "${DEVBOX_PLAN_RESUMED:-0}" != 1 ]; then full=1; fi
+        [ -z "${flaky[$step]-}" ] || out=skip
+        [ -z "${PLAN_TAINTED[$step]-}" ] || out=skip full=-
+      fi
+      [ "${PLAN_MODE[$step]-}" != shard ] || out=skip full=-
+      kind=all
+      if [ -n "${STEP_INPUTS[$step]-}" ]; then kind=patterns; elif [ -n "${PLAN_LEARNED[$step]+x}" ]; then kind=learned; fi
+      printf 'do\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$step" "$out" "${PLAN_MAP_BASE[$step]:0:16}" "${PLAN_BASE[$step]:0:16}" \
+        "${PLAN_TRACE_BASE[$step]:0:16}" "$kind" "${PLAN_SETUP_READ[$step]:-0}" "$full" "${PLAN_PASS_ID[$step]:--}" "$by" "$(_devbox_plan_run_target "$by" "$run" "$rec")"
+      [ -z "${PLAN_PASS_GEN[$step]-}" ] || printf 'gen\t%s\t%s\n' "$step" "${PLAN_PASS_GEN[$step]}"
+      [ "$kind" != learned ] || printf '%s' "${PLAN_LEARNED[$step]}" | PLAN_STEP="$step" awk '$0 != "" { print "in\t" ENVIRON["PLAN_STEP"] "\t" $0 }'
+      [ -n "${STEP_RUNNER[$step]-}" ] || continue
+      # A full run that passed ran every test file its runner collects, and
+      # its map holds those alone.
+      [ "$full" != - ] || printf '%s\n' "${PLAN_TESTS[$step]-}" | PLAN_STEP="$step" awk '$0 != "" { print "know\t" ENVIRON["PLAN_STEP"] "\t" $0 }'
+      case "${PLAN_ACTION[$step]}" in run|narrow) printf 'ran\t%s\t*\n' "$step" ;; esac
+      ! _devbox_map_file file "$step" "${PLAN_RCTX[$step]}" || [ ! -r "$file" ] || cp -- "$file" "$work/$step.map"
+    done
+    for f in "${!PLAN_DIRTY[@]}"; do printf 'ran\t%s\n' "$f"; done
+    for f in "${!PLAN_HIT[@]}"; do printf 'hit\t%s\t%s\n' "$f" "${PLAN_HIT[$f]}"; done
+    awk -F'\t' '$1 == "file" && ($5 == "fail" || $5 == "open" || $5 == "flaky") { print "fail\t" $2 "\t" $4 }' "$rec"
+  } >"$work/do" || rc=1
+  if [ "$rc" = 0 ]; then
+    devbox_pass_write "$work" "$manifest" "$PLAN_UNPINNED" || rc=1
+  else
+    echo "devbox verify: could not collect the results of this gate, so it stores no passes" >&2
+  fi
+  rm -rf -- "$work"
+  return "$rc"
+}
+_devbox_plan_run_target() {
+  if [ "$1" = "$2" ]; then awk -F'\t' '$1 == "target" { print ($2 == "" ? "-" : $2); exit }' "$3"; else printf '%s\n' "${PLAN_RUN_TARGET[$1]:--}"; fi
+}
+
 # Set _plan_mapfiles[$1] to the test files of step $1's map, once per plan,
 # less those its runner no longer collects (devbox_map_uncollected), and
 # _plan_uncollected[$1] to those. A file of that kind reaches no list of the
 # step: not its test lines, which a resume runs, not a selection and not a
 # narrow, because pytest loads the conftest of an explicit path whatever its
-# testpaths say.
+# testpaths say. The test files the pass store knows of this branch join them,
+# those the map lacks in _plan_added[$1]: every worktree writes one map, so a
+# gate of a branch that deleted a test file takes it from the map, and this
+# branch would never run it again. One the last full run was given and did not
+# run stays out, as for the map.
 _devbox_plan_mapfiles() {
-  local files gone
+  local srun rdir extra rec=/dev/null man=/dev/null
   [ -z "${_plan_mapfiles[$1]+x}" ] || return 0
+  _devbox_plan_mapfiles_of_map "$1"
+  _plan_added[$1]=""
+  [ -n "${_st_own[$1]-}" ] || return 0
+  srun="$(devbox_map_step_run "$1" "${PLAN_RCTX[$1]}")" || srun=""
+  rdir="$(devbox_record_dir)" || return 0
+  { [ -n "$srun" ] && [ -r "$rdir/$srun.record" ] && [ -r "$rdir/$srun.files" ]; } && rec="$rdir/$srun.record" man="$rdir/$srun.files"
+  extra="$(PLAN_STEP="$1" awk -F'\t' "$_DEVBOX_PLAN_AWK_PATH"'
+    phase == "have" { if ($0 != "") have[$0] = 1; next }
+    phase == "rec" { if ($1 == "file" && $2 == ENVIRON["PLAN_STEP"]) ran[$4] = 1; next }
+    phase == "man" { man[path_of($0)] = 1; next }
+    $0 != "" && !($0 in have) && (!($0 in man) || ($0 in ran))' \
+    phase=have <(printf '%s\n%s\n' "${_plan_mapfiles[$1]}" "${_plan_uncollected[$1]}") \
+    phase=rec "$rec" phase=man "$man" \
+    phase=own <(printf '%s' "${_st_own[$1]}"))" || return 0
+  [ -n "$extra" ] || return 0
+  _plan_added[$1]="$extra"
+  _plan_mapfiles[$1]+="${_plan_mapfiles[$1]:+$'\n'}$extra"
+}
+_devbox_plan_mapfiles_of_map() {
+  local files gone
   _plan_mapfiles[$1]="" _plan_uncollected[$1]=""
   [ "$(devbox_map_state "$1" "${PLAN_RCTX[$1]}")" = ok ] || return 0
   files="$(devbox_map_test_files "$1" "${PLAN_RCTX[$1]}")"
@@ -1299,8 +1618,9 @@ _devbox_plan_own_tests() {
 # setup.cfg for pytest; vitest.config.*, vite.config.* and vitest.workspace.*
 # for vitest. Only one in the step's folder or a folder above it counts. $4 is
 # the <run-id>.unpinned of the earlier run, or /dev/null, and PLAN_UNPINNED is
-# this run's, so a devbox client bump in pyproject.toml or package.json is no
-# change (devbox_map_unpinned). A file added or removed is a change.
+# this run's, so an edit of a field that no digest rule counts is no change
+# (devbox_map_unpinned), unless the step names the file. A file added or removed
+# is a change.
 #
 # MEASURED: a project took a folder out of its pytest testpaths. Every
 # test file counts pytest.ini as read, since the step's own process reads it,
@@ -1319,15 +1639,21 @@ _devbox_plan_config_changed() {
       if (r == "vitest") return b ~ /^(vitest|vite)\.config\.(ts|mts|cts|js|mjs|cjs)$/ || b ~ /^vitest\.workspace\.(ts|mts|cts|js|mjs|cjs|json)$/
       return 0
     }
+    phase == "whole" { whole[$0] = 1; next }
     {
       p = path_of($0)
       if (!is_config(p)) next
-      h = substr($0, 1, 64)
-      if (phase == "cur" || phase == "curu") { cur[p] = h; if (!(p in order)) { order[p] = 1; list[++n] = p } }
-      else { old[p] = h; if (!(p in order)) { order[p] = 1; list[++n] = p } }
+      hash[phase, p] = substr($0, 1, 64)
+      if (!(p in order)) { order[p] = 1; list[++n] = p }
     }
-    END { for (i = 1; i <= n; i++) if (cur[list[i]] != old[list[i]]) { print list[i]; exit } }' \
-    phase=cur "$2" phase=curu <(printf '%s\n' "${PLAN_UNPINNED-}") phase=old "$3" phase=oldu "$4"
+    END {
+      for (i = 1; i <= n; i++) {
+        p = list[i]
+        if (hash["cur", p] == hash["old", p]) continue
+        if (!(p in whole) && hash["curu", p] != "" && hash["curu", p] == hash["oldu", p]) continue
+        print p; exit
+      }
+    }' phase=whole <(_devbox_plan_whole "$1") phase=cur "$2" phase=curu <(printf '%s\n' "${PLAN_UNPINNED-}") phase=old "$3" phase=oldu "$4"
 }
 
 # Print the failed test files of step $2 in the record of run $1 that its
@@ -1344,12 +1670,13 @@ _devbox_plan_failed_files() {
 # by the name rule that no other step of that runner holds in its map.
 # _plan_new: the files of that rule in no step's map that this step claims. A
 # file that existed at this step's last full trace and did not run then
-# belongs to another step or to no step. A new one goes to the step of its
+# belongs to another step or to no step. One that ran then is this step's: a gate
+# of a tree without it took it from the map. A new one goes to the step of its
 # runner whose known test files share the deepest folder with it, to each on a
 # tie, so a new test of one app never reaches another app's runner, where
 # vitest stops on "No test files found".
 _devbox_plan_test_sets() {
-  local step="$1" manifest="$2" s runner="${STEP_RUNNER[$1]}" others="" srun rdir lastman=/dev/null out
+  local step="$1" manifest="$2" s runner="${STEP_RUNNER[$1]}" others="" srun rdir lastman=/dev/null lastrec=/dev/null out
   for s in "${STEP_NAMES[@]}"; do
     [ "${STEP_RUNNER[$s]-}" = "$runner" ] || continue
     _devbox_plan_mapfiles "$s"
@@ -1357,8 +1684,11 @@ _devbox_plan_test_sets() {
   done
   # No map, or one that cannot be read, has no last full trace to compare with.
   srun="$(devbox_map_step_run "$step" "${PLAN_RCTX[$step]}")" || srun=""
-  if [ -n "$srun" ] && rdir="$(devbox_record_dir)" && [ -r "$rdir/$srun.files" ]; then lastman="$rdir/$srun.files"; fi
-  out="$(awk "$_DEVBOX_PLAN_AWK_PATH"'
+  if [ -n "$srun" ] && rdir="$(devbox_record_dir)" && [ -r "$rdir/$srun.files" ]; then
+    lastman="$rdir/$srun.files"
+    [ ! -r "$rdir/$srun.record" ] || lastrec="$rdir/$srun.record"
+  fi
+  out="$(PLAN_STEP="$step" awk "$_DEVBOX_PLAN_AWK_PATH"'
     function common(a, b,   x, y, n, m, i) {
       n = split(a, x, "/"); m = split(b, y, "/")
       for (i = 1; i < n && i < m; i++) if (x[i] != y[i]) break
@@ -1369,12 +1699,14 @@ _devbox_plan_test_sets() {
     phase == "other" { if ($0 != "") { other[$0] = 1; otherl[++nt] = $0 }; next }
     phase == "cur" { cur[path_of($0)] = 1; next }
     phase == "old" { old[path_of($0)] = 1; next }
+    phase == "rec" { n = split($0, c, "\t"); if (c[1] == "file" && c[2] == ENVIRON["PLAN_STEP"]) ran[c[4]] = 1; next }
     END {
       for (i = 1; i <= no; i++) if (ownl[i] in cur) print "test\t" ownl[i]
       for (i = 1; i <= nn; i++) {
         t = names[i]
         if (t in other) continue
         if (!(t in own)) {
+          if (t in ran) { print "new\t" t; print "test\t" t; continue }
           if (t in old) continue
           ds = 0; dt = 0
           for (j = 1; j <= no; j++) { d = common(t, ownl[j]); if (d > ds) ds = d }
@@ -1386,7 +1718,7 @@ _devbox_plan_test_sets() {
       }
     }' phase=names <(_devbox_plan_test_paths "$manifest" "$runner" "${STEP_DIR[$step]-}") \
       phase=own <(printf '%s\n' "${_plan_mapfiles[$step]}") phase=other <(printf '%s' "$others") \
-      phase=cur "$manifest" phase=old "$lastman")" || return 1
+      phase=cur "$manifest" phase=old "$lastman" phase=rec "$lastrec")" || return 1
   _plan_tests="$(awk -F'\t' '$1 == "test" { print $2 }' <<<"$out" | LC_ALL=C sort -u | _devbox_plan_own_tests "$step")" || return 1
   _plan_new="$(awk -F'\t' '$1 == "new" { print $2 }' <<<"$out")"
 }
@@ -1493,9 +1825,9 @@ _devbox_plan_shard() {
 # alone (devbox_record_last_of): with none, _plan_narrow_why says so. Returns
 # 0 to narrow, 1 not to.
 _devbox_plan_narrow() {
-  local step="$1" manifest="$2" last run outcome code failed f dir changed paths names tests="" kept="" nf=0 nt=0 cfg unpinned
+  local step="$1" manifest="$2" last run outcome code failed flaky f dir changed paths names tests="" kept="" nf=0 nk=0 nt=0 cfg unpinned
   [ "${STEP_NARROW[$step]-}" = failed ] && [ -n "${STEP_RUNNER[$step]-}" ] || return 1
-  last="$(devbox_record_last_of "$step" "$_plan_branch")" || return 1
+  last="${_plan_last[$step]-}"
   if [ -z "$last" ]; then
     if [ "$_plan_branch" = - ]; then
       _plan_narrow_why="a detached HEAD has no record of its own to narrow by"
@@ -1508,6 +1840,8 @@ _devbox_plan_narrow() {
   [ "$outcome" = fail ] && [ "$code" = 1 ] || return 1
   failed="$(_devbox_plan_failed_files "$run" "$step")" || return 1
   [ -n "$failed" ] || return 1
+  # A flaky file has no pass, and a narrow trusts every file it leaves out.
+  flaky="$(devbox_record_flaky_files "$run" "$step" | _devbox_plan_own_tests "$step")" || return 1
   [ -z "$(devbox_record_open_files "$run" "$step")" ] || return 1
   dir="$(devbox_record_dir)" || return 1
   [ -r "$dir/$run.files" ] || return 1
@@ -1531,6 +1865,12 @@ _devbox_plan_narrow() {
     _plan_freason[$f]=failed
   done <<<"$failed"
   while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    grep -Fxq -- "$f" <<<"$paths" || continue
+    kept+="$f"$'\n'; nk=$((nk + 1))
+    _plan_freason[$f]=flaky
+  done <<<"$flaky"
+  while IFS= read -r f; do
     [[ "$f" == "changed "* ]] || continue
     f="${f#changed }"
     grep -Fxq -- "$f" <<<"$names" || continue
@@ -1538,9 +1878,10 @@ _devbox_plan_narrow() {
     tests+="$f"$'\n'; nt=$((nt + 1))
     _plan_freason[$f]=changed
   done <<<"$changed"
-  [ $((nf + nt)) -gt 0 ] || return 1
+  [ $((nf + nk + nt)) -gt 0 ] || return 1
   _plan_files="$kept$tests"
   _plan_reason="narrowed to $nf failed files"
+  [ "$nk" -eq 0 ] || _plan_reason+=" and $nk flaky files"
   [ "$nt" -eq 0 ] || _plan_reason+=" and $nt changed test files"
 }
 
@@ -1555,17 +1896,20 @@ _devbox_plan_narrow() {
 # newest (devbox_record_last_of); with none, the map's own passes decide.
 # Returns 0 to select, 10 when no file is selected, which carries the step
 # with the reason `no test read a changed file` (D3), 1 not to select, with
-# _plan_why set to why, and 2 when the records cannot be read.
+# _plan_why set to why, and 2 when the records cannot be read. A file whose
+# content the pass store holds a pass of is not selected (_st_hit). With
+# _plan_soft set, the map alone was the reason not to select, and
+# _devbox_plan_store_select may still find a pass for each file.
 _devbox_plan_select() {
-  local step="$1" manifest="$2" state last run outcome code failed="" open="" sel rc=0 f r paths keep srun rdir unpinned cfg
-  local _plan_info
+  local step="$1" manifest="$2" state sel rc=0 f r srun rdir unpinned cfg
+  local _plan_info _plan_failed="" _plan_open="" _plan_flaky="" _plan_lockpath=""
   local -A reason=()
   state="$(devbox_map_state "$step" "${PLAN_RCTX[$step]}")"
   case "$state" in
-    none) _plan_why="no map"; return 1 ;;
+    none) _plan_why="no map" _plan_code=no-map _plan_soft=1; return 1 ;;
     bad)
       echo "devbox verify: the map of step $step could not be read, so the step runs in full" >&2
-      _plan_why="its map could not be read"; return 1 ;;
+      _plan_why="its map could not be read" _plan_code=no-map _plan_soft=1; return 1 ;;
   esac
   # The collection rules are compared with the step's last full run, the run
   # that last let its runner decide what it collects. With that run's
@@ -1577,44 +1921,93 @@ _devbox_plan_select() {
     cfg="$(_devbox_plan_config_changed "$step" "$manifest" "$rdir/$srun.files" "$unpinned")" || return 2
     if [ -n "$cfg" ]; then
       _plan_why="$cfg, a configuration of its runner, changed since its last full run $srun"
+      _plan_code=runner-config _plan_first="$cfg" _plan_soft=1
       return 1
     fi
   fi
-  last="$(devbox_record_last_of "$step" "$_plan_branch")" || return 2
-  if [ -n "$last" ]; then
-    read -r run outcome code <<<"$last"
-    if [ "$outcome" = fail ]; then
-      failed="$(_devbox_plan_failed_files "$run" "$step")" || return 2
-      open="$(devbox_record_open_files "$run" "$step" | _devbox_plan_own_tests "$step")" || return 2
-      if [ -z "$open" ]; then
-        [ "$code" = 1 ] && [ -n "$failed" ] || return 1
-      fi
-    fi
-  fi
-  _devbox_plan_lock_info "$step" "$manifest" || return
+  _devbox_plan_last_failed "$step" || return
+  _devbox_plan_lock_info "$step" "$manifest" || { rc=$?; [ "$rc" != 1 ] || _plan_soft=1; return "$rc"; }
   sel="$(devbox_map_select "$step" "$manifest" "${PLAN_RCTX[$step]}" "${PLAN_MAP_BASE[$step]}" "$PLAN_MAP_SETUP_KEY" \
     "$PLAN_UNPINNED" "$_plan_info")" || rc=$?
   case "$rc" in
     0) ;;
-    3) _plan_why="its map was traced under another config, trace format, step line or forwarded value"; return 1 ;;
+    3) _plan_why="its map was traced under another config, trace format, step line or forwarded value" _plan_code=no-map _plan_soft=1; return 1 ;;
     *) echo "devbox verify: the map of step $step could not be read, so the step runs in full" >&2
-       _plan_why="its map could not be read"; return 1 ;;
+       _plan_why="its map could not be read" _plan_code=no-map _plan_soft=1; return 1 ;;
   esac
   while IFS=$'\t' read -r f r; do
     [ -z "$f" ] || reason[$f]="$r"
   done <<<"$sel"
-  if [ -n "$failed$open" ]; then
+  # The path that selected a partial file is the first input of the step that
+  # changed since the run it passed in.
+  if [ "${#_plan_noisy[@]}" -gt 0 ]; then
+    while IFS=$'\t' read -r f r; do
+      [ "${reason[$f]-}" != partial ] || _plan_fpath[$f]="${_plan_noisy[$r]-}"
+    done < <(_devbox_map_awk "$step" "${PLAN_RCTX[$step]}" 'function report(   i) { for (i = 1; i <= m_nf; i++) if (m_fpart[m_file[i]] == "partial") print m_file[i] "\t" m_frun[m_file[i]] }')
+  fi
+  while IFS= read -r f; do
+    [ -z "$f" ] || [ -n "${reason[$f]+x}" ] || reason[$f]="$(_devbox_plan_miss_reason "$step" "$f")"
+  done <<<"${_plan_added[$step]-}"
+  while IFS= read -r f; do
+    [ -z "$f" ] || [ -n "${reason[$f]+x}" ] || reason[$f]=new
+  done <<<"$_plan_new"
+  _devbox_plan_select_finish "$step" "$manifest"
+}
+
+# Set _plan_failed, _plan_open and _plan_flaky to the failed test files of step
+# $1's newest result on this branch, those still running when it ended, and
+# those that passed on their retry alone. Returns 1 for a
+# crash, a failed result that names no file, which leaves no file to run, and
+# 2 when the record cannot be read.
+_devbox_plan_last_failed() {
+  local run outcome code
+  _plan_failed="" _plan_open="" _plan_flaky=""
+  [ -n "${_plan_last[$1]-}" ] || return 0
+  read -r run outcome code <<<"${_plan_last[$1]}"
+  _plan_flaky="$(devbox_record_flaky_files "$run" "$1")" || return 2
+  [ "$outcome" = fail ] || return 0
+  _plan_failed="$(_devbox_plan_failed_files "$run" "$1")" || return 2
+  _plan_open="$(devbox_record_open_files "$run" "$1" | _devbox_plan_own_tests "$1")" || return 2
+  [ -z "$_plan_open" ] || return 0
+  { [ "$code" = 1 ] && [ -n "$_plan_failed" ]; } || { _plan_code=crash; return 1; }
+}
+
+# Print why test file $2 of step $1 has no stored pass, as --plan shows it.
+_devbox_plan_miss_reason() {
+  local code path
+  IFS=$'\t' read -r code path <<<"${_st_miss[$1$'\t'$2]-no-trace$'\t'-}"
+  case "$code" in
+    no-trace) echo "no trace" ;;
+    read|lock|runner-config) if [ "$path" = - ]; then echo "$code"; else echo "$code $path"; fi ;;
+    *) echo "$code" ;;
+  esac
+}
+
+# The end of a selection, over reason[<file>] of the caller: add the failed and
+# the unfinished files, drop each other file whose content has a stored pass,
+# and keep those the runner may be given.
+_devbox_plan_select_finish() {
+  local step="$1" manifest="$2" f r paths keep dropped=0
+  for f in "${!reason[@]}"; do
+    [ -n "${PLAN_HIT[$step$'\t'$f]+x}" ] || continue
+    unset 'reason[$f]'
+    dropped=1 PLAN_BORROWED[$step]=1
+  done
+  if [ -n "$_plan_failed$_plan_open" ]; then
     paths="$(awk "$_DEVBOX_PLAN_AWK_PATH"'{ print path_of($0) }' "$manifest")" || return 2
     while IFS=$'\t' read -r r f; do
       [ -n "$f" ] || continue
       grep -Fxq -- "$f" <<<"$paths" || continue
       [ "${reason[$f]-}" = changed ] || reason[$f]="$r"
       case $'\n'"$_plan_tests"$'\n' in *$'\n'"$f"$'\n'*) ;; *) _plan_tests+="${_plan_tests:+$'\n'}$f" ;; esac
-    done < <(awk '$0 != "" { print "failed\t" $0 }' <<<"$failed"; awk '$0 != "" { print "unfinished\t" $0 }' <<<"$open")
+    done < <(awk '$0 != "" { print "failed\t" $0 }' <<<"$_plan_failed"; awk '$0 != "" { print "unfinished\t" $0 }' <<<"$_plan_open")
   fi
-  while IFS= read -r f; do
-    [ -z "$f" ] || [ -n "${reason[$f]+x}" ] || reason[$f]=new
-  done <<<"$_plan_new"
+  for f in "${!reason[@]}"; do
+    PLAN_DIRTY[$step$'\t'$f]=1
+    case "${reason[$f]}"$'\n'"$_plan_flaky"$'\n' in "no trace"$'\n'*|*"no trace"$'\n'*)
+      [[ $'\n'"$_plan_flaky"$'\n' != *$'\n'"$f"$'\n'* ]] || reason[$f]=flaky ;;
+    esac
+  done
   # The map holds what the runner ran on a full run, and a vitest config can
   # include a test file from outside the step's dir=, which no file argument
   # of that runner can name.
@@ -1626,59 +2019,268 @@ _devbox_plan_select() {
       case $'\n'"$_plan_shard"$'\n' in *$'\n'"$f"$'\n'*) ;; *) continue ;; esac
     fi
     _plan_freason[$f]="${reason[$f]}"
+    [[ "${reason[$f]}" != partial || "${_st_miss[$step$'\t'$f]-}" != partial$'\t'* ]] || : "${_plan_fpath[$f]:=${_st_miss[$step$'\t'$f]#*$'\t'}}"
     _plan_files+="$f"$'\n'
   done <<<"$keep"
   if [ -z "$_plan_files" ]; then
-    _plan_reason="no test read a changed file"
+    _plan_reason="no test read a changed file" _plan_code=no-change
+    [ "$dropped" = 0 ] || _plan_reason="every changed test file has a pass on this content" _plan_code=stored-pass
     return 10
   fi
   _plan_files="$(printf '%s' "$_plan_files" | LC_ALL=C sort)"$'\n'
   _plan_reason="selected $(grep -c . <<<"$_plan_files") of $(grep -c . <<<"$_plan_tests") test files"
 }
 
-# Set _plan_reason for step $1 that runs in full under DEVBOX_RERUN=changed.
+# Select for the runner step $1 whose map cannot, from the stored passes alone:
+# each test file runs but those whose content has one. It needs a full run of a
+# live branch under the same map base whose runner configuration is this
+# tree's, because that run let the runner decide what it collects: a file it
+# was given by name and did not run stays out. Returns as _devbox_plan_select,
+# and 1 when no file has a pass, since a full run is then the same work.
+_devbox_plan_store_select() {
+  local step="$1" manifest="$2" run branch tree="" cfg config="" f all n=0 roster=""
+  local _plan_failed="" _plan_open="" _plan_flaky="" keepcode="$_plan_code"
+  local -A reason=()
+  [ -n "${_st_full[$step]-}" ] || return 1
+  _devbox_plan_last_failed "$step" || return
+  while IFS=$'\t' read -r run branch; do
+    [ -n "$run" ] || continue
+    f="$_plan_tmp/tree.$run"
+    [ -e "$f" ] || devbox_pass_tree "$run" "$f.unpinned" >"$f" || continue
+    cfg="$(_devbox_plan_config_changed "$step" "$manifest" "$f" "$f.unpinned")" || return 2
+    [ -z "$cfg" ] || { config="${config:-${cfg%%$'\n'*}}"; continue; }
+    roster="$(devbox_pass_roster "$step" "$branch")" || continue
+    tree="$f"
+    break
+  done <<<"${_st_full[$step]}"
+  if [ -z "$tree" ]; then
+    [ -z "$config" ] || _plan_code=runner-config _plan_first="$config"
+    return 1
+  fi
+  all="$(awk "$_DEVBOX_PLAN_AWK_PATH"'
+    phase == "cur" { cur[path_of($0)] = 1; next }
+    phase == "old" { old[path_of($0)] = 1; next }
+    $0 == "" || !($0 in cur) || ($0 in put) { next }
+    phase == "known" { put[$0] = 1; print; next }
+    !($0 in old) { put[$0] = 1; print }' phase=cur "$manifest" phase=old "$tree" \
+    phase=known <(printf '%s\n%s' "$roster" "${_st_own[$step]-}") phase=rule <(printf '%s\n' "$_plan_tests") | LC_ALL=C sort)" || return 2
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if [ -n "${PLAN_HIT[$step$'\t'$f]+x}" ]; then n=$((n + 1)); else reason[$f]="$(_devbox_plan_miss_reason "$step" "$f")"; fi
+  done <<<"$all"
+  [ "$n" -gt 0 ] || { _plan_code="$keepcode"; return 1; }
+  _plan_tests="$all" PLAN_BORROWED[$step]=1
+  _devbox_plan_select_finish "$step" "$manifest"
+}
+
+# Set _plan_reason for step $1 that runs in full under DEVBOX_RERUN=changed, and
+# _plan_code and _plan_first, which the record keeps, when no earlier part of
+# the plan set them. The nearest stored pass names the cause; with none, the
+# newest pass of the records does.
 _devbox_plan_run_reason() {
-  local step="$1" manifest="$2" last run outcome code dir shared changed
-  last="$(devbox_record_last_of "$step" "$_plan_branch")" || return 1
-  if [ -n "$last" ]; then
-    read -r run outcome code <<<"$last"
+  local step="$1" manifest="$2" run outcome code dir shared changed cause="" path="" all="" unpinned=/dev/null
+  [ -n "${PLAN_LEARNED[$step]+x}${STEP_INPUTS[$step]-}" ] || all=1
+  [ -z "${_st_near[$step]-}" ] || IFS=$'\t' read -r _ _ cause path <<<"${_st_near[$step]}"
+  [ -z "${_plan_last[$step]-}" ] || [ -n "${STEP_RUNNER[$step]-}" ] || [[ "${_plan_last[$step]}" != *" fail "* ]] || cause=""
+  # A map is absent because its base is new, and the base names what changed.
+  case "$_plan_code/$cause" in
+    /?*|no-map/config|no-map/step-line|no-map/client-version|no-map/forward) _plan_code="$cause" ;;
+  esac
+  [ -n "$_plan_first" ] || [ "$path" = - ] || _plan_first="$path"
+  if [ -n "${_plan_last[$step]-}" ]; then
+    read -r run outcome code <<<"${_plan_last[$step]}"
     if [ "$outcome" = fail ]; then
       _plan_reason="failed in run $run with code $code"
+      if [ -z "${STEP_RUNNER[$step]-}" ]; then _plan_code=failed; else _plan_code="${_plan_code:-crash}"; fi
       return 0
     fi
   fi
-  run="$(devbox_record_last_pass_of "$step")" || return 1
+  run="${_plan_passed[$step]-}"
   if [ -z "$run" ]; then
     _plan_reason="no earlier pass"
+    [ -n "$_plan_code" ] || _plan_code=no-pass
     return 0
   fi
   dir="$(devbox_record_dir)" || return 1
   if [ ! -r "$dir/$run.files" ]; then
     _plan_reason="key changed since run $run"
+    [ -n "$_plan_code" ] || _plan_code=no-pass
     return 0
   fi
   shared="$(_devbox_plan_diff <(_devbox_plan_shared_of "$dir/$run.files") <(_devbox_plan_shared_of "$manifest"))" || return 1
   changed="$(_devbox_plan_diff <(_devbox_plan_inputs_of "$dir/$run.files" "$step") \
     <(_devbox_plan_inputs_of "$manifest" "$step"))" || return 1
+  if _devbox_plan_digest_step "$step"; then
+    [ ! -r "$dir/$run.unpinned" ] || unpinned="$dir/$run.unpinned"
+    changed="$(_devbox_plan_sift "$unpinned" "" <<<"$changed")" || return 1
+  fi
   if [ -n "$shared" ]; then
     _plan_reason="shared inputs changed: $(grep -c . <<<"$shared") files"
+    [ -n "$_plan_code" ] || _plan_code="shared-inputs"
+    [ -n "$_plan_first" ] || _plan_first="$(_devbox_plan_first "$shared")"
   elif [ -n "$changed" ]; then
     _plan_reason="inputs changed: $(grep -c . <<<"$changed") files"
+    [ -n "$_plan_code" ] || _plan_code="inputs${all:+-all}"
+    [ -n "$_plan_first" ] || _plan_first="$(_devbox_plan_first "$changed")"
   else
     _plan_reason="config, client version, step line, setup or forwarded env changed since run $run"
+    [ -n "$_plan_code" ] || _plan_code="$(_devbox_plan_base_cause "$dir/$run" "$manifest")" || return 1
   fi
+}
+
+# Print which part of a key differs from that of the record <dir>/<run> $1,
+# when no input does: config, client-version, setup, or step-line and forward,
+# which the .devbox/steps line of the manifests tells apart.
+_devbox_plan_base_cause() {
+  local f
+  for f in "${DEVBOX_CONFIG#"$PWD"/}" .devbox/config.env; do
+    [ "$(_devbox_plan_line_of "$1.files" "$f")" = "$(_devbox_plan_line_of "$2" "$f")" ] || { echo config; return 0; }
+  done
+  if [ -r "$1.record" ] && [ "$(awk -F'\t' '$1 == "client" { print $2; exit }' "$1.record")" != "$_plan_version" ]; then echo client-version; return 0; fi
+  [ "$(_devbox_plan_setup_lines "$1.files")" = "$(_devbox_plan_setup_lines "$2")" ] || { echo setup; return 0; }
+  if [ "$(_devbox_plan_line_of "$1.files" .devbox/steps)" != "$(_devbox_plan_line_of "$2" .devbox/steps)" ]; then echo step-line; else echo forward; fi
+}
+_devbox_plan_line_of() { PLAN_PATH="$2" awk "$_DEVBOX_PLAN_AWK_PATH"'path_of($0) == ENVIRON["PLAN_PATH"]' "$1"; }
+
+# Print the options of devbox_pass_match for the mode $2, `all` or `files`,
+# and the steps after it, over the manifest $1.
+_devbox_plan_store_options() {
+  local manifest="$1" mode="$2" step p
+  local -a shared
+  shift 2
+  printf 'now\t%s\t%s\t%s\t%s\t%s\n' "$PLAN_CFG_ID" "$PLAN_FWD_ID" "$PLAN_VERSION" "$PLAN_SLOT" "$mode"
+  _devbox_pass_live "$PLAN_SLOT" || return 1
+  _devbox_plan_setup_lines "$manifest" | awk '{ print "lock\t" $0 }'
+  read -ra shared <<<"${DEVBOX_SHARED_INPUTS:-}"
+  for p in "${shared[@]}"; do printf 'shared\t%s\n' "$p"; done
+  for step in "$@"; do
+    printf 'step\t%s\t%s\t%s\t%s\t%s\t%s\n' "$step" "${PLAN_MAP_BASE[$step]:0:16}" "${PLAN_BASE[$step]:0:16}" \
+      "${PLAN_TRACE_BASE[$step]:0:16}" "${STEP_RUNNER[$step]:--}" "${STEP_DIR[$step]:--}"
+    while IFS= read -r p; do [ -z "$p" ] || printf 'pat\t%s\t%s\n' "$step" "$p"; done <<<"${STEP_INPUTS[$step]-}"
+    while IFS= read -r p; do [ -z "$p" ] || printf 'whole\t%s\t%s\n' "$step" "$p"; done < <(_devbox_plan_whole "$step")
+    ! _devbox_plan_digest_step "$step" || printf 'digest\t%s\n' "$step"
+  done
+}
+
+# The most lock states of other passes one plan compares with its own. Each
+# costs a read of two lock files, and the passes of this branch come first.
+DEVBOX_PASS_LOCKS=8
+
+# Print what the lock state $1, the setup lines of a stored pass joined by
+# \002, changes in this tree, as the `v*` lines of devbox_pass_match, and for
+# the vitest steps in _plan_vsteps whether their main process loads a changed
+# package. $2 holds the setup lines of this tree.
+_devbox_plan_lock_state() {
+  local v="$1" manifest="$3" line p res rc names="" kind=same step fam
+  local -A old=() new=()
+  while IFS= read -r line; do [ -z "$line" ] || old[$(awk "$_DEVBOX_PLAN_AWK_PATH"'{ print path_of($0) }' <<<"$line")]="$line"; done <<<"${v//$'\002'/$'\n'}"
+  while IFS= read -r line; do [ -z "$line" ] || new[$(awk "$_DEVBOX_PLAN_AWK_PATH"'{ print path_of($0) }' <<<"$line")]="$line"; done <<<"$2"
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    [ "${old[$p]-}" != "${new[$p]-}" ] || continue
+    if ! [[ "${old[$p]-}" =~ ^[0-9a-f]{64}\ \  ]] || [ -z "${new[$p]-}" ] || ! _devbox_plan_lock_res "$p" "${old[$p]:0:64}"; then
+      printf 'vknown\t%s\tbad\n' "$v" >>"$4"
+      return 0
+    fi
+    res="$_plan_lres"
+    [ -n "$res" ] || continue
+    kind="diff"
+    case "${p##*/}" in uv.lock) fam=python ;; *) fam=node ;; esac
+    printf 'vlock\t%s\t%s\t%s\n' "$v" "$fam" "$p" >>"$4"
+    names+="$(sed -n 's/^name //p' <<<"$res")"$'\n'
+  done < <(printf '%s\n' "${!old[@]}" "${!new[@]}" | LC_ALL=C sort -u)
+  printf 'vknown\t%s\t%s\n' "$v" "$kind" >>"$4"
+  while IFS= read -r p; do [ -z "$p" ] || printf 'vpkg\t%s\t%s\n' "$v" "$p" >>"$4"; done <<<"$names"
+  [ -n "${names//$'\n'/}" ] || return 0
+  for step in "${_plan_vsteps[@]}"; do
+    rc=0
+    _devbox_plan_main_loads "$step" "$manifest" <<<"$names" || rc=$?
+    [ "$rc" = 0 ] || printf 'vmain\t%s\t%s\n' "$step" "$v" >>"$4"
+  done
+}
+
+# Answer the `want` lines of _plan_tmp/match for the manifest $1: the `v*`
+# lines of each lock state go to _plan_tmp/states, and the steps that asked to
+# the caller's array `again`, which stays empty with no such line.
+_devbox_plan_store_states() {
+  local manifest="$1" cur v step
+  local -A states=() asked=()
+  while IFS=$'\t' read -r _ step v; do
+    [ -n "${asked[$step]+x}" ] || { asked[$step]=1; again+=("$step"); }
+    # Bash takes no empty key: a pass on a tree with no lock file matches no
+    # tree that has one.
+    { [ -z "$v" ] || [ "${#states[@]}" -ge "$DEVBOX_PASS_LOCKS" ]; } || states[$v]=1
+  done < <(grep "^want"$'\t' "$_plan_tmp/match")
+  : >"$_plan_tmp/states"
+  [ "${#again[@]}" -gt 0 ] || return 0
+  local -a _plan_vsteps=()
+  for step in "${again[@]}"; do [ "${STEP_RUNNER[$step]-}" != vitest ] || _plan_vsteps+=("$step"); done
+  cur="$(_devbox_plan_setup_lines "$manifest")" || return 1
+  for v in "${!states[@]}"; do
+    _devbox_plan_lock_state "$v" "$cur" "$manifest" "$_plan_tmp/states"
+  done
+}
+
+# Compare the stored passes with the manifest $1 for the steps after it, into
+# _st_carry, _st_near, _st_miss, _st_own, _st_full, PLAN_HIT and PLAN_PASS_GEN.
+_devbox_plan_store_load() {
+  local manifest="$1" a
+  local -a again=()
+  shift
+  _devbox_plan_store_options "$manifest" all "$@" >"$_plan_tmp/options" || return 1
+  devbox_pass_match "$_plan_tmp/options" "$manifest" "$PLAN_UNPINNED" >"$_plan_tmp/match" || return 1
+  _devbox_plan_store_read "$_plan_tmp/match"
+  _devbox_plan_store_states "$manifest" || return 1
+  [ "${#again[@]}" -gt 0 ] || return 0
+  { _devbox_plan_store_options "$manifest" files "${again[@]}" && cat "$_plan_tmp/states"; } >"$_plan_tmp/options" || return 1
+  for a in "${!_st_miss[@]}"; do
+    case " ${again[*]} " in *" ${a%%$'\t'*} "*) unset '_st_miss[$a]' ;; esac
+  done
+  devbox_pass_match "$_plan_tmp/options" "$manifest" "$PLAN_UNPINNED" >"$_plan_tmp/match" || return 1
+  _devbox_plan_store_read "$_plan_tmp/match"
+}
+_devbox_plan_store_read() {
+  local kind step a b c d
+  while IFS=$'\t' read -r kind step a b c d; do
+    case "$kind" in
+      gen) PLAN_PASS_GEN[$step]="$a" ;;
+      carry) _st_carry[$step]="$a $b $c" ;;
+      near) _st_near[$step]="$a"$'\t'"$b"$'\t'"$c"$'\t'"$d" ;;
+      hit) PLAN_HIT[$step$'\t'$a]="$b" ;;
+      miss) _st_miss[$step$'\t'$a]="$b"$'\t'"$c" ;;
+      own) _st_own[$step]+="$a"$'\n' ;;
+      full) _st_full[$step]+="$a"$'\t'"$b"$'\n' ;;
+    esac
+  done <"$1"
+}
+
+# Set _plan_fcode and _plan_fp to the machine reason of the selected file $1
+# whose shown reason is $2, and the path that selected it.
+_devbox_plan_file_code() {
+  _plan_fcode="${2%% *}" _plan_fp=-
+  case "$2" in
+    changed) _plan_fp="$1" ;;
+    "no trace") _plan_fcode=no-trace ;;
+    partial) _plan_fp="${_plan_fpath[$1]:--}" ;;
+    "read "*|"lock "*|"runner-config "*) _plan_fp="${2#* }" ;;
+  esac
 }
 
 # Print the plan of section 5.6 for the rerun setting $1 (changed or full) over
 # the manifest $2 (devbox_sync_manifest's lines): one `step` line per step,
-# then the `file`, `test`, `memory`, `cgroup`, `workers` and `collect` lines. With step names after $2, only those are
-# planned, and an `after` name that is not planned is dropped, because that
+# then the `file`, `test`, `memory`, `cgroup`, `workers`, `retry` and `collect` lines. With step names
+# after $2, only those are planned, and an `after` name that is not planned is dropped, because that
 # step never runs and the runner would wait on it forever.
 #
 # A step line asks for a trace (`1` in its last field) when a runner step
 # runs, and when a step without `inputs=` runs with no valid trace (D2, D4). The plan never says `related`: `vitest related`
 # answered "No test files found" with exit 0, so a pass of no test could reach
 # a record (D3).
+#
+# For the record it fills PLAN_KIND, PLAN_CODE and PLAN_FIRSTDIFF per step, and
+# PLAN_FCODE and PLAN_FPATH per selected file (devbox_plan_reasons). For the
+# pass store it fills PLAN_HIT, PLAN_DIRTY, PLAN_CLEAN, PLAN_TESTS, PLAN_BY,
+# PLAN_PASS_ID and PLAN_PASS_GEN (devbox_plan_store).
 #
 # It also fills PLAN_STEPS, PLAN_ACTION, PLAN_MODE, PLAN_TRACE, PLAN_NFILES,
 # PLAN_REASON, PLAN_FREASON (`<step><TAB><path>` to a file's reason), PLAN_BASE,
@@ -1688,15 +2290,149 @@ _devbox_plan_run_reason() {
 # stdout sent to a file, never inside $( ), where those variables would end
 # with the subshell.
 #
+# A step name after $2 may end in `*`, for every step whose name starts with
+# what stands before it. PLAN_ASK_FILES, one path per line, plans exactly those
+# test files, each in the step that owns it, beside the named steps, whatever
+# carries. PLAN_ASK_FAILED=1 plans the failed and unfinished test files of this
+# branch's newest record and its failed steps with no runner. PLAN_NAMED is then
+# the test files of each such step, and PLAN_NOTHING says why the plan is empty.
+# The record of such a step says `shard`: it ran a part of the test files.
+#
 # Returns 2 with a line for a rerun value or a step name it does not know, and
 # 1 with a line when a part of a key cannot be read: a key that left out what
 # it could not read would carry a pass written under other inputs.
 devbox_plan_build() {
-  local rerun="$1" manifest="$2" step var action key run after a b64 f mode trace rc
+  local rc=0 _plan_tmp
+  _plan_tmp="$(mktemp -d)" || { echo "devbox verify: mktemp -d failed, so no plan was made" >&2; return 1; }
+  _devbox_plan_build_in "$@" || rc=$?
+  rm -rf -- "$_plan_tmp"
+  return "$rc"
+}
+# Set the caller's steps to the steps named after $0, in the order given and
+# each once, or to every step of the gate when nothing is named.
+_devbox_plan_steps() {
+  local name step hit
+  steps=()
+  for name in "$@"; do
+    hit=""
+    for step in "${STEP_NAMES[@]}"; do
+      case "$name" in
+        *'*') [[ "$step" == "${name%'*'}"* ]] || continue ;;
+        *) [ "$step" = "$name" ] || continue ;;
+      esac
+      hit=1
+      case " ${steps[*]-} " in *" $step "*) ;; *) steps+=("$step") ;; esac
+    done
+    [ -n "$hit" ] || { echo "devbox verify: no step named '$name' in this gate" >&2; return 2; }
+  done
+  [ "$#" -gt 0 ] || [ -n "${PLAN_ASK_FILES:-}" ] || [ "${PLAN_ASK_FAILED:-0}" = 1 ] || steps=("${STEP_NAMES[@]}")
+}
+
+# Set PLAN_NAMED for each test file of PLAN_ASK_FILES in the step that owns it:
+# of the runner steps whose test files hold it, those the caller's steps name,
+# then those whose map holds it, else those with the longest dir=, and of
+# several, those whose inputs= holds it. Returns 2 with a line for a path that
+# no step owns.
+_devbox_plan_ask_files() {
+  local manifest="$1" f step kind out best
+  local _plan_tests _plan_new
+  local -a own part
+  local -A tests=()
+  for step in "${STEP_NAMES[@]}"; do
+    [ -n "${STEP_RUNNER[$step]-}" ] || continue
+    _devbox_plan_test_sets "$step" "$manifest" \
+      || { echo "devbox verify: could not list the test files of step $step, so no plan was made" >&2; return 1; }
+    tests[$step]=$'\n'"$_plan_tests"$'\n'
+  done
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    own=()
+    for step in "${STEP_NAMES[@]}"; do
+      [[ "${tests[$step]-}" != *$'\n'"$f"$'\n'* ]] || own+=("$step")
+    done
+    if [ "${#own[@]}" -eq 0 ]; then
+      out="no runner step of this gate runs it"
+      [ -n "$(_devbox_plan_line_of "$manifest" "$f")" ] || out="the sync sends no such file"
+      echo "devbox verify: --file names $f, and $out" >&2
+      return 2
+    fi
+    for kind in asked map dir inputs; do
+      [ "${#own[@]}" -gt 1 ] || break
+      part=() best=-1
+      for step in "${own[@]}"; do
+        case "$kind" in
+          asked) case " ${ask_steps[*]-} " in *" $step "*) part+=("$step") ;; esac ;;
+          map) [[ $'\n'"${_plan_mapfiles[$step]}"$'\n' != *$'\n'"$f"$'\n'* ]] || part+=("$step") ;;
+          dir)
+            out="${STEP_DIR[$step]-}"
+            [ "${#out}" -ge "$best" ] || continue
+            [ "${#out}" -eq "$best" ] || part=()
+            best="${#out}" part+=("$step") ;;
+          inputs)
+            [ -n "${STEP_INPUTS[$step]-}" ] || continue
+            [ -z "$(_devbox_plan_match <(printf '%064d  %s\n' 0 "$f") "${STEP_INPUTS[$step]}")" ] || part+=("$step") ;;
+        esac
+      done
+      [ "${#part[@]}" -eq 0 ] || own=("${part[@]}")
+    done
+    for step in "${own[@]}"; do
+      case $'\n'"${PLAN_NAMED[$step]-}" in *$'\n'"$f"$'\n'*) ;; *) PLAN_NAMED[$step]+="$f"$'\n' ;; esac
+      _plan_ask_why[$step$'\t'$f]=named
+    done
+  done <<<"$PLAN_ASK_FILES"
+}
+
+# Set PLAN_NAMED, and the caller's _plan_ask_run for a step that runs as a
+# whole, from the newest record of this branch. A failed runner step that names
+# no failed or unfinished file crashed, so it runs as a whole too: with no file
+# to run, a red gate would answer "nothing to run".
+_devbox_plan_ask_failed() {
+  local manifest="$1" file run kind step f paths left=""
+  local -A seen=()
+  [ "$_plan_branch" != - ] || { echo "devbox verify: --failed reads the newest record of this branch, and a detached HEAD has none; name the files with --file" >&2; return 2; }
+  file="$(devbox_record_newest "$_plan_branch")" || { echo "devbox verify: could not read the records, so no plan was made" >&2; return 1; }
+  if [ -z "$file" ] || [ "$(awk -F'\t' '$1 == "branch" { print $2; exit }' "$file")" != "$_plan_branch" ]; then
+    PLAN_NOTHING="branch $_plan_branch has no record of a gate"
+    return 0
+  fi
+  run="${file##*/}" run="${run%.record}"
+  paths="$(awk "$_DEVBOX_PLAN_AWK_PATH"'{ print path_of($0) }' "$manifest")" || return 1
+  while IFS=$'\t' read -r kind step f; do
+    # The reach budget of a gate has no command and no test file.
+    if [ "$step" = reach-budget ] && [ -z "${STEP_CMD[$step]+x}" ]; then
+      echo "devbox verify: run $run is over its reach budget, which --failed does not check; devbox reach --hubs --check does" >&2
+      continue
+    fi
+    [ -n "${STEP_CMD[$step]+x}" ] || { left+=" step $step"; continue; }
+    if [ "$kind" = step ] || [ -z "${STEP_RUNNER[$step]-}" ]; then
+      [ -n "${seen[$step]-}" ] || _plan_ask_run[$step]="$run"
+      continue
+    fi
+    seen[$step]=1
+    if [ -z "$(printf '%s\n' "$f" | _devbox_plan_own_tests "$step")" ] || ! grep -Fxq -- "$f" <<<"$paths"; then
+      left+=" $f"
+      continue
+    fi
+    PLAN_NAMED[$step]+="$f"$'\n'
+    _plan_ask_why[$step$'\t'$f]="$kind"
+  done < <(awk -F'\t' '
+    $1 == "file" && $5 == "fail" { print "failed\t" $2 "\t" $4 }
+    $1 == "file" && $5 == "open" { print "unfinished\t" $2 "\t" $4 }
+    $1 == "step" && $4 == "fail" { s[++n] = $2 }
+    END { for (i = 1; i <= n; i++) print "step\t" s[i] "\t-" }' "$file")
+  [ -z "$left" ] || echo "devbox verify: run $run failed on what this checkout no longer holds, so --failed leaves it out:$left" >&2
+  PLAN_NOTHING="run $run, the newest record of branch $_plan_branch, holds no failed step and no failed or unfinished test file to run"
+}
+_devbox_plan_build_in() {
+  local rerun="$1" manifest="$2" step var action key run after a b b64 f mode trace rc
   local _plan_version _plan_config _plan_forward _plan_files _plan_reason _plan_why _plan_tests _plan_new _plan_shard _plan_branch _plan_narrow_why
+  local _plan_code _plan_first _plan_soft _plan_compared _plan_fcode _plan_fp _plan_lres="" kind
+  local -A _plan_last=() _plan_passed=() _plan_keyrun=() _plan_lcache=() _plan_lcode=() _plan_vmain=() _plan_vcode=() _plan_noisy=() _plan_fpath=() \
+    _plan_added=() _st_carry=() _st_near=() _st_miss=() _st_own=() _st_full=() count=()
   local shard_step="" shard_i="" shard_n="" collect
-  local -a steps afters step_lines=() file_lines=() test_lines=() memory_lines=() cgroup_lines=() workers_lines=() collect_lines=()
-  local -A _plan_freason=() _plan_mapfiles=() _plan_uncollected=()
+  local -a steps afters step_lines=() file_lines=() test_lines=() memory_lines=() cgroup_lines=() workers_lines=() retry_lines=() collect_lines=()
+  local -A _plan_freason=() _plan_mapfiles=() _plan_uncollected=() _plan_ask_why=() _plan_ask_run=()
+  local -a ask_steps=()
   shift 2
   case "$rerun" in
     changed|full) ;;
@@ -1708,26 +2444,26 @@ devbox_plan_build() {
       return 1
     }
   done
-  if [ "$#" -gt 0 ]; then
-    for step in "$@"; do
-      [ -n "${STEP_CMD[$step]+x}" ] || { echo "devbox verify: no step named '$step' in this gate" >&2; return 2; }
-    done
-    steps=("$@")
-  else
-    steps=("${STEP_NAMES[@]}")
-  fi
+  declare -gA PLAN_NAMED=()
+  # shellcheck disable=SC2034 # devbox-verify prints it
+  PLAN_NOTHING=""
+  _devbox_plan_steps "$@" || return 2
   if [ -n "${PLAN_SHARD:-}" ]; then
     read -r shard_step shard_i shard_n <<<"$PLAN_SHARD"
-    if [ "${#steps[@]}" -ne 1 ] || [ "${steps[0]}" != "$shard_step" ]; then
-      echo "devbox verify: --shard runs one step, named once with --step" >&2; return 2
-    fi
-    # `devbox ci matrix` gives a step with no runner the one shard 1/1, and CI
-    # passes each entry's shard as it stands, so every lint and type check job
-    # once exited 2 here. One shard of one is the whole step, as --step alone.
-    if [ -z "${STEP_RUNNER[$shard_step]-}" ]; then
-      [ "$shard_i/$shard_n" = 1/1 ] \
-        || { echo "devbox verify: --shard splits the test files of a runner step, and step $shard_step has no runner=" >&2; return 2; }
+    # `devbox ci matrix` gives a step with no runner, and a group of them, the
+    # one shard 1/1, and CI passes each entry's shard as it stands, so every
+    # lint and type check job once exited 2 here. One shard of one is the whole
+    # step, as --step alone.
+    a=""
+    for step in "${steps[@]}"; do [ -z "${STEP_RUNNER[$step]-}" ] || a="$step"; done
+    if [ -z "$a" ] && [ "$#" -eq 1 ] && [ "$shard_i/$shard_n" = 1/1 ]; then
       PLAN_SHARD="" shard_step=""
+    elif [ "$#" -ne 1 ] || [ "${#steps[@]}" -ne 1 ]; then
+      echo "devbox verify: --shard runs one step, named once with --step" >&2; return 2
+    elif [ -z "$a" ]; then
+      echo "devbox verify: --shard splits the test files of a runner step, and step ${steps[0]} has no runner=" >&2; return 2
+    else
+      shard_step="${steps[0]}"
     fi
   fi
   [ -r "$manifest" ] || { echo "devbox verify: could not read the file list $manifest, so no plan was made" >&2; return 1; }
@@ -1740,13 +2476,15 @@ devbox_plan_build() {
 
   declare -ga PLAN_STEPS=("${steps[@]}")
   declare -gA PLAN_ACTION=() PLAN_MODE=() PLAN_TRACE=() PLAN_NFILES=() PLAN_REASON=() PLAN_FREASON=() \
-    PLAN_BASE=() PLAN_MAP_BASE=() PLAN_TRACE_BASE=() PLAN_CTX=() PLAN_RCTX=() PLAN_LEARNED=() PLAN_SETUP_READ=()
+    PLAN_BASE=() PLAN_MAP_BASE=() PLAN_TRACE_BASE=() PLAN_CTX=() PLAN_RCTX=() PLAN_LEARNED=() PLAN_SETUP_READ=() \
+    PLAN_KIND=() PLAN_CODE=() PLAN_FIRSTDIFF=() PLAN_FCODE=() PLAN_FPATH=() \
+    PLAN_HIT=() PLAN_DIRTY=() PLAN_PASS_GEN=() PLAN_PASS_ID=() PLAN_BY=() PLAN_RUN_TARGET=() PLAN_TESTS=() PLAN_CLEAN=() PLAN_TAINTED=() PLAN_BORROWED=()
   PLAN_SETUP_KEY="$(_devbox_plan_setup_key "$manifest")" \
     || { echo "devbox verify: could not compute the setup key, so no plan was made" >&2; return 1; }
   PLAN_MAP_SETUP_KEY="$(_devbox_plan_map_setup_key "$manifest")" \
     || { echo "devbox verify: could not compute the setup key of the maps, so no plan was made" >&2; return 1; }
   PLAN_UNPINNED="$(devbox_map_unpinned "$manifest")" \
-    || { echo "devbox verify: could not hash the package.json and pyproject.toml files for the selection, so no plan was made" >&2; return 1; }
+    || { echo "devbox verify: could not hash the files of the digest rules for the selection, so no plan was made" >&2; return 1; }
   # Every step of the gate, also under --step: the test sets of a runner step
   # read the maps of every step of its runner, each under its own context.
   for step in "${STEP_NAMES[@]}"; do
@@ -1767,11 +2505,53 @@ devbox_plan_build() {
       PLAN_RCTX[$step]="$f"
     fi
   done
+  PLAN_STORE=0
+  if devbox_pass_on; then
+    PLAN_SLOT="$(devbox_pass_branch)" && PLAN_CFG_ID="$(devbox_pass_hash "$_plan_config")" && PLAN_FWD_ID="$(devbox_pass_hash "$_plan_forward")" \
+      && PLAN_VERSION="$_plan_version" PLAN_STORE=1 \
+      || echo "devbox verify: could not name the pass store of this branch, so this plan reads and keeps no stored pass" >&2
+  fi
+  if [ "$rerun" = changed ]; then
+    devbox_record_index "$_plan_branch" >"$_plan_tmp/index" \
+      || { echo "devbox verify: could not read the records, so no plan was made" >&2; return 1; }
+    while IFS=$'\t' read -r kind a b f key; do
+      case "$kind" in
+        pass) _plan_keyrun[$a$'\t'$b]="$f" ;;
+        last) _plan_last[$a]="$b $f $key" ;;
+        passed) _plan_passed[$a]="$b" ;;
+        target) PLAN_RUN_TARGET[$a]="$b" ;;
+      esac
+    done <"$_plan_tmp/index"
+    # A store that cannot be compared costs runs and never a result.
+    ask_steps=(${steps[@]+"${steps[@]}"})
+    [ -z "${PLAN_ASK_FILES:-}" ] && [ "${PLAN_ASK_FAILED:-0}" != 1 ] || ask_steps=("${STEP_NAMES[@]}")
+    [ "$PLAN_STORE" = 0 ] || _devbox_plan_store_load "$manifest" "${ask_steps[@]}" \
+      || echo "devbox verify: could not compare the stored passes with this tree, so this plan goes without them" >&2
+  fi
+  if [ -n "${PLAN_ASK_FILES:-}" ] || [ "${PLAN_ASK_FAILED:-0}" = 1 ]; then
+    ask_steps=(${steps[@]+"${steps[@]}"})
+    if [ "${PLAN_ASK_FAILED:-0}" = 1 ]; then _devbox_plan_ask_failed "$manifest" || return; fi
+    [ -z "${PLAN_ASK_FILES:-}" ] || _devbox_plan_ask_files "$manifest" || return
+    steps=()
+    for step in "${STEP_NAMES[@]}"; do
+      case " ${ask_steps[*]-} " in
+        *" $step "*) steps+=("$step") ;;
+        *) [ -z "${PLAN_NAMED[$step]-}${_plan_ask_run[$step]-}" ] || steps+=("$step") ;;
+      esac
+    done
+    PLAN_STEPS=(${steps[@]+"${steps[@]}"})
+    [ "${#steps[@]}" -gt 0 ] || return 0
+    # shellcheck disable=SC2034 # devbox-verify prints it
+    PLAN_NOTHING=""
+  fi
   for step in "${steps[@]}"; do
-    _devbox_plan_learn "$step"
+    : >"$_plan_tmp/clean"
+    _devbox_plan_learn "$step" "$_plan_tmp/clean"
+    PLAN_CLEAN[$step]="$(awk -F'\t' '$2 != "-"' "$_plan_tmp/clean")"
     key="$(_devbox_plan_key "$manifest" "$step")" \
       || { echo "devbox verify: could not compute the key of step $step, so no plan was made" >&2; return 1; }
-    _plan_files="" _plan_reason="" _plan_why="" _plan_tests="" _plan_new="" _plan_narrow_why="" mode=full collect=0
+    _plan_files="" _plan_reason="" _plan_why="" _plan_tests="" _plan_new="" _plan_narrow_why="" mode=full collect=0 rc=1
+    _plan_code="" _plan_first="" _plan_soft="" _plan_compared="" _plan_noisy=() _plan_fpath=()
     unset _plan_shard
     _plan_freason=()
     if [ -n "${STEP_RUNNER[$step]-}" ]; then
@@ -1796,23 +2576,48 @@ devbox_plan_build() {
         mode=shard
       fi
     fi
-    if [ "$rerun" = full ]; then
-      action=run _plan_reason="DEVBOX_RERUN=full"
+    if [ -n "${PLAN_NAMED[$step]-}" ]; then
+      action=select mode=shard rc=0
+      _plan_files="$(printf '%s' "${PLAN_NAMED[$step]}" | LC_ALL=C sort)"$'\n'
+      while IFS= read -r f; do
+        [ -z "$f" ] || _plan_freason[$f]="${_plan_ask_why[$step$'\t'$f]}"
+      done <<<"$_plan_files"
+      _plan_reason="$(grep -c . <<<"$_plan_files") test files named with --file"
+      [ "${PLAN_ASK_FAILED:-0}" != 1 ] || _plan_reason="$(grep -c . <<<"$_plan_files") failed and unfinished test files of this branch's newest record"
+    elif [ -n "${_plan_ask_run[$step]-}" ]; then
+      action=run _plan_reason="failed in run ${_plan_ask_run[$step]}" _plan_code=failed
+    elif [ "$rerun" = full ]; then
+      action=run _plan_reason="DEVBOX_RERUN=full" _plan_code=flag
     elif [ "${STEP_RERUN[$step]-}" = always ]; then
-      action=run _plan_reason="rerun=always"
+      action=run _plan_reason="rerun=always" _plan_code=always
     else
-      run="$(devbox_record_find_pass "$step" "$key")" \
-        || { echo "devbox verify: could not read the records, so no plan was made" >&2; return 1; }
+      run="${_plan_keyrun[$step$'\t'$key]-}"
       rc=1
+      # The stored pass of the step names its files too, so a carry of either
+      # kind keeps it.
+      [ -z "${_st_carry[$step]-}" ] || PLAN_PASS_ID[$step]="${_st_carry[$step]%% *}"
       if [ -n "$run" ]; then
-        action=carry _plan_reason="carried from run $run"
-      elif [ -n "${STEP_RUNNER[$step]-}" ] && { _devbox_plan_select "$step" "$manifest"; rc=$?; [ "$rc" = 0 ] || [ "$rc" = 10 ]; }; then
+        action=carry _plan_reason="carried from run $run" _plan_code=pass PLAN_BY[$step]="$run"
+      # A failed test file of this branch runs again whatever another branch
+      # says, so a runner step whose newest result failed selects its files.
+      elif [ -n "${_st_carry[$step]-}" ] && { [ -z "${STEP_RUNNER[$step]-}" ] || [[ "${_plan_last[$step]-}" != *" fail "* ]]; }; then
+        read -r _ run f <<<"${_st_carry[$step]}"
+        action=carry _plan_reason="carried from run $run of $f" _plan_code=stored-pass PLAN_BY[$step]="$run"
+        # The pass names its own inputs, and the map may name those of another
+        # branch. The record of this gate takes no key over them.
+        [ -z "${STEP_RUNNER[$step]-}" ] && [ -n "${STEP_INPUTS[$step]-}" ] || PLAN_BORROWED[$step]=1
+      elif [ -n "${STEP_RUNNER[$step]-}" ] && {
+        _devbox_plan_select "$step" "$manifest"; rc=$?
+        case "$rc" in 0|10) _plan_compared=1 ;; esac
+        if [ "$rc" = 1 ] && [ -n "$_plan_soft" ]; then _devbox_plan_store_select "$step" "$manifest"; rc=$?; fi
+        [ "$rc" = 0 ] || [ "$rc" = 10 ]
+      }; then
         if [ "$rc" = 0 ]; then action=select; else action=carry; fi
         [ "$mode" = shard ] || mode=selected
       elif [ "$rc" = 2 ]; then
         echo "devbox verify: could not read the records, so no plan was made" >&2; return 1
       elif [ "$mode" != shard ] && _devbox_plan_narrow "$step" "$manifest"; then
-        action=narrow mode=narrowed
+        action=narrow mode=narrowed _plan_code=failed
       else
         action=run
         _devbox_plan_run_reason "$step" "$manifest" \
@@ -1821,8 +2626,15 @@ devbox_plan_build() {
         [ -z "$_plan_narrow_why" ] || _plan_reason+="; $_plan_narrow_why"
       fi
     fi
+    # Only the selection by the map compares each of its passes with this tree.
+    [ -n "$_plan_compared" ] || PLAN_CLEAN[$step]=""
     if [ "$action" = run ] && [ -z "${STEP_INPUTS[$step]-}" ] && f="$(devbox_map_untraced "$step" "${PLAN_RCTX[$step]}")" && [ -n "$f" ]; then
       _plan_reason+="; no trace: $f"
+    fi
+    if [ -n "${PLAN_BORROWED[$step]-}" ]; then
+      _devbox_plan_learn "$step"
+      key="$(_devbox_plan_key "$manifest" "$step")" \
+        || { echo "devbox verify: could not compute the key of step $step, so no plan was made" >&2; return 1; }
     fi
     # A shard that runs runs every file of its part, and selects within it
     # only when the map allows a selection.
@@ -1831,13 +2643,17 @@ devbox_plan_build() {
       while IFS= read -r f; do
         [ -z "$f" ] || _plan_freason[$f]="shard $shard_i/$shard_n"
       done <<<"$_plan_shard"
+      PLAN_DIRTY[$step$'\t*']=1
     fi
     # A shard that collects in the workspace runs there with no file of the
     # name rule too: a collected file that rule missed may belong to it.
     if [ "$mode" = shard ] && [ "$action" = select ] && [ -z "$_plan_files" ] && [ "$collect" = 0 ]; then
-      action=carry _plan_reason="shard $shard_i/$shard_n holds no test file"
+      action=carry _plan_reason="shard $shard_i/$shard_n holds no test file" _plan_code=empty-shard
     fi
-    [ "$mode" != shard ] || _plan_reason="shard $shard_i/$shard_n: $_plan_reason"
+    # No test file outside the named ones was compared with this tree, so none
+    # of them passes on it by this gate.
+    [ -z "${PLAN_NAMED[$step]-}" ] || PLAN_DIRTY[$step$'\t*']=1
+    [ "$step" != "$shard_step" ] || _plan_reason="shard $shard_i/$shard_n: $_plan_reason"
     # A runner step that runs is traced every time: its test files' reads
     # select its files next time (D2). A step without inputs= is traced when
     # its map holds no valid trace of it, when the trace was taken under
@@ -1863,16 +2679,36 @@ devbox_plan_build() {
     [ -z "${STEP_MEMORY[$step]-}" ] || memory_lines+=("$(printf 'memory\t%s\t%s' "$step" "${STEP_MEMORY[$step]}")")
     [ -z "${STEP_CGROUP[$step]-}" ] || cgroup_lines+=("$(printf 'cgroup\t%s\t%s' "$step" "${STEP_CGROUP[$step]}")")
     [ -z "${STEP_WORKERS[$step]-}" ] || workers_lines+=("$(printf 'workers\t%s\t%s' "$step" "${STEP_WORKERS[$step]}")")
+    [ -z "${STEP_RETRY[$step]-}" ] || retry_lines+=("$(printf 'retry\t%s\t%s' "$step" "${STEP_RETRY[$step]}")")
     [ "$collect" = 0 ] || [ "$action" = carry ] || collect_lines+=("$(printf 'collect\t%s\t%s/%s' "$step" "$shard_i" "$shard_n")")
     # shellcheck disable=SC2034 # PLAN_MODE and PLAN_TRACE are read by devbox-verify's record
     PLAN_ACTION[$step]="$action" PLAN_MODE[$step]="$mode" PLAN_TRACE[$step]="$trace"
-    PLAN_REASON[$step]="$_plan_reason" PLAN_NFILES[$step]=0
+    PLAN_REASON[$step]="$_plan_reason" PLAN_NFILES[$step]=0 PLAN_TESTS[$step]="$_plan_tests"
+    case "$action" in
+      carry) PLAN_KIND[$step]=carried _plan_first="" ;;
+      narrow) PLAN_KIND[$step]=narrowed ;;
+      select) if [ "$rc" = 0 ]; then PLAN_KIND[$step]=selected; else PLAN_KIND[$step]=full; fi ;;
+      *) PLAN_KIND[$step]=full ;;
+    esac
+    count=()
     while IFS= read -r f; do
       [ -n "$f" ] || continue
       file_lines+=("$(printf 'file\t%s\t%s' "$step" "$f")")
       PLAN_FREASON[$step$'\t'$f]="${_plan_freason[$f]-}"
+      _devbox_plan_file_code "$f" "${_plan_freason[$f]-}"
+      PLAN_FCODE[$step$'\t'$f]="$_plan_fcode" PLAN_FPATH[$step$'\t'$f]="$_plan_fp"
+      count[${_plan_fcode:-none}]=$((${count[${_plan_fcode:-none}]-0} + 1))
+      if [ "$_plan_fp" != - ] && { [ -z "$_plan_first" ] || [[ "$_plan_fp" < "$_plan_first" ]]; }; then _plan_first="$_plan_fp"; fi
       PLAN_NFILES[$step]=$((PLAN_NFILES[$step] + 1))
     done <<<"$_plan_files"
+    # A selection counts its files by reason, `changed=2,read=10`.
+    case "${PLAN_KIND[$step]}" in selected|narrowed)
+      _plan_code=""
+      for a in named changed failed unfinished flaky new no-trace partial read lock runner-config; do
+        [ -z "${count[$a]-}" ] || _plan_code+="${_plan_code:+,}$a=${count[$a]}"
+      done ;;
+    esac
+    PLAN_CODE[$step]="${_plan_code:-unknown}" PLAN_FIRSTDIFF[$step]="${_plan_first:-none}"
     if [ "$action" != carry ] && [ -n "${STEP_RUNNER[$step]-}" ]; then
       while IFS= read -r f; do
         [ -z "$f" ] || test_lines+=("$(printf 'test\t%s\t%s' "$step" "$f")")
@@ -1885,7 +2721,19 @@ devbox_plan_build() {
   [ "${#memory_lines[@]}" -eq 0 ] || printf '%s\n' "${memory_lines[@]}"
   [ "${#cgroup_lines[@]}" -eq 0 ] || printf '%s\n' "${cgroup_lines[@]}"
   [ "${#workers_lines[@]}" -eq 0 ] || printf '%s\n' "${workers_lines[@]}"
+  [ "${#retry_lines[@]}" -eq 0 ] || printf '%s\n' "${retry_lines[@]}"
   [ "${#collect_lines[@]}" -eq 0 ] || printf '%s\n' "${collect_lines[@]}"
+}
+
+# Print why each step and each selected test file runs, for the record: the
+# lines `plan <step> <plan> <reason> <first input that differs, or none>` and
+# `why <step> <path> <reason> <path that selected it, or ->`.
+devbox_plan_reasons() {
+  local step f
+  for step in "${PLAN_STEPS[@]}"; do
+    printf 'plan\t%s\t%s\t%s\t%s\n' "$step" "${PLAN_KIND[$step]}" "${PLAN_CODE[$step]}" "${PLAN_FIRSTDIFF[$step]}"
+  done
+  for f in "${!PLAN_FCODE[@]}"; do printf 'why\t%s\t%s\t%s\n' "$f" "${PLAN_FCODE[$f]}" "${PLAN_FPATH[$f]}"; done | LC_ALL=C sort
 }
 
 # Print the plan that devbox_plan_build made for a person, for --plan: one line
@@ -1911,4 +2759,71 @@ devbox_plan_print() {
       printf '  %s  %s\n' "${f#"$step"$'\t'}" "${PLAN_FREASON[$f]}"
     done | LC_ALL=C sort
   done
+}
+
+# Print the plan as data, for --plan --json: a JSON array with one object per
+# step on a line of its own. `plan`, `reason` and `firstDiff` are those of the
+# record's plan line (devbox_plan_reasons), and each of `files` has the reason
+# and the path of its why line.
+devbox_plan_json() {
+  local step
+  {
+    for step in ${PLAN_STEPS[@]+"${PLAN_STEPS[@]}"}; do
+      printf 'step\t%s\t%s\t%s\t%s\t%s\n' "$step" "${PLAN_ACTION[$step]}" "${PLAN_KIND[$step]}" "${PLAN_CODE[$step]}" "${PLAN_FIRSTDIFF[$step]}"
+    done
+    devbox_plan_reasons | grep "^why"$'\t' || true  # grep exits 1 when no file is selected
+  } | LC_ALL=C awk -F'\t' "$_DEVBOX_RECORD_AWK_JSON"'
+    function path(p, none) { return p == none ? "null" : js(p) }
+    $1 == "step" { name[++n] = $2; line[n] = "{\"step\":" js($2) ",\"action\":" js($3) ",\"plan\":" js($4) ",\"reason\":" js($5) ",\"firstDiff\":" path($6, "none") }
+    $1 == "why" { files[$2] = files[$2] (files[$2] == "" ? "" : ",") "{\"path\":" js($3) ",\"reason\":" js($4) ",\"firstDiff\":" path($5, "-") "}" }
+    END {
+      print "["
+      for (i = 1; i <= n; i++) print line[i] ",\"files\":[" files[name[i]] "]}" (i < n ? "," : "")
+      print "]"
+    }'
+}
+
+# devbox_plan_why <manifest> <step> [<test file>]
+# After devbox_plan_build over <manifest>: print the plan line of <step>, then
+# its nearest stored pass, or that of <test file>, with its branch, run and
+# target, and one line per path whose content differs. Returns 1 with a line
+# when the store holds no such pass.
+devbox_plan_why() {
+  local rc=0 _plan_tmp
+  _plan_tmp="$(mktemp -d)" || { echo "devbox why: mktemp -d failed, so no pass was compared" >&2; return 1; }
+  _devbox_plan_why_in "$@" || rc=$?
+  rm -rf -- "$_plan_tmp"
+  return "$rc"
+}
+_devbox_plan_why_in() {
+  local manifest="$1" step="$2" test="${3-}" what="step $2" run branch target at n reason when how path
+  local _plan_lres=""
+  local -A _plan_lcache=() _plan_lcode=() _plan_vmain=() _plan_vcode=()
+  local -a again=()
+  [ -z "$test" ] || what="$test in step $step"
+  if [ "${PLAN_STORE:-0}" != 1 ]; then
+    echo "devbox why: no pass store is read here, because CI is set or the branch has no name" >&2
+    return 1
+  fi
+  _devbox_plan_store_options "$manifest" all "$step" >"$_plan_tmp/options" \
+    && printf 'ask\t%s\t%s\n' "$step" "$test" >>"$_plan_tmp/options" \
+    && devbox_pass_match "$_plan_tmp/options" "$manifest" "$PLAN_UNPINNED" >"$_plan_tmp/match" \
+    && _devbox_plan_store_states "$manifest" || return 1
+  if [ "${#again[@]}" -gt 0 ]; then
+    cat -- "$_plan_tmp/states" >>"$_plan_tmp/options" \
+      && devbox_pass_match "$_plan_tmp/options" "$manifest" "$PLAN_UNPINNED" >"$_plan_tmp/match" || return 1
+  fi
+  printf '%s  %s  %s\n' "$step" "${PLAN_ACTION[$step]}" "${PLAN_REASON[$step]}"
+  IFS=$'\t' read -r _ _ _ run branch target at n reason < <(grep "^pass"$'\t' "$_plan_tmp/match") || {
+    echo "devbox why: no stored pass of $what in $(devbox_pass_dir)" >&2
+    return 1
+  }
+  printf -v when '%(%Y-%m-%d %H:%M)T' "$at"
+  case "$branch" in "~") branch="a detached HEAD" ;; "~"*) branch="a detached HEAD in the worktree ${branch#"~"}" ;; esac
+  printf 'nearest pass of %s: branch %s, run %s, target %s, stored %s\n' "$what" "$branch" "$run" "$target" "$when"
+  if [ "$reason" = - ]; then echo "  its inputs match this tree"; return 0; fi
+  printf '  reason %s, paths that differ: %s\n' "${reason%% *}" "$n"
+  while IFS=$'\t' read -r _ how path; do
+    [ "$path" = - ] || printf '  %s  %s\n' "$how" "$path"
+  done < <(grep "^diff"$'\t' "$_plan_tmp/match")
 }

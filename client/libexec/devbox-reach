@@ -1,0 +1,318 @@
+#!/bin/bash
+# `devbox reach`: how many test files of each step read a path, from the maps
+# the gates wrote. docs/reference.md "The reach of a path" describes it.
+#
+# A path that the step's own process read counts for every test file, because
+# an edit of it selects them all. A step with no runner has no test file and no
+# line. A hub is a path that more than half of the test files of a step read,
+# and at least two of them.
+set -euo pipefail
+_here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+DEVBOX_LIB=""
+for _c in "$_here/../../lib/devbox-lib.sh" /usr/local/lib/devbox/devbox-lib.sh; do
+  [ -r "$_c" ] && { DEVBOX_LIB="$_c"; break; }
+done
+[ -n "$DEVBOX_LIB" ] || { echo "devbox reach: no devbox-lib.sh beside $_here or in /usr/local/lib/devbox" >&2; exit 1; }
+# shellcheck source=/dev/null
+source "$DEVBOX_LIB"
+# shellcheck source=client/libexec/devbox-config
+source "$_here/devbox-config"
+# shellcheck source=client/libexec/devbox-steps-file
+source "$_here/devbox-steps-file"
+# shellcheck source=client/libexec/devbox-record
+source "$_here/devbox-record"
+# shellcheck source=client/libexec/devbox-map
+source "$_here/devbox-map"
+# shellcheck source=client/libexec/devbox-passes
+source "$_here/devbox-passes"
+# shellcheck disable=SC2034  # read by the guards in lib/devbox-lib.sh, a source shellcheck does not follow
+DEVBOX_GUARD_WHO="devbox reach"
+
+# Exit 0, 1 with no map or for a budget that is broken, 2 for a usage error, a
+# steps file or a .devbox/reach.json that cannot be read, or a directory
+# outside a git checkout.
+usage() {
+  echo "usage: devbox reach [--branch <name>] <path>...
+       devbox reach --hubs [--step <name>] [--branch <name>]
+       devbox reach --hubs (--save | --check) [--step <name>]" >&2
+  exit 2
+}
+
+hubs=0 mode=print step="" branch=""
+paths=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --hubs) hubs=1; shift ;;
+    --save|--check) [ "$mode" = print ] || usage; mode="${1#--}"; shift ;;
+    --step) step="${2-}"; [ -n "$step" ] || usage; shift 2 ;;
+    --branch) branch="${2-}"; [ -n "$branch" ] || usage; shift 2 ;;
+    -*|"") usage ;;
+    *) paths+=("$1"); shift ;;
+  esac
+done
+if [ "$hubs" = 1 ]; then
+  [ "${#paths[@]}" -eq 0 ] || usage
+elif [ "${#paths[@]}" -eq 0 ] || [ "$mode$step" != print ]; then
+  usage
+fi
+[ "$mode" = print ] || [ -z "$branch" ] || usage
+root="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "devbox reach: $PWD is not inside a git checkout" >&2; exit 2; }
+prefix="$(git rev-parse --show-prefix)"
+devbox_steps_load "$root/.devbox/steps" "$root" || exit 2
+steps=()
+for s in ${STEP_NAMES[@]+"${STEP_NAMES[@]}"}; do
+  [ -n "${STEP_RUNNER[$s]-}" ] || continue
+  if [ -z "$step" ] || [ "$s" = "$step" ]; then steps+=("$s"); fi
+done
+if [ -n "$step" ] && [ "${#steps[@]}" -eq 0 ]; then
+  echo "devbox reach: .devbox/steps has no step '$step' with runner=, so it has no test files" >&2
+  exit 2
+fi
+
+tmp="$(mktemp -d)" || exit 1
+trap 'rm -rf "$tmp"' EXIT
+map_dir="$(devbox_map_dir)"
+: >"$tmp/data"
+
+# newest_map <step>: the map of the step that a gate wrote last.
+newest_map() {
+  local f best=""
+  for f in "$map_dir/$1".*.map; do
+    [[ "${f#"$map_dir/$1".}" =~ ^[0-9a-f]{16}\.map$ ]] || continue
+    if [ -z "$best" ] || [ "$f" -nt "$best" ]; then best="$f"; fi
+  done
+  printf '%s\n' "$best"
+}
+
+# The readings, one line each: `step <name> <test files>`, `reads <name>
+# <count> <test file>`, the paths that file read, and `path <name> <readers>
+# <path>`. A setup folder is no path here: a lock file edit selects by it.
+# shellcheck disable=SC2016  # an awk program: awk expands its $1, never bash
+map_reach='
+  function report(   i, j, n, a, f, s) {
+    if (!m_nf) return
+    s = ENVIRON["REACH_STEP"]
+    print "step\t" s "\t" m_nf
+    for (j in m_path) idof[m_path[j]] = j
+    n = split(m_sids, a, ",")
+    for (j = 1; j <= n; j++) if (a[j] in m_path) own[a[j]] = 1
+    for (i = 1; i <= m_nf; i++) {
+      # A test file reads itself, whether its trace holds that read or not.
+      f = 0; n = split(m_fids[m_file[i]], a, ",")
+      if (!(m_file[i] in idof)) { idof[m_file[i]] = "t" i; m_path["t" i] = m_file[i] }
+      if (index("," m_fids[m_file[i]] ",", "," idof[m_file[i]] ",") == 0) a[++n] = idof[m_file[i]]
+      for (j = 1; j <= n; j++) if (a[j] in m_path) {
+        if (!(a[j] in input)) input[a[j]] = map_input(m_path[a[j]])
+        if (input[a[j]]) { if (m_path[a[j]] != m_file[i]) f++; readers[a[j]]++ }
+      }
+      print "reads\t" s "\t" f "\t" m_file[i]
+    }
+    for (j in own) if (map_input(m_path[j])) readers[j] = m_nf
+    for (j in readers) print "path\t" s "\t" readers[j] "\t" m_path[j]
+  }'
+
+# The same lines for the passes that one branch wrote, from the pass store. A
+# pass that the branch took over from another one names a tree of that one.
+# shellcheck disable=SC2016  # an awk program: awk expands its $1, never bash
+pass_reach='
+  phase == "wrote" { if ($1 == "tree") wrote[$2] = $4; next }
+  { pass_line() }
+  function expand(ranges, out,   n, a, i, k, lo, hi) {
+    if (ranges == "-") return
+    n = split(ranges, a, ",")
+    for (i = 1; i <= n; i++) {
+      k = index(a[i], "-"); lo = (k ? substr(a[i], 1, k - 1) : a[i]) + 0; hi = (k ? substr(a[i], k + 1) : a[i]) + 0
+      for (; lo <= hi; lo++) out[lo] = 1
+    }
+  }
+  function members(sid, out,   del, i) {
+    split("", out); split("", del)
+    if (sid == "-") return
+    if (sbase[s, sid] != "-") { expand(sadd[s, sbase[s, sid]], out); expand(sdel[s, sid], del); for (i in del) delete out[i] }
+    expand(sadd[s, sid], out)
+  }
+  END {
+    pass_check()
+    s = ENVIRON["REACH_STEP"]
+    if (!ref_ok(br, s)) exit
+    rload("r", beids[br, s])
+    for (i = 1; i <= neid[s]; i++) if (rin("r", eids[s, i]) && wrote[etree[s, eids[s, i]]] == br) mine[++nf] = eids[s, i]
+    if (!nf) exit
+    print "step\t" s "\t" nf
+    for (i = 1; i <= nf; i++) {
+      members(esid[s, mine[i]], got); f = 0
+      for (j in got) if ((j in nm) && map_input(nm[j])) { if (nm[j] != etest[s, mine[i]]) f++; readers[j]++; seen[j] = i }
+      print "reads\t" s "\t" f "\t" etest[s, mine[i]]
+      members(eown[s, mine[i]], got)
+      for (j in got) if ((j in nm) && map_input(nm[j]) && seen[j] != i) readers[j]++
+    }
+    for (j in readers) print "path\t" s "\t" readers[j] "\t" nm[j]
+  }'
+
+# devbox verify gives three variables. DEVBOX_REACH_GATE=1 makes no map exit 3.
+# DEVBOX_REACH_FROM names a file of `<step> <file>` lines: the hubs of a step
+# that carried, as the gate that ran it read them. The newest map can hold the
+# reads of other content, after a revert or a gate of another branch.
+# DEVBOX_REACH_KEEP is the file that takes the hubs of this gate for later ones.
+kept_reading() {
+  local file
+  [ -n "${DEVBOX_REACH_FROM:-}" ] || return 1
+  file="$(REACH_STEP="$1" awk -F'\t' '$1 == ENVIRON["REACH_STEP"] { print $2; exit }' "$DEVBOX_REACH_FROM")"
+  [ -n "$file" ] && [ -r "$file" ] || return 1
+  REACH_STEP="$1" awk -F'\t' '$2 == ENVIRON["REACH_STEP"] { print; n++ } END { exit !n }' "$file" >"$tmp/one"
+}
+
+passes="$(devbox_pass_dir)"
+for s in ${steps[@]+"${steps[@]}"}; do
+  if [ -n "$branch" ]; then
+    b="$passes/branches/$(devbox_pass_hash "$branch")"
+    for f in "$b" "$passes/names" "$passes/trees" "$passes/steps/$s"; do [ -r "$f" ] || continue 2; done
+    REACH_STEP="$s" LC_ALL=C awk -F'\t' "$_DEVBOX_MAP_AWK_READ$_DEVBOX_PASS_AWK_READ$pass_reach" \
+      phase=wrote "$passes/trees" phase=names "$passes/names" phase=branch "$b" phase=step "$passes/steps/$s" >"$tmp/one"
+  elif ! kept_reading "$s"; then
+    map="$(newest_map "$s")"
+    [ -n "$map" ] || continue
+    REACH_STEP="$s" LC_ALL=C awk -F'\t' "$_DEVBOX_MAP_AWK_READ"'{ map_line() } END { map_check(); if (m_bad != "") exit 2; report() }'"$map_reach" \
+      "$map" >"$tmp/one" || { echo "devbox reach: could not read the map $map of step $s" >&2; continue; }
+  fi
+  if grep '^bad'$'\t' "$tmp/one" >&2; then continue; fi
+  cat "$tmp/one" >>"$tmp/data"
+done
+if [ ! -s "$tmp/data" ]; then
+  if [ -n "$branch" ]; then
+    echo "devbox reach: branch $branch wrote no pass that $passes holds: run the gate once there" >&2
+  else
+    echo "no devbox test map under $map_dir: run the gate once" >&2
+  fi
+  [ "${DEVBOX_REACH_GATE:-0}" = 0 ] || exit 3
+  exit 1
+fi
+
+# The hubs of each step, `hub <step> <readers> <path>`, in the order of their
+# readers. .devbox/reach.json is read with no JSON escape, so a path that needs
+# one is left out.
+hub_lines() {
+  LC_ALL=C awk -F'\t' '
+    $1 == "step" { n[$2] = $3 }
+    $1 == "path" && $3 >= 2 && 2 * $3 > n[$2] && $4 !~ /["\\\001-\037]/ { print "hub\t" $2 "\t" $3 "\t" $4 }' "$tmp/data"
+}
+
+if [ -n "${DEVBOX_REACH_KEEP:-}" ]; then
+  { grep '^step'$'\t' "$tmp/data"; hub_lines | sed 's/^hub/path/'; } >"$DEVBOX_REACH_KEEP" \
+    || echo "devbox reach: could not write $DEVBOX_REACH_KEEP" >&2
+fi
+
+if [ "$hubs" = 0 ]; then
+  for p in "${paths[@]}"; do
+    case "$p" in
+      "$root"/*) p="${p#"$root"/}" ;;
+      *) while [[ "$p" == ./* ]]; do p="${p#./}"; done; p="$prefix$p" ;;
+    esac
+    # A row per step, the most readers first.
+    REACH_PATH="$p" LC_ALL=C awk -F'\t' '$1 == "path" && $4 == ENVIRON["REACH_PATH"] { print $3 "\t" $2 }' "$tmp/data" \
+      | LC_ALL=C sort -t "$(printf '\t')" -k1,1nr -k2,2 \
+      | REACH_PATH="$p" awk -F'\t' '{ n += $1; row = row "  " $2 " " $1 } END { printf "%d %s%s\n", n, ENVIRON["REACH_PATH"], row }'
+  done
+  exit 0
+fi
+
+if [ "$mode" = print ]; then
+  first=1
+  while IFS=$'\t' read -r _ s n; do
+    [ "$first" = 1 ] || echo
+    first=0
+    { hub_lines; grep '^reads'$'\t' "$tmp/data"; } | REACH_STEP="$s" awk -F'\t' '$2 == ENVIRON["REACH_STEP"]' \
+      | LC_ALL=C sort -t "$(printf '\t')" -k1,1 -k3,3nr -k4,4 \
+      | REACH_STEP="$s" awk -F'\t' '
+        $1 == "hub" { hub[++h] = sprintf("  %6d  %s", $3, $4) }
+        $1 == "reads" { c[++r] = $3; test[r] = sprintf("  %6d  %s", $3, $4) }
+        END {
+          median = r % 2 ? c[(r + 1) / 2] : (c[r / 2] + c[r / 2 + 1]) / 2
+          printf "%s: %d test files, a median of %s paths each, %d hubs\n", ENVIRON["REACH_STEP"], r, median, h
+          if (h) print " readers  hub"
+          for (i = 1; i <= h; i++) print hub[i]
+          print "   paths  test file"
+          for (i = 1; i <= r; i++) print test[i]
+        }'
+  done < <(grep '^step'$'\t' "$tmp/data")
+  exit 0
+fi
+
+saved="$root/.devbox/reach.json"
+: >"$tmp/saved"
+if [ -e "$saved" ]; then
+  # shellcheck disable=SC2016  # an awk program: awk expands its $1, never bash
+  REACH_FILE="$saved" REACH_OUT="$tmp/fields" LC_ALL=C awk "$_DEVBOX_DIGEST_AWK"'
+    BEGIN {
+      nr = 1; rpath[1] = ""; rkeep[1] = 1; out = ENVIRON["REACH_OUT"]; printf "" > out
+      ok = digest(ENVIRON["REACH_FILE"]); close(out)
+      while (ok && (getline line < out) > 0) {
+        n = split(line, a, SUBSEP); v = a[n]
+        if (n == 3 && a[1] == "steps" && v == "{}") continue
+        if (a[1] != "steps" || a[2] == "") ok = 0
+        else if (n == 5 && a[3] == "testFiles" && v ~ /^[0-9]+$/) print "step\t" a[2] "\t" v
+        else if (n == 5 && a[3] == "hubs" && v == "{}") continue
+        else if (n == 6 && a[3] == "hubs" && v ~ /^[0-9]+$/) print "hub\t" a[2] "\t" v "\t" a[4]
+        else ok = 0
+      }
+      if (!ok) exit 1
+    }' >"$tmp/saved" || {
+      echo "devbox reach: .devbox/reach.json does not have the form that --save writes" >&2
+      exit 2
+    }
+elif [ "$mode" = check ]; then
+  echo "devbox reach: there is no .devbox/reach.json: write it with devbox reach --hubs --save" >&2
+  exit 2
+fi
+printf '%s\n' ${steps[@]+"${steps[@]}"} >"$tmp/steps"
+{ grep '^step'$'\t' "$tmp/data"; hub_lines; awk -F'\t' '$1 == "path"' "$tmp/data"; } >"$tmp/now"
+
+if [ "$mode" = save ]; then
+  # The entry of a step that this reading does not hold stays, while the steps
+  # file still names the step.
+  for s in "${STEP_NAMES[@]}"; do printf '%s\n' "$s"; done >"$tmp/known"
+  LC_ALL=C awk -F'\t' '
+    FILENAME == ARGV[1] { known[$1] = 1; next }
+    FILENAME == ARGV[2] { if ($1 == "step") now[$2] = 1; if ($1 != "path") print; next }
+    ($2 in known) && !($2 in now)' "$tmp/known" "$tmp/now" "$tmp/saved" \
+    | awk -F'\t' '{ print $2 "\t" ($1 == "step" ? 0 : 1) "\t" $4 "\t" $3 }' | LC_ALL=C sort -t "$(printf '\t')" -k1,1 -k2,2n -k3,3 \
+    | awk -F'\t' '
+      BEGIN { printf "{\n  \"steps\": {" }
+      $2 == 0 { if (steps++) printf "%s}\n    },", (hubs ? "\n      " : ""); hubs = 0; printf "\n    \"%s\": {\n      \"testFiles\": %d,\n      \"hubs\": {", $1, $4; next }
+      { printf "%s\n        \"%s\": %d", (hubs++ ? "," : ""), $3, $4 }
+      END { if (steps) printf "%s}\n    }\n  ", (hubs ? "\n      " : ""); print "}\n}" }' >"$tmp/json"
+  { cp -- "$tmp/json" "$saved.$$" && mv -f -- "$saved.$$" "$saved"; } || { rm -f -- "$saved.$$"; echo "devbox reach: could not write $saved" >&2; exit 1; }
+  awk -F'\t' '$1 == "step" { s++ } $1 == "hub" { h++ } END { printf "wrote .devbox/reach.json: %d hubs of %d steps\n", h, s }' "$tmp/now"
+  exit 0
+fi
+
+# The budget. A saved hub may gain as many readers as the step gained test
+# files, so a new test that reads what every test reads is no growth.
+LC_ALL=C awk -F'\t' '
+  FILENAME == ARGV[1] { steps[++ns] = $1; next }
+  FILENAME == ARGV[2] { if ($1 == "step") was[$2] = $3; else { had[$2, $4] = $3; list[++nh] = $2 "\t" $4 } next }
+  $1 == "step" { now[$2] = $3 }
+  $1 == "path" { readers[$2, $4] = $3 }
+  $1 == "hub" && ($2 in was) && !(($2, $4) in had) { fresh[++nw] = $2 "\t" $4 }
+  function red(s, p, text) { bad++; printf "red  %s  %s  %s\n", s, p, text }
+  END {
+    for (i = 1; i <= ns; i++) {
+      s = steps[i]
+      if (!(s in now)) printf "green  %s  has no map yet\n", s
+      else if (!(s in was)) printf "green  %s  has no entry in .devbox/reach.json\n", s
+      else checked++
+    }
+    for (i = 1; i <= nh; i++) {
+      split(list[i], a, "\t"); s = a[1]; p = a[2]
+      if (!(s in now)) continue
+      r = readers[s, p] + 0; grown = r - had[s, p]
+      if (grown > 0 && grown > now[s] - was[s]) red(s, p, "saved with " had[s, p] " readers of " was[s] " test files, now " r " of " now[s])
+    }
+    for (i = 1; i <= nw; i++) {
+      split(fresh[i], a, "\t"); s = a[1]; p = a[2]
+      red(s, p, "is a new hub: " readers[s, p] " of " now[s] " test files read it")
+    }
+    if (bad) print "reach-budget: red, " bad " paths reach more test files than .devbox/reach.json allows; narrow the import, or accept it with devbox reach --hubs --save"
+    else printf "reach-budget: green, %d steps checked\n", checked
+    exit (bad > 0)
+  }' "$tmp/steps" "$tmp/saved" "$tmp/now"

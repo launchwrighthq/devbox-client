@@ -25,7 +25,8 @@
 // vitest-<pid>[-<thread id>].modules as `<kind>\t<module>\t<path>`. With
 // isolate: false a second test file gets the helper from the module cache, the
 // helper does not run again, and this hook sees no read for that file. The
-// reporter gives the module's reads to every test file whose graph holds it.
+// reporter gives the module's reads to every test file whose graph holds it,
+// unless each test file had a worker of its own.
 //
 // A worker_threads Worker or a node child that a test starts gets the test file
 // and a token in a copy of its environment (spec section 5.7). The hook loads
@@ -33,7 +34,13 @@
 // writes `covered <test file> <token>` at once, which confirms the parent's
 // `partial <test file> <reason> <token>` line. The runner drops a confirmed
 // pair before it packs the trace, so a file whose Worker the hook reached is
-// complete. Anything the hook cannot confirm keeps its file partial.
+// complete. Anything the hook cannot confirm keeps its file partial. The hook
+// does the same in a node child for the Workers and children it starts, so a
+// grandchild reports to the same test file.
+//
+// A node child loads its modules itself, so this hook also records what decides
+// their resolution. A child that runs code the hook cannot see, a native addon
+// or a module loader of another thread, leaves its test file partial.
 //
 // With DEVBOX_TRACE_DIR unset this file wraps nothing.
 
@@ -41,13 +48,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import childProcess from 'node:child_process';
 import workerThreads from 'node:worker_threads';
-import { syncBuiltinESMExports } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import nodeModule, { syncBuiltinESMExports } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { TraceWriter, classifyPath, formatTraceLine, traceFileName, traceRoot, validUnit } from './ledger-core.mjs';
 
 const TRACE_DIR = process.env.DEVBOX_TRACE_DIR;
+// The environment of this thread, also after a program puts a proxy at
+// process.env. Node starts a Worker with this one, and a child with process.env.
+const THREAD_ENV = process.env;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const LOAD_HOOK = `--import="${fileURLToPath(import.meta.url)}"`;
+
+// The names a shell has, as a program and in /proc.
+const SHELLS = new Set(['sh', 'bash', 'dash']);
 
 let busy = false;
 let trace = null;
@@ -95,7 +109,28 @@ function tokenLine(kind, owner, ...fields) {
 // either. A handoff with no DEVBOX_TRACE_ROOT is refused: a root guessed from
 // the working directory can drop every read as outside the repository, and
 // the file would then look complete with its reads missing.
+//
+// A parent that started node through a shell command writes `<pid>/sh`. bash
+// execs the last command, and node's parent is then that process. dash forks,
+// and node's parent is a shell whose own parent is that process, which Linux
+// tells in /proc. No other process stands between, so the rule above holds.
 const TOKEN_FORM = /^[A-Za-z0-9._-]{8,64}$/;
+
+function shellBetween(shell, parent) {
+  let stat;
+  try {
+    stat = fs.readFileSync(`/proc/${shell}/stat`, 'utf8');
+  } catch {
+    // No /proc, or a shell that ended: the token stays unconfirmed.
+    return false;
+  }
+  const end = stat.lastIndexOf(')');
+  return SHELLS.has(stat.slice(stat.indexOf('(') + 1, end)) && stat.slice(end + 2).split(' ')[1] === parent;
+}
+
+// The options with which node reads files or runs code before this hook loads,
+// or where it does not see them.
+const UNSEEN_OPTION = /^(?:-r|--(?:require|env-file|env-file-if-exists|loader|experimental-loader|experimental-config-file|experimental-default-config-file|test|run|watch|watch-path|snapshot-blob|build-snapshot|openssl-config))(?:=|$)/;
 
 function takeHandoff() {
   const { DEVBOX_TRACE_OWNER: owner, DEVBOX_TRACE_TOKEN: token, DEVBOX_TRACE_PARENT: parent, DEVBOX_TRACE_ROOT: root } = process.env;
@@ -104,13 +139,27 @@ function takeHandoff() {
   delete process.env.DEVBOX_TRACE_PARENT;
   if (!validUnit(owner) || typeof token !== 'string' || !TOKEN_FORM.test(token) || !root) return null;
   const writer = token.split('.')[0];
+  const [parentPid, via] = (parent ?? '').split('/');
   const direct = workerThreads.isMainThread
-    ? parent !== undefined && parent === String(process.ppid) && writer === parent
+    ? writer === parentPid && (parentPid === String(process.ppid) || (via === 'sh' && shellBetween(process.ppid, parentPid)))
     : parent === undefined && writer === String(process.pid);
   return direct ? { root: path.resolve(root), owner, token } : null;
 }
 
 const handed = TRACE_DIR ? takeHandoff() : null;
+
+// Whether this hook sees every read of the process that took the handoff. A
+// fork inherits the execArgv of its vitest worker, whose --require names a file
+// of vitest that only filters warnings and reads nothing.
+function seesAll() {
+  if (!workerThreads.isMainThread) return true;
+  if (typeof nodeModule.registerHooks !== 'function') return false;
+  const given = (process.env.NODE_OPTIONS ?? '').split(/\s+/).filter((w) => w !== '');
+  const first = given.find((w) => w.startsWith('--import'));
+  return first !== undefined && first.includes('devbox-trace-hook.mjs')
+    && ![...process.execArgv, ...given].some((w, i, all) => UNSEEN_OPTION.test(w)
+      && !(w === '--require' && /\/node_modules\/vitest\/suppress-warnings\.cjs$/.test(all[i + 1] ?? '')));
+}
 
 // The owner of a read here: the test file a parent handed over, else the one
 // vitest runs, else null.
@@ -136,7 +185,7 @@ function callerModule(root) {
   let sites;
   try {
     Error.prepareStackTrace = (_, callSites) => callSites;
-    Error.stackTraceLimit = 25;
+    Error.stackTraceLimit = 28;
     const holder = {};
     Error.captureStackTrace(holder, callerModule);
     sites = holder.stack;
@@ -227,19 +276,28 @@ function childCommand(name, args) {
 // `execSync("git rev-parse --short HEAD")` reached this hook as `/bin/sh -c
 // "git rev-parse ..."`, and sh is an interpreter, so its test file was
 // partial, although git run directly is not. Only `sh -c` or `bash -c` with
-// one command string unwraps, and only when every character of that string
-// is a plain word character or a blank. Any other character, a `;`, `&&`, a
-// pipe, `$`, a backquote, a redirection, a quote, a glob, a brace or a tilde,
-// is shell syntax: the shell then runs other words than the ones split here,
-// and a quote, a glob or a variable can name a repository file no word names.
-// The words of the inner command, or null.
-const SHELLS = new Set(['sh', 'bash']);
-const PLAIN_COMMAND = /^[A-Za-z0-9_.,:=+@%/ \t-]+$/;
+// one command string unwraps, and only when that string holds plain word
+// characters, blanks, and quotes around text with no `$`, backquote, backslash
+// or newline. Any other character, a `;`, `&&`, a pipe, `$`, a redirection, a
+// glob, a brace or a tilde, is shell syntax: the shell then runs other words
+// than the ones split here, and a glob or a variable can name a repository
+// file no word names. The words of the inner command, or null.
+const PLAIN_WORD = /(?:[A-Za-z0-9_.,:=+@%/-]+|'[^'\n]*'|"[^"$`\\!\n]*")+/y;
 
 function plainShellCommand(program, argv) {
   if (program === null || !SHELLS.has(path.basename(program))) return null;
-  if (argv.length !== 3 || argv[1] !== '-c' || !PLAIN_COMMAND.test(argv[2])) return null;
-  const words = argv[2].split(/[ \t]+/).filter((w) => w !== '');
+  if (argv.length !== 3 || argv[1] !== '-c') return null;
+  const words = [];
+  const text = argv[2].replace(/[ \t]+$/, '');
+  for (let at = 0; at < text.length;) {
+    const blank = /^[ \t]*/.exec(text.slice(at))[0].length;
+    if (blank === 0 && words.length > 0) return null;
+    PLAIN_WORD.lastIndex = at + blank;
+    const m = PLAIN_WORD.exec(text);
+    if (m === null) return null;
+    words.push(m[0].replace(/'([^']*)'|"([^"]*)"/g, (_, a, b) => a ?? b));
+    at = PLAIN_WORD.lastIndex;
+  }
   return words.length > 0 ? words : null;
 }
 
@@ -253,9 +311,8 @@ function plainShellCommand(program, argv) {
 // test file partial, and selection then gave that suite nothing.
 //
 // A program under node_modules/ or .venv/ is inside the repository, so it
-// stays partial. esbuild's service binary is one: its build() reads entry
-// files of the repository inside the binary, where this hook sees nothing, and
-// a test file that called it would look complete with those reads missing.
+// stays partial. esbuild's service binary is the exception: its requests tell
+// whether it reads files (esbuildService below).
 function childMayRead(root, name, args) {
   let { program, cwd, words, argv, env } = childCommand(name, args);
   const inner = plainShellCommand(program, argv);
@@ -289,15 +346,53 @@ function childMayRead(root, name, args) {
   return false;
 }
 
-// Section 5.7, step 2: a child is node itself when it is a fork, when its
-// program's base name is node or it is this node, or when the program is a
-// script whose first line names node. Under a shell option the program is the
-// shell, which runs whatever its command line says. npm, npx and the other
-// package runners are node scripts that start the tool they run under a shell
-// or a program of their own, so those keep the plain partial of section 5.4.
-const PACKAGE_RUNNERS = new Set(['npm', 'npx', 'pnpm', 'pnpx', 'yarn', 'corepack']);
+// esbuild's service binary takes its requests on stdin. `build` reads entry
+// files inside the binary, where this hook sees nothing. The commands below
+// carry their text in the request, and tsx, which loads a TypeScript config,
+// sends `transform` only. MEASURED on esbuild 0.18, 0.21, 0.25 and 0.28: a
+// packet is a length, an id whose low bit marks a response, and an object
+// whose first key is `command`. A packet of any other form may read.
+const ESBUILD_TEXT_ONLY = new Set(['transform', 'error', 'format-msgs', 'analyze-metafile']);
+const ESBUILD_COMMAND = Buffer.from('\x07\0\0\0command\x03');
 
-function shebangNamesNode(file) {
+function esbuildMayRead(bytes) {
+  if (!(bytes instanceof Uint8Array)) return true;
+  const packet = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (packet.length < 9 || packet.readUInt32LE(0) !== packet.length - 4) return true;
+  if ((packet.readUInt32LE(4) & 1) === 1) return false;
+  const at = 13 + ESBUILD_COMMAND.length;
+  if (packet[8] !== 6 || packet.length < at + 4 || !packet.subarray(13, at).equals(ESBUILD_COMMAND)) return true;
+  return !ESBUILD_TEXT_ONLY.has(packet.toString('latin1', at + 4, at + 4 + packet.readUInt32LE(at)));
+}
+
+// The service of one child_process call, or null: its program, and the one
+// request of a synchronous call.
+function esbuildService(name, args) {
+  if (name !== 'spawn' && name !== 'execFileSync') return null;
+  const { program, argv } = childCommand(name, args);
+  if (program === null || path.basename(program) !== 'esbuild' || !argv.some((word) => word.startsWith('--service='))) return null;
+  return { program, input: (Array.isArray(args[1]) ? args[2] : args[1])?.input };
+}
+
+// The service of esbuild lives as long as its process, so each request counts
+// for the test file that runs when it goes out.
+function watchEsbuild(child, starter) {
+  const stdin = child?.stdin;
+  if (typeof stdin?.write !== 'function') return;
+  const write = stdin.write;
+  stdin.write = function (...args) {
+    if (esbuildMayRead(args[0])) quietly(() => writers().trace.write(formatTraceLine('partial', (current() ?? starter).owner, 'child_process')));
+    return Reflect.apply(write, this, args);
+  };
+}
+
+// A child is node when it is a fork, when its program is a node binary or a
+// script whose first line names node, such as npm, npx and pnpm, or a shell
+// script that only starts node, or when a shell runs one plain command that is
+// one of those. The hook in that child reports its reads and judges each
+// process it starts by the same rules. A wrong answer here is safe: a program
+// that starts no node confirms no token.
+function firstLine(file) {
   const head = Buffer.alloc(256);
   let fd = null;
   let n = 0;
@@ -307,29 +402,87 @@ function shebangNamesNode(file) {
   } catch {
     // A program this process cannot read is not taken for node, so its test
     // file keeps the plain partial: the safe direction.
-    return false;
+    return '';
   } finally {
     if (fd !== null) fs.closeSync(fd);
   }
-  const text = head.toString('utf8', 0, n);
-  if (!text.startsWith('#!')) return false;
-  return text.slice(2).split('\n')[0].split(/\s+/).some((word) => path.basename(word) === 'node');
+  return head.toString('utf8', 0, n).split('\n')[0];
 }
 
-function isNodeChild(name, args) {
-  if (name === 'fork') return true;
-  const { program } = childCommand(name, args);
-  if (program === null || PACKAGE_RUNNERS.has(path.basename(program))) return false;
-  if (path.basename(program) === 'node') return true;
+// The lines of a shell script whose only work is to exec node: those of the
+// .bin shims that pnpm and npm write, and `exec node <words> "$@"` of a script
+// written by hand. Each line alone reads no repository file but the script and
+// starts only uname, dirname, sed, cygpath or wslpath, so the order of the
+// lines does not matter, and one line of another form refuses the script. An
+// `exec` of any other program, such as a shim of a bash script, is refused.
+const SHIM_WORD = String.raw`(?:[A-Za-z0-9_.,:=+@%/-]+|"\$\(dirname (?:-- )?"\$0"\)/[^"$\x60\\]*"|"\$basedir(?:_win)?/[^"$\x60\\]*")`;
+const SHIM_EXEC = new RegExp(String.raw`^(?:exec +"\$basedir/node(?:\.exe|\$exe)?"|exec +node(?:\.exe)?)(?: +${SHIM_WORD})+(?: +"\$@")?$`);
+const SHIM_LINES = [
+  /^$/, /^#/, /^set -e?u?$/, /^(?:else|fi|esac|;;)$/,
+  /^basedir=\$\(dirname "\$\(echo "\$0" \| sed -e 's,\\\\,\/,g'\)"\)$/,
+  /^basedir_win="\$basedir"$/, /^exe="(?:\.exe)?"$/, /^msys="(?:true)?"$/,
+  /^case `uname(?: -a)?` in$/, /^\*CYGWIN\*\|\*MINGW\*\|\*MSYS\*\)(?: basedir=`cygpath -w "\$basedir"`;;)?$/, /^\*WSL2\*\)$/,
+  /^if command -v (?:cygpath|wslpath) > ?\/dev\/null 2>&1; then$/,
+  /^basedir(?:_win)?=`cygpath -w "\$basedir"`$/, /^basedir_win="\$\(wslpath -w "\$basedir" 2> \/dev\/null\)"$/,
+  /^if \[ \$\? -ne 0 \] \|\| \[ -z "\$basedir_win" \]; then$/,
+  /^if \[ -z "\$NODE_PATH" \]; then$/, /^export NODE_PATH="[^"$`\\]*(?::\$NODE_PATH)?"$/,
+  /^(?:el)?if (?:\[ -n "\$exe" \] && )?\[ -x "\$basedir\/node(?:\.exe|\$exe)?" \]; then$/,
+  /^(?:el)?if (?:\[ -n "\$exe" \] && )?command -v node(?:\.exe)? >\/dev\/null 2>&1; then$/,
+];
+const SHELL_LINE = /^#!\s*(?:\/usr\/bin\/env\s+)?(?:\/bin\/|\/usr\/bin\/)?(?:sh|bash|dash)(?:\s+-e)?\s*$/;
+
+function startsNodeAlone(file) {
+  if (!SHELL_LINE.test(firstLine(file))) return false;
+  let lines;
+  try {
+    lines = fs.readFileSync(file, 'utf8').split('\n').map((l) => l.trim());
+  } catch {
+    // As in firstLine: an unread script is not taken for node.
+    return false;
+  }
+  let execs = 0;
+  for (const line of lines) {
+    if (/^exec +(?:node(?:\.exe)?|"\$basedir\/node(?:\.exe|\$exe)?") /.test(line) && SHIM_EXEC.test(line)) execs += 1;
+    else if (!SHIM_LINES.some((form) => form.test(line))) return false;
+  }
+  return execs > 0;
+}
+
+// Whether program starts node, and the shell script that does so, whose own
+// text the test file then reads.
+function nodeProgram(program) {
+  if (program === null) return null;
+  if (path.basename(program) === 'node') return { script: null };
   let real;
   try {
     real = fs.realpathSync(program);
   } catch {
     // A program that does not resolve starts no node: the plain partial stays.
-    return false;
+    return null;
   }
-  if (PACKAGE_RUNNERS.has(path.basename(real))) return false;
-  return real === fs.realpathSync(process.execPath) || shebangNamesNode(real);
+  if (real === fs.realpathSync(process.execPath)) return { script: null };
+  const line = firstLine(real);
+  if (line.startsWith('#!') && line.slice(2).split(/\s+/).some((word) => path.basename(word) === 'node')) return { script: null };
+  return startsNodeAlone(real) ? { script: real } : null;
+}
+
+// How the call starts node, or null: `shell` when a shell stands between, and
+// the script of nodeProgram. `exec` and variables before the command change
+// neither the program nor its reads, except PATH, which finds the program.
+function nodeStart(name, args) {
+  const { program, cwd, argv, env } = childCommand(name, args);
+  if (name === 'fork') return { shell: false, script: null };
+  // bash runs BASH_ENV and an exported function in place of the command.
+  const altered = env.BASH_ENV || Object.keys(env).some((k) => k.startsWith('BASH_FUNC_'));
+  const inner = plainShellCommand(program, argv);
+  if (inner === null) {
+    const found = nodeProgram(program);
+    return found === null || (found.script !== null && altered) ? null : { shell: false, ...found };
+  }
+  if (altered) return null;
+  while (inner.length > 0 && (inner[0] === 'exec' || /^(?!PATH=)[A-Za-z_][A-Za-z0-9_]*=/.test(inner[0]))) inner.shift();
+  const found = inner.length > 0 ? nodeProgram(resolveProgram(inner[0], cwd, env)) : null;
+  return found === null ? null : { shell: true, ...found };
 }
 
 let tokens = 0;
@@ -342,13 +495,16 @@ function newToken() {
 // The environment a Worker or child starts with: a copy of the one the call
 // names, or of process.env, plus the handoff. process.env itself is never
 // written, because every test file of this worker reads it, and two test files
-// would then share one owner.
+// would then share one owner. A test setup may keep only the variables it
+// knows, so the trace folder and the hook go in again when they are gone.
 function handoffEnv(base, cur, token, child) {
   const env = { ...(base == null ? process.env : base) };
+  env.DEVBOX_TRACE_DIR = TRACE_DIR;
+  if (!env.NODE_OPTIONS?.includes('devbox-trace-hook.mjs')) env.NODE_OPTIONS = `${LOAD_HOOK} ${env.NODE_OPTIONS ?? ''}`.trimEnd();
   env.DEVBOX_TRACE_ROOT = cur.root;
   env.DEVBOX_TRACE_OWNER = cur.owner;
   env.DEVBOX_TRACE_TOKEN = token;
-  if (child) env.DEVBOX_TRACE_PARENT = String(process.pid);
+  if (child) env.DEVBOX_TRACE_PARENT = child === 'shell' ? `${process.pid}/sh` : String(process.pid);
   else delete env.DEVBOX_TRACE_PARENT;
   return env;
 }
@@ -357,17 +513,22 @@ function isOptions(o) {
   return typeof o === 'object' && o !== null && !Array.isArray(o);
 }
 
-// The arguments of one spawn, execFile or fork call with the handoff in its
-// options, placed where node's own parse looks for them: after the argument
+// The arguments of one child_process call with the handoff in its options, placed where node's own parse looks for them: after the argument
 // array when there is one, before a callback.
-function withHandoff(args, cur, token) {
+function withHandoff(name, args, cur, token, child) {
   const out = [...args];
-  let i = Array.isArray(out[1]) || (out.length > 2 && out[1] == null) ? 2 : 1;
-  if (isOptions(out[i])) {
-    out[i] = { ...out[i], env: handoffEnv(out[i].env, cur, token, true) };
+  if (name === 'exec' || name === 'execSync') {
+    const env = handoffEnv(isOptions(out[1]) ? out[1].env : undefined, cur, token, child);
+    if (isOptions(out[1])) out[1] = { ...out[1], env };
+    else out.splice(1, out.length > 1 && out[1] == null ? 1 : 0, { env });
     return out;
   }
-  const options = { env: handoffEnv(undefined, cur, token, true) };
+  let i = Array.isArray(out[1]) || (out.length > 2 && out[1] == null) ? 2 : 1;
+  if (isOptions(out[i])) {
+    out[i] = { ...out[i], env: handoffEnv(out[i].env, cur, token, child) };
+    return out;
+  }
+  const options = { env: handoffEnv(undefined, cur, token, child) };
   if (i === 1) {
     if (out.length > 1 && out[1] == null) out[1] = [];
     else out.splice(1, 0, []);
@@ -472,21 +633,63 @@ function record(kind, target) {
     }
     const token = newToken();
     w.trace.write(tokenLine('partial', cur.owner, 'worker_threads', token));
-    return { args: [file, { ...options, env: handoffEnv(options.env, cur, token, false) }, ...rest], started };
+    return { args: [file, { ...options, env: handoffEnv(options.env ?? THREAD_ENV, cur, token, false) }, ...rest], started };
   }
   if (kind === 'child') {
     if (!childMayRead(cur.root, target.name, target.args)) return undefined;
+    const service = esbuildService(target.name, target.args);
+    if (service !== null && (target.name === 'spawn' || !esbuildMayRead(service.input))) {
+      note(w, cur, 'read', service.program, null);
+      return { args: target.args, started: target.name === 'spawn' ? (child) => watchEsbuild(child, cur) : null };
+    }
     const started = target.name.endsWith('Sync') ? null : (child) => track(child, cur.owner, false);
-    if (isNodeChild(target.name, target.args)) {
+    const node = nodeStart(target.name, target.args);
+    if (node !== null) {
+      if (node.script !== null) note(w, cur, 'read', node.script, null);
       const token = newToken();
       w.trace.write(tokenLine('partial', cur.owner, 'child_process', token));
-      return { args: withHandoff(target.args, cur, token), started };
+      return { args: withHandoff(target.name, target.args, cur, token, node.shell ? 'shell' : 'child'), started };
     }
     w.trace.write(formatTraceLine('partial', cur.owner, 'child_process'));
     return { args: target.args, started };
   }
+  if (kind === 'unseen') {
+    w.trace.write(formatTraceLine('partial', cur.owner, target));
+    return;
+  }
   const abs = toAbs(target);
   if (abs === null) return;
+  let mod;
+  const caller = () => (mod === undefined ? (mod = callerModule(cur.root)) : mod);
+  if (kind === 'copy') noteTree(w, cur, abs, caller);
+  else note(w, cur, kind, abs, caller);
+}
+
+// Every file and folder a recursive copy of abs reads, down to a setup output.
+function noteTree(w, cur, abs, caller) {
+  note(w, cur, 'read', abs, caller);
+  const c = classifyPath(cur.root, abs);
+  if (c === null || c.kind !== 'read' || /^\.git(-common)?(\/|$)/.test(c.rel)) return;
+  let entries;
+  try {
+    entries = fs.readdirSync(abs);
+  } catch {
+    // A file, or a path that is not there: the read above names it.
+    return;
+  }
+  note(w, cur, 'list', abs, caller);
+  for (const entry of entries) noteTree(w, cur, path.join(abs, entry), caller);
+}
+
+// The trace line of one read or listing of the path abs. caller gives its
+// innermost repository module. It takes a stack trace, so a path that names no
+// repository file never asks: a type check stats thousands under node_modules.
+function note(w, cur, kind, abs, caller) {
+  // The module cache of vitest holds the compiled text of repository modules,
+  // which the import graph records. Almost every test file reads it, so any
+  // edit of pnpm-lock.yaml selected them all. A cache that the config moves to
+  // another folder still counts.
+  if (/\/node_modules\/\.vitest-cache(\/|$)/.test(abs)) return;
   const c = classifyPath(cur.root, abs);
   if (c === null) return;
   // The git database of a workspace, the `.git` file of a worktree and
@@ -507,7 +710,7 @@ function record(kind, target) {
     return;
   }
   w.trace.write(line);
-  const mod = callerModule(cur.root);
+  const mod = caller === null ? null : caller();
   if (mod !== null && mod !== cur.owner) {
     const modLine = formatTraceLine(kind, mod, c.rel);
     if (modLine !== null) w.modules.write(modLine);
@@ -534,12 +737,63 @@ function wrap(obj, name, kind, argOf = (args) => args[0]) {
         }
       }
     }
-    const result = new.target ? Reflect.construct(orig, call, new.target) : Reflect.apply(orig, this, call);
+    const run = () => (new.target ? Reflect.construct(orig, call, new.target) : Reflect.apply(orig, this, call));
+    // exec calls the wrapped execFile, which would hand over a second token
+    // that only one child can confirm.
+    const result = kind === 'child' ? quietly(run) : run();
     if (started !== null) started(result);
     return result;
   };
   Object.defineProperties(wrapped, Object.getOwnPropertyDescriptors(orig));
   obj[name] = wrapped;
+}
+
+// What a node child reads to load a module: the file, and each package.json
+// that node looks for from its folder up to the first one there, which sets the
+// module's type, its exports and its imports. A specifier that does not
+// resolve depends on the file it names not being there.
+const packageDirs = new Set();
+
+function noteModule(url) {
+  const cur = current();
+  if (cur === null || typeof url !== 'string' || !url.startsWith('file:')) return;
+  const w = writers();
+  const file = fileURLToPath(url.replace(/[?#].*$/, ''));
+  note(w, cur, 'read', file, null);
+  for (let dir = path.dirname(file); !packageDirs.has(dir); dir = path.dirname(dir)) {
+    packageDirs.add(dir);
+    const manifest = path.join(dir, 'package.json');
+    note(w, cur, 'read', manifest, null);
+    if (dir === cur.root || dir === path.dirname(dir) || isFile(manifest)) break;
+  }
+}
+
+function resolveModule(specifier, context, nextResolve) {
+  let found;
+  try {
+    found = nextResolve(specifier, context);
+  } catch (err) {
+    if (/^(?:\.{0,2}\/|file:)/.test(specifier)) {
+      quietly(() => noteModule(new URL(specifier, context.parentURL ?? pathToFileURL(`${process.cwd()}/`)).href));
+    }
+    throw err;
+  }
+  quietly(() => noteModule(found.url));
+  return found;
+}
+
+// A loader of another thread reads files this hook does not see. One whose
+// source stands in a data: URL and names no way to reach a module or a global
+// that reads only changes what node's own resolution returns.
+function loaderMayRead(specifier) {
+  const m = /^data:text\/javascript(;charset=utf-8)?,/i.exec(String(specifier));
+  if (m === null) return true;
+  try {
+    return /\b(?:import|require|process|globalThis|global|self|fetch|eval|Function|constructor|WebAssembly)\b|\\u/.test(decodeURIComponent(String(specifier).slice(m[0].length)));
+  } catch {
+    // A source that does not decode is not known, so its test file is partial.
+    return true;
+  }
 }
 
 // open reads unless its flags only write: `w` and `a` truncate or append, so
@@ -566,6 +820,13 @@ if (TRACE_DIR) {
   for (const name of ['readFile', 'stat', 'lstat', 'access', 'readlink']) wrap(fs.promises, name, 'read');
   for (const name of ['readdir', 'opendir']) wrap(fs.promises, name, 'list');
   wrap(fs.promises, 'open', 'read', openTarget);
+  for (const name of ['copyFile', 'copyFileSync', 'openAsBlob']) wrap(fs, name, 'read');
+  wrap(fs.promises, 'copyFile', 'read');
+  for (const name of ['cp', 'cpSync']) wrap(fs, name, 'copy');
+  wrap(fs.promises, 'cp', 'copy');
+  wrap(process, 'loadEnvFile', 'read', (args) => args[0] ?? '.env');
+  // execve puts another program in the place of this one.
+  wrap(process, 'execve', 'unseen', () => 'process.execve');
   // A child process reads files this process cannot see, so the test file
   // that starts one that may read repository files is partial (spec section
   // 5.4). The pool's own workers are started by the main vitest process,
@@ -576,7 +837,14 @@ if (TRACE_DIR) {
   wrap(workerThreads, 'Worker', 'worker', (args) => args);
   // Section 5.7, step 3: confirm at load, never at exit, because a Worker's
   // exit handler does not run on terminate().
-  if (handed !== null) writers().trace.write(tokenLine('covered', handed.owner, handed.token));
+  if (handed !== null) {
+    if (typeof nodeModule.registerHooks === 'function') nodeModule.registerHooks({ resolve: resolveModule });
+    if (workerThreads.isMainThread) {
+      wrap(process, 'dlopen', 'unseen', () => 'native addon');
+      wrap(nodeModule, 'register', 'unseen', (args) => (loaderMayRead(args[0]) ? 'module loader' : undefined));
+    }
+    if (seesAll()) writers().trace.write(tokenLine('covered', handed.owner, handed.token));
+  }
   // An ESM `import { readFileSync } from 'node:fs'` binds the export as it was
   // when the module loaded. This copies the wrappers into those bindings.
   syncBuiltinESMExports();

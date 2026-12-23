@@ -1,0 +1,97 @@
+#!/bin/bash
+# `devbox flaky`: the test files that failed and then passed alone, under the
+# retry=1 of their step.
+#
+#   devbox flaky [--days <n> | --run <run-id>] [--json]
+#
+# It reads the records of the last <n> days (7), of every worktree, or the one
+# record of --run, and prints each file with the count of the gates it was
+# flaky in, the largest first.
+#
+# Exit 0, also when no file was flaky, 1 when the period holds no record or
+# --run names none, 2 for a usage error or a directory outside a git checkout.
+set -euo pipefail
+_here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=client/libexec/devbox-record
+source "$_here/devbox-record"
+
+usage() {
+  echo "usage: devbox flaky [--days <n> | --run <run-id>] [--json]" >&2
+  exit 2
+}
+
+days="" only="" json=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --days) days="${2-}"; [ "$#" -ge 2 ] || usage; shift 2 ;;
+    --run) only="${2-}"; [ "$#" -ge 2 ] || usage; shift 2 ;;
+    --json) json=1; shift ;;
+    *) usage ;;
+  esac
+done
+[ -z "$days" ] || [ -z "$only" ] || usage
+days="${days:-7}"
+[[ "$days" =~ ^[1-9][0-9]{0,4}$ ]] || { echo "devbox flaky: --days takes a whole number of days from 1, not '$days'" >&2; usage; }
+[ -z "$only" ] || [[ "$only" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "devbox flaky: '$only' is not a run id" >&2; usage; }
+git rev-parse --git-dir >/dev/null 2>&1 || { echo "devbox flaky: $PWD is not inside a git checkout" >&2; exit 2; }
+
+dir="$(devbox_record_dir)"
+since=$(($(date +%s) - days * 86400))
+printf -v since_text '%(%Y-%m-%d %H:%M)T' "$since"
+if [ -n "$only" ]; then
+  files=("$dir/$only.record") since=0
+else
+  files=("$dir"/*.record)
+fi
+rc=3
+if [ -e "${files[0]}" ]; then
+  rc=0
+  # shellcheck disable=SC2016  # an awk program: awk expands its $1, never bash
+  FLAKY_SINCE="$since" FLAKY_DAYS="$days" FLAKY_RUN="$only" FLAKY_JSON="$json" \
+    LC_ALL=C awk -F'\t' "$_DEVBOX_RECORD_AWK_JSON$_DEVBOX_RECORD_AWK_HEAD"'
+    function begin() { n = 0 }
+    $1 == "file" && $5 == "flaky" { found[++n] = $2 "\t" $4 }
+    function done(   i, k) {
+      if (at !~ /^[0-9]+$/ || at + 0 < ENVIRON["FLAKY_SINCE"] + 0) return
+      gates++
+      for (i = 1; i <= n; i++) {
+        k = found[i]
+        if (!(k in count)) { keys[++nk] = k; count[k] = 0; last[k] = "0" }
+        count[k]++
+        if (at + 0 > last[k] + 0 || (at + 0 == last[k] + 0 && run > lastrun[k])) { last[k] = at; lastrun[k] = run }
+      }
+    }
+    END {
+      if (!gates) exit 3
+      for (i = 2; i <= nk; i++) {
+        k = keys[i]
+        for (j = i - 1; j >= 1 && (count[keys[j]] < count[k] || (count[keys[j]] == count[k] && keys[j] > k)); j--) keys[j + 1] = keys[j]
+        keys[j + 1] = k
+      }
+      one = ENVIRON["FLAKY_RUN"]
+      if (ENVIRON["FLAKY_JSON"] == 1) {
+        printf "{%s,\"gates\":%d,\"files\":[", (one != "" ? "\"run\":" js(one) : "\"days\":" num(ENVIRON["FLAKY_DAYS"])), gates
+        for (i = 1; i <= nk; i++) {
+          k = keys[i]; split(k, a, "\t")
+          printf "%s{\"step\":%s,\"path\":%s,\"count\":%d,\"last_run\":%s,\"last_at\":%s}", (i > 1 ? "," : ""), js(a[1]), js(a[2]), count[k], js(lastrun[k]), num(last[k])
+        }
+        print "]}"
+        exit
+      }
+      if (!nk && one != "") print "no flaky test file in run " one
+      else if (!nk) printf "no flaky test file in %d gates of the last %d days\n", gates, ENVIRON["FLAKY_DAYS"]
+      for (i = 1; i <= nk; i++) {
+        k = keys[i]; split(k, a, "\t")
+        printf "%5d  %s  %s  last in run %s\n", count[k], a[1], a[2], lastrun[k]
+      }
+    }' "${files[@]}" || rc=$?
+fi
+if [ "$rc" = 3 ]; then
+  if [ -n "$only" ]; then
+    echo "devbox flaky: no gate record of run $only under $dir" >&2
+  else
+    echo "devbox flaky: no gate record since $since_text under $dir" >&2
+  fi
+  exit 1
+fi
+exit "$rc"

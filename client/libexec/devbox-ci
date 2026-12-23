@@ -10,6 +10,14 @@
 #
 #   {"include":[{"step":"lint","shard":"1/1"},{"step":"test","shard":"1/4"},...]}
 #
+# GitHub refuses a matrix of more than 256 jobs, so the steps with no runner
+# whose names share the part before the first `:` are one entry, such as
+# `typecheck:*`, which `--step` reads. A step in DEVBOX_CI_APART, names
+# separated by spaces, keeps an entry of its own, and so does each step beside
+# it: a group holds every step of its prefix or none, and so a runner step of
+# the prefix leaves the others apart too. The shared workflow names the steps it
+# skips and those with a runner label of their own there.
+#
 # A CI job runs `devbox verify --local --step <step> --shard <shard>` per entry.
 #
 # Exit 0, 2 for a usage error, a directory outside a git checkout, or a steps
@@ -177,9 +185,26 @@ if [ "${#STEP_NAMES[@]}" -eq 0 ]; then
   exit 2
 fi
 
+declare -A members=() apart=() grouped=()
+for step in "${STEP_NAMES[@]}"; do
+  [[ "$step" == *:* ]] || continue
+  group="${step%%:*}"
+  members[$group]=$((${members[$group]-0} + 1))
+  [ -z "${STEP_RUNNER[$step]-}" ] || apart[$group]=1
+  case " ${DEVBOX_CI_APART:-} " in *" $step "*) apart[$group]=1 ;; esac
+done
+
 out='{"include":['
 sep=""
 for step in "${STEP_NAMES[@]}"; do
+  group="${step%%:*}"
+  if [ "$group" != "$step" ] && [ "${members[$group]}" -gt 1 ] && [ -z "${apart[$group]-}" ]; then
+    [ -z "${grouped[$group]-}" ] || continue
+    grouped[$group]=1
+    out+="$sep{\"step\":\"$group:*\",\"shard\":\"1/1\"}"
+    sep=","
+    continue
+  fi
   shards="${STEP_SHARDS[$step]-}"
   [ -n "$shards" ] || shards=1
   [[ "$shards" =~ ^[1-9][0-9]*$ ]] || {

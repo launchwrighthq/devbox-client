@@ -116,12 +116,15 @@ case "$mode" in
         if ($2 in failed) failed[$2] = failed[$2] "," js($4)
         else failed[$2] = js($4)
       }
+      $1 == "file" && $5 == "flaky" { flaky[$2] = flaky[$2] (flaky[$2] == "" ? "" : ",") js($4) }
+      $1 == "plan" { why[$2] = ",\"plan\":" js($3) ",\"reason\":" js($4) ",\"first_diff\":" ($5 == "none" ? "null" : js($5)) }
+      $1 == "edited" { edited = ",\"edited\":" num($2) }
       $1 == "file" && $5 == "open" { open = open (open == "" ? "" : ",") "{\"step\":" js($2) ",\"path\":" js($4) "}" }
       END {
         printf "{\"run\":%s,\"at\":%s,\"client\":%s,\"branch\":%s,\"commit\":%s,\"target\":%s,\"scope\":%s,\"complete\":%s,\"steps\":[",
           hdr("run"), num(h["at"]), hdr("client"), hdr("branch"), hdr("commit"), hdr("target"), hdr("scope"), (h["complete"] == "1" ? "true" : "false")
-        for (i = 1; i <= n; i++) printf "%s%s,\"failed_files\":[%s]}", (i > 1 ? "," : ""), line[i], failed[name[i]]
-        printf "],\"unfinished_files\":[%s]}\n", open
+        for (i = 1; i <= n; i++) printf "%s%s,\"failed_files\":[%s]%s,\"flaky_files\":[%s]}", (i > 1 ? "," : ""), line[i], failed[name[i]], why[name[i]], flaky[name[i]]
+        printf "],\"unfinished_files\":[%s]%s}\n", open, edited
       }' "$record"
     ;;
   log)

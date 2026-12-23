@@ -30,7 +30,7 @@ usage() {
   cat <<'EOF'
 usage: devbox <command> [args]
 
-  verify [--local [--setup | --no-setup] | --target <name>] [--full | --changed | --fresh] [--step <name>]... [--plan]
+  verify [--local [--setup | --no-setup] | --target <name>] [--full | --changed | --fresh] [--step <name>]... [--file <path>]... [--failed] [--plan [--json]]
                          run this checkout's gate, the steps of .devbox/steps, on the
                          first target whose pool grants; a step whose inputs did not
                          change since it passed is carried; --local runs it here,
@@ -39,12 +39,34 @@ usage: devbox <command> [args]
                          --target joins one target from .devbox.env, or runpod,
                          this checkout's pod; --full carries nothing, --changed carries what it
                          can; --fresh is --full and discards the ledger of a stopped
-                         gate; --step runs only that step; --plan prints the plan
-                         and runs nothing
+                         gate; --step runs only that step, or with a trailing *,
+                         such as 'typecheck:*', each step that starts so; --file
+                         runs only that test file; --failed runs what failed in
+                         the newest gate of this branch; --plan prints the plan
+                         and runs nothing, with --json as data
   result [--failed-steps | --failed-files [<step>] | --log <step> | --json]
                          print this checkout's newest gate record, its failed
                          steps, its failed test files, the saved log of one step,
                          or the whole record as one JSON object
+  why <step> [<file>]    print the nearest stored pass of a step, or of one of its
+                         test files: its branch, run and target, and the paths
+                         whose content differs here
+  waste [--days <n>] [--step <name>] [--json]
+                         print the seconds the gates of the last <n> days (7) ran,
+                         by step, plan and reason, and the gates that ran twice
+                         on one content
+  flaky [--days <n> | --run <run-id>] [--json]
+                         print the test files that failed and then passed alone
+                         under retry=1, with the count of the gates of the last
+                         <n> days (7), or those of one gate
+  reach [--branch <name>] <path>...
+                         print how many test files of each step read the path
+  reach --hubs [--step <name>] [--branch <name>]
+                         print the paths that more than half of a step's test
+                         files read, and those files by their count of reads
+  reach --hubs (--save | --check) [--step <name>]
+                         write the hubs to .devbox/reach.json, or exit 1 when
+                         they reach more test files than that file allows
   probe [--local] <rev>  run the failed test files of the newest record at <rev>
                          in a temporary worktree, through devbox run or here with
                          --local, and print one line per file
@@ -127,6 +149,10 @@ case "${1:-}" in
   verify)  shift; runnable "$LIBEXEC/devbox-verify" "$@"; exec "$LIBEXEC/devbox-verify" "$@" ;;
   run)     shift; runnable "$LIBEXEC/devbox-run" "$@"; exec "$LIBEXEC/devbox-run" "$@" ;;
   result)  shift; runnable "$LIBEXEC/devbox-result" "$@"; exec "$LIBEXEC/devbox-result" "$@" ;;
+  why)     shift; runnable "$LIBEXEC/devbox-why" "$@"; exec "$LIBEXEC/devbox-why" "$@" ;;
+  waste)   shift; runnable "$LIBEXEC/devbox-waste" "$@"; exec "$LIBEXEC/devbox-waste" "$@" ;;
+  reach)   shift; runnable "$LIBEXEC/devbox-reach" "$@"; exec "$LIBEXEC/devbox-reach" "$@" ;;
+  flaky)   shift; runnable "$LIBEXEC/devbox-flaky" "$@"; exec "$LIBEXEC/devbox-flaky" "$@" ;;
   probe)   shift; runnable "$LIBEXEC/devbox-probe" "$@"; exec "$LIBEXEC/devbox-probe" "$@" ;;
   ci)      shift; runnable "$LIBEXEC/devbox-ci" "$@"; exec "$LIBEXEC/devbox-ci" "$@" ;;
   setup)   shift; runnable "$LIBEXEC/devbox-setup" "$@"; exec "$LIBEXEC/devbox-setup" "$@" ;;

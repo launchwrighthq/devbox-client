@@ -19,6 +19,11 @@
 #                        devbox_ledger.py and devbox-trace-hook.mjs; required
 #                        when DEVBOX_LEDGER is set and the plan holds a runner
 #                        step
+#   DEVBOX_LEDGER_STEP   set by this program for the runner of a `retry` step:
+#                        a file of that step alone, to which the plug-ins also
+#                        write their file lines, a `skip` line for a skipped
+#                        module and a `halt` line for a run that failed or
+#                        stopped in a way no file names
 #   DEVBOX_TOKENS        the grant; unset on a laptop and in CI, where the
 #                        cores of nproc stand for it; also the most runner
 #                        steps that run at once
@@ -48,8 +53,10 @@
 # `devbox-steps: untraced <name> <reason>` line for a step whose trace cannot
 # run, the batch lines of a streamed step whose files run in batches, one
 # `devbox-steps: <name> left its cgroup <dir>` line for a cgroup=nested step
-# whose cgroup could not be removed, then a
-# summary table, the full log of each failed step after
+# whose cgroup could not be removed, one line when a `retry` step runs its
+# failed files again and one that names those that passed then, then a
+# summary table, the full log of each failed step and of each step with such a
+# file after
 # `== <name>: <log path>`, the `devbox-steps: trace <name> <seq> <chunk>` lines
 # of each traced step, and last one `devbox-steps: result <name>
 # <pass|fail|resumed|carried> <seconds> <code>` line per step, in plan order.
@@ -74,7 +81,7 @@ VITEST_DIR=node_modules/.devbox-ledger
 # ── the plan ─────────────────────────────────────────────────────────────────
 
 NAMES=()
-declare -A MODE=() RUNNER=() AFTER=() CMD=() LINE=() FILES=() TESTS=() DIR=() TRACE=() MEM=() NESTED=() WMIN=() COLLECT=()
+declare -A MODE=() RUNNER=() AFTER=() CMD=() LINE=() FILES=() TESTS=() DIR=() TRACE=() MEM=() NESTED=() WMIN=() COLLECT=() RETRY_STEPS=()
 
 n=0
 while IFS= read -r line || [ -n "$line" ]; do
@@ -183,6 +190,19 @@ while IFS= read -r line || [ -n "$line" ]; do
       [[ "${fields[2]}" =~ ^[1-9][0-9]{0,3}$ ]] || plan_die "$n" "the workers of $name is $(printf '%q' "${fields[2]}"), not a whole number from 1"
       WMIN[$name]="${fields[2]}"
       ;;
+    retry)
+      # The retry= of .devbox/steps: a runner step whose failed test files run
+      # once more, alone, after its first pass.
+      if [ "${#tabs}" -ne 2 ] || [ "${#fields[@]}" -ne 3 ]; then
+        plan_die "$n" "a retry line has 3 non-empty fields separated by one tab"
+      fi
+      name="${fields[1]}"
+      [ -n "${MODE[$name]+x}" ] || plan_die "$n" "a retry line names $(printf '%q' "$name"), which no step line above it plans"
+      [ "${RUNNER[$name]}" != - ] || plan_die "$n" "a retry line names $name, which names no runner"
+      [ -z "${RETRY_STEPS[$name]+x}" ] || plan_die "$n" "the retry of $name is given twice"
+      [ "${fields[2]}" = 1 ] || plan_die "$n" "the retry of $name is $(printf '%q' "${fields[2]}"), not 1"
+      RETRY_STEPS[$name]=1
+      ;;
     collect)
       # The shard <i>/<n> of a pytest step whose files the client could not
       # ask its pytest for: this program asks it before any step starts.
@@ -199,7 +219,7 @@ while IFS= read -r line || [ -n "$line" ]; do
       fi
       COLLECT[$name]="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
       ;;
-    *) plan_die "$n" "a line starts with step, file, test, memory, cgroup, workers or collect, and this one starts with $(printf '%q' "${fields[0]-}")" ;;
+    *) plan_die "$n" "a line starts with step, file, test, memory, cgroup, workers, retry or collect, and this one starts with $(printf '%q' "${fields[0]-}")" ;;
   esac
 done <"$DEVBOX_STEPS_PLAN"
 [ "${#NAMES[@]}" -gt 0 ] || die "the plan $DEVBOX_STEPS_PLAN holds no step"
@@ -278,6 +298,24 @@ if [ -n "$LEDGER" ] && [ "$RESUME" = 1 ] && [ -f "$LEDGER" ]; then
     OWED_FILES[$r]="$(RUNNER_NAME="$r" awk -F '\t' '
       $1 == "file" && $2 == ENVIRON["RUNNER_NAME"] && NF >= 4 { last[$3] = $4 }
       END { for (f in last) if (last[f] == "fail" || last[f] == "start") print f }' "$LEDGER")" \
+      || die "cannot read the ledger $LEDGER"
+  done
+fi
+
+# The files of each runner that this gate already ran a second time under
+# retry=1, from the `retry` lines of its ledger, which outlive a stop.
+declare -A RETRIED_FILES=()
+ledger_retry() {
+  local f
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    printf 'retry\t%s\t%s\n' "$1" "$f" >>"$LEDGER" || fatal "cannot append to the ledger $LEDGER"
+    RETRIED_FILES[$1]+="$f"$'\n'
+  done <<<"$2"
+}
+if [ -n "$LEDGER" ] && [ "$RESUME" = 1 ] && [ -f "$LEDGER" ]; then
+  for r in vitest pytest; do
+    RETRIED_FILES[$r]="$(RUNNER_NAME="$r" awk -F '\t' '$1 == "retry" && $2 == ENVIRON["RUNNER_NAME"] && NF == 3 { print $3 }' "$LEDGER")"$'\n' \
       || die "cannot read the ledger $LEDGER"
   done
 fi
@@ -448,6 +486,17 @@ for name in "${NAMES[@]}"; do
   [ -z "$list" ] || list="$(printf '%s' "$list" | LC_ALL=C sort)"$'\n'
   HASLIST[$name]=1
   RUNLIST[$name]="$list"
+  # A file of a retry step that failed before the stop runs its retry now.
+  if [ -n "${RETRY_STEPS[$name]+x}" ] && [ -n "${OWED_FILES[${RUNNER[$name]}]-}" ]; then
+    list="$(RUNNER_NAME="${RUNNER[$name]}" awk -F '\t' '
+      phase == "own" { if ($0 != "") own[$0] = 1; next }
+      $1 == "retry" && $2 == ENVIRON["RUNNER_NAME"] { again[$3] = 1 }
+      $1 == "file" && $2 == ENVIRON["RUNNER_NAME"] && NF >= 4 { last[$3] = $4 }
+      END { for (f in last) if (last[f] == "fail" && (f in own) && !(f in again)) print f }' \
+      phase=own <(printf '%s' "$list") phase=ledger "$LEDGER" | LC_ALL=C sort)" || die "cannot read the ledger $LEDGER"
+    ledger_retry "${RUNNER[$name]}" "$list"
+    list="${RUNLIST[$name]}"
+  fi
   # Every file this step would run passed in an earlier run of this gate. An
   # empty list would reach the runner as no file filter at all, and run the
   # whole suite.
@@ -1174,6 +1223,7 @@ run_batches() {
   if [ "$n" = 1 ]; then
     printf 'devbox-steps: %s\n' "${BATCHES[0]}" >>"$log"
     run_command "$name" "$script" "$log" || rc=$?
+    [ "$rc" = 0 ] || echo "$rc" >>"$STATE_DIR/$name.codes"
     return "$rc"
   fi
   local total=0
@@ -1185,6 +1235,7 @@ run_batches() {
     b=0
     run_command "$name" "$(batch_script "$script" "$i")" "$log" || b=$?
     if [ "$b" != 0 ]; then
+      echo "$b" >>"$STATE_DIR/$name.codes"
       step_note "$name" "$log" "$name batch $((i + 1)) of $n failed with code $b"
       [ "$rc" != 0 ] || rc="$b"
     fi
@@ -1221,6 +1272,9 @@ run_step() {
   script="$STATE_DIR/$name.sh"
   tdir="$(trace_dir_of "$name")"
   export DEVBOX_WORKERS="$workers"
+  # Another step's file here would be one of a nested run.
+  unset DEVBOX_LEDGER_STEP
+  [ -z "$LEDGER" ] || [ -z "${RETRY_STEPS[$name]+x}" ] || export DEVBOX_LEDGER_STEP="$STATE_DIR/$name.files"
   # A wave runs its slice of the list. The job is a fork, so the slice
   # replaces the list in this job alone.
   [ "$wave" = 0 ] || RUNLIST[$name]="$4"
@@ -1284,6 +1338,7 @@ start_step() {
   RESERVED[$name]="$3"
   WORKERS_NOW[$name]="$workers"
   if [ "$wave" -le 1 ]; then
+    START_T[$name]="$SECONDS"
     : >"$log" || fatal "cannot write the log $log"
     ledger_step "$name" start
     # Before the fork, so a streamed step's first line never comes before its
@@ -1299,7 +1354,11 @@ start_step() {
     fi
     [ "$name" != "$STREAM" ] || echo "== $name: $log"
   fi
-  if [ "$wave" -ge 1 ]; then
+  if [ -n "${RETRYING[$name]+x}" ]; then
+    text="$name runs its $WAVE_TAKEN failed files again, alone, with $workers workers"
+    echo "$(stamp) $text"
+    printf 'devbox-steps: %s\n' "$text" >>"$log" || fatal "cannot write the log $log"
+  elif [ "$wave" -ge 1 ]; then
     text="$name wave $wave: $WAVE_TAKEN of $WAVE_LEFT_N files left, $workers of its $4 workers"
     if [ "$wave" = 1 ]; then echo "$(stamp) $text"; else echo "$(stamp) $text, reserving $(gib "$3")"; fi
     printf 'devbox-steps: %s\n' "$text" >>"$log" || fatal "cannot write the log $log"
@@ -1419,9 +1478,90 @@ wave_ended() {
   WORKERS_NOW[$name]=0
 }
 
+# ── retry=1 ──────────────────────────────────────────────────────────────────
+#
+# A runner step with a `retry` line runs its failed files once more, alone, in
+# one run of its command after its last wave or batch. The step is green when
+# that run passes and every file of it passed. A failure that no file names
+# gets no retry, because the files that did fail say nothing about it: a code
+# other than 1, a file left open by a crash, or a `halt` line, which also
+# stands for a run that stopped before its last file (--bail, -x).
+declare -A START_T=() RETRYING=() FLAKY_FILES=()
+
+# step_ledger_failed <name>: the files whose last line in the step's own
+# ledger is `fail`, one per line. Status 1 when a file is open or the run
+# halted.
+step_ledger_failed() {
+  local own="$STATE_DIR/$1.files"
+  [ -f "$own" ] || return 0
+  awk -F '\t' '
+    $1 == "file" && NF >= 4 { last[$3] = $4 }
+    $1 == "skip" { last[$3] = "skip" }
+    $1 == "halt" { halted = 1 }
+    END {
+      for (f in last) if (last[f] == "start") halted = 1
+      if (halted) exit 1
+      for (f in last) if (last[f] == "fail") print f
+    }' "$own" | LC_ALL=C sort
+}
+
+# retry_due <name>: whether step <name>, whose first pass ended, runs its
+# failed files again. It then sets the wave state to that run.
+retry_due() {
+  local name="$1" rc secs runner="${RUNNER[$1]}" failed f n=0
+  [ -n "${RETRY_STEPS[$name]+x}" ] && [ -n "$LEDGER" ] && [ -z "${RETRYING[$name]+x}" ] || return 1
+  read -r rc secs <"$STATE_DIR/$name.done"
+  [ "${WAVE_RC[$name]:-0}" = 0 ] || rc="${WAVE_RC[$name]}"
+  [ "$rc" = 1 ] && [ -f "$STATE_DIR/$name.codes" ] || return 1
+  ! grep -qvx 1 "$STATE_DIR/$name.codes" || return 1
+  failed="$(step_ledger_failed "$name")" && [ -n "$failed" ] || return 1
+  while IFS= read -r f; do
+    [ -f "$f" ] && [ "${f#-}" = "$f" ] || return 1
+    [ -z "${DIR[$name]}" ] || [ "${f#"${DIR[$name]}"}" != "$f" ] || return 1
+    # It ran its retry in the part of this gate before a stop.
+    [[ $'\n'"${RETRIED_FILES[$runner]-}" != *$'\n'"$f"$'\n'* ]] || return 1
+    n=$((n + 1))
+  done <<<"$failed"
+  ledger_retry "$runner" "$failed"
+  rm -f "$STATE_DIR/$name.done" "$STATE_DIR/$name.codes" "$STATE_DIR/$name.files"
+  RETRYING[$name]="$failed"
+  FILE_COUNT[$name]="$n"
+  # The last wave a step may have takes every file left. The step's trace
+  # folder keeps what its first pass wrote.
+  WAVE_LEFT[$name]="$failed"$'\n'
+  WAVE_TOTAL[$name]="$n" WAVE_NO[$name]=$((WAVE_MAX - 1)) WAVE_RC[$name]=1 WAVE_T0[$name]="${START_T[$name]}"
+  RESERVED[$name]=0 WORKERS_NOW[$name]=0
+}
+
+# retry_ended <name>: read the result of the retry. The step's code becomes 0
+# when the run and each of its files passed, else it stays that of the first
+# pass. FLAKY_FILES names the files that passed.
+retry_ended() {
+  local name="$1" rc secs f passed="" all=1
+  read -r rc secs <"$STATE_DIR/$name.done"
+  rm -f "$STATE_DIR/$name.done"
+  [ ! -f "$STATE_DIR/$name.files" ] \
+    || passed="$(awk -F '\t' '$1 == "file" && NF >= 4 { last[$3] = $4 } END { for (f in last) if (last[f] == "pass") print f }' "$STATE_DIR/$name.files")"
+  while IFS= read -r f; do
+    if [[ $'\n'"$passed"$'\n' == *$'\n'"$f"$'\n'* ]]; then
+      FLAKY_FILES[$name]+="${FLAKY_FILES[$name]:+ }$f"
+    else
+      all=0
+    fi
+  done <<<"${RETRYING[$name]}"
+  if [ "$rc" = 0 ] && [ "$all" = 1 ] && step_ledger_failed "$name" >/dev/null; then WAVE_RC[$name]=0; fi
+  RESERVED[$name]=0 WORKERS_NOW[$name]=0
+  [ -n "${FLAKY_FILES[$name]-}" ] || return 0
+  step_note "$name" "$(log_of "$name")" "$name flaky, failed and then passed alone: ${FLAKY_FILES[$name]}"
+  [ "$name" = "$STREAM" ] || echo "$(stamp) $name flaky, failed and then passed alone: ${FLAKY_FILES[$name]}"
+}
+
 finish_step() {
   local name="$1" rc secs
-  if [ -n "${WAVE_NO[$name]+x}" ]; then
+  if [ -n "${RETRYING[$name]+x}" ]; then
+    retry_ended "$name"
+    rc="${WAVE_RC[$name]}" secs=$((SECONDS - WAVE_T0[$name]))
+  elif [ -n "${WAVE_NO[$name]+x}" ]; then
     wave_ended "$name"
     rc="${WAVE_RC[$name]}" secs=$((SECONDS - WAVE_T0[$name]))
   else
@@ -1647,6 +1787,10 @@ while :; do
       WAVE_NEXT[$name]=1
       continue
     fi
+    if retry_due "$name"; then
+      WAVE_NEXT[$name]=1
+      continue
+    fi
     STATUS[$name]=ended
     ended+=("$name")
   done
@@ -1663,7 +1807,8 @@ for name in "${NAMES[@]}"; do
   printf '  %-*s  %-7s  %5s s  code %s\n' "$width" "$name" "${OUTCOME[$name]}" "${SECS[$name]}" "${CODE[$name]}"
   [ "${OUTCOME[$name]}" != fail ] || failed+=("$name")
 done
-for name in "${failed[@]}"; do
+for name in "${NAMES[@]}"; do
+  [ "${OUTCOME[$name]}" = fail ] || [ -n "${FLAKY_FILES[$name]-}" ] || continue
   [ "$name" != "$STREAM" ] || continue
   echo "== $name: $(log_of "$name")"
   cat "$(log_of "$name")"

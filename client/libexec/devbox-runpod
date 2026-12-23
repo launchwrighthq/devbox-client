@@ -92,7 +92,8 @@ runpod_execute() {
   }
   devbox_runfile_phase sync
   echo '==> sync'
-  devbox_sync
+  # devbox-verify's own step plans again when a file changed since its plan.
+  if declare -F steps_sync >/dev/null; then steps_sync pod; else devbox_sync; fi
   rsync -a "${SYNC_RSYNC_ARGS[@]}" -e "$RSYNC_SSH" "$DEVBOX_LIB" "devbox-runpod:/opt/devbox/lib/devbox-lib.sh"
   rsync -a "${SYNC_RSYNC_ARGS[@]}" -e "$RSYNC_SSH" "$RP_CLIENT/devbox-requires-local" "$RP_CLIENT/devbox-runpod-postgres" \
     "devbox-runpod:/opt/devbox/client/libexec/"

@@ -56,7 +56,7 @@ new_repo() {
   rm -rf "$TRACES" && mkdir -p "$TRACES"
   declare -ga STEP_NAMES=()
   declare -gA STEP_AFTER=() STEP_INPUTS=() STEP_RUNNER=() STEP_NARROW=() \
-    STEP_RERUN=() STEP_CMD=() STEP_SOURCE=() STEP_DIR=() STEP_MEMORY=() STEP_CGROUP=() STEP_WORKERS=()
+    STEP_RERUN=() STEP_CMD=() STEP_SOURCE=() STEP_DIR=() STEP_MEMORY=() STEP_CGROUP=() STEP_WORKERS=() STEP_RETRY=()
   PLAN_SHARD=""
 }
 
@@ -1179,6 +1179,39 @@ assert_eq "web=run" "$(actions)" "a config whose local import the client cannot 
 assert_ok "and the plan line says why" \
   contains "the client cannot read what the vitest main process loads: the import ./vitest.shared of web/vitest.config.ts names no file of the checkout" "$(reason_of web)"
 
+# MEASURED: a plugin of the main process wrote the code of a module as a string,
+# with an import of a file beside that module. The client took it for an import
+# of the plugin, so each lock file edit ran every vitest step in full.
+new_repo quoted
+add_step web runner=vitest dir=web/
+printf "import { code } from './plugin'\nexport default code\n" >web/vitest.config.ts
+printf 'import vp from "vite-plugin-quoted";\nexport const code = [vp, "() => import('"'./beside.tsx'"')", "import('"'./real'"')"];\n' >web/plugin.ts
+printf 'import "left-pad-fixture";\n' >web/real.ts
+lock_json 1.0.0 1.0.0
+uvlock() { printf 'version = 1\nrequires-python = ">=3.12"\n\n[[package]]\nname = "one"\nversion = "%s"\nsource = { registry = "https://pypi.org/simple" }\n' "$1" >uv.lock; }
+uvlock 1.0
+plan changed
+w_trace
+gate
+lock_json 1.0.1 1.0.1
+plan changed
+assert_eq "web=run" "$(actions)" "an import in a quoted string that names a file of the checkout still counts"
+assert_ok "and the plan line names its package" contains "loads: left-pad-fixture" "$(reason_of web)"
+rm web/real.ts
+plan changed
+w_trace
+gate
+lock_json 1.0.1 1.0.2
+plan changed
+assert_eq "web=carry" "$(actions)" "an import in a quoted string that names no file does not stop the selection"
+printf "import './gone'\n" >>web/plugin.ts
+plan changed
+w_trace
+gate
+uvlock 1.1
+plan changed
+assert_fail "a uv.lock edit never asks what the vitest main process loads" contains "main process" "$(reason_of web)"
+
 # MEASURED: the scan printed a `pkg` line for the package before it found that
 # the package exports no file, and that line joined the reason, so --plan
 # printed a stray line under the step's line.
@@ -1288,7 +1321,7 @@ for f in package-lock.json pnpm-lock.yaml yarn.lock uv.lock; do
   rc=0; out="$(_devbox_plan_lock_diff "$f" "$sha")" || rc=$?
   case "$f" in
     package-lock.json|pnpm-lock.yaml) assert_eq "0 name left-pad-fixture" "$rc $out" "$f: a bump of another package names it" ;;
-    uv.lock) assert_eq "0 changed" "$rc $out" "$f: a bump of another package is a change of the Python packages, which no trace names" ;;
+    uv.lock) assert_eq "0 name py:left-pad-fixture" "$rc $out" "$f: a bump of another package names its distribution" ;;
     yarn.lock) assert_eq "3 yarn.lock changed, and the client reads no package entry of yarn.lock" "$rc $out" \
       "$f: a bump of another package cannot be mapped" ;;
   esac
@@ -1309,6 +1342,179 @@ lock_diff() {
   out="$(_devbox_plan_lock_diff "$f" "$sha")" || rc=$?
   printf '%s %s' "$rc" "$(printf '%s\n' "$out" | LC_ALL=C sort | xargs)"
 }
+# uv_lock <version of core-lib> [<sed expression>...]: app is a package of
+# this repository. mid-lib depends on core-lib, pytest-plug on pytest, and
+# extra-lib is in the lock file and not in app's own list.
+uv_lock() {
+  local e
+  local -a edits=()
+  for e in "${@:2}"; do edits+=(-e "$e"); done
+  sed "${edits[@]:--e;}" <<EOF
+version = 1
+revision = 3
+requires-python = ">=3.12"
+
+[manifest]
+members = [
+    "app",
+    "part",
+]
+
+[[package]]
+name = "app"
+version = "0.0.0"
+source = { editable = "apps/app" }
+dependencies = [
+    { name = "mid-lib" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "mid-lib", specifier = ">=1" }]
+
+[[package]]
+name = "core-lib"
+version = "$1"
+source = { registry = "https://example.invalid/simple" }
+sdist = { url = "https://example.invalid/core-lib-$1.tar.gz", hash = "sha256:$1" }
+
+[[package]]
+name = "extra-lib"
+version = "1.0.0"
+source = { registry = "https://example.invalid/simple" }
+
+[[package]]
+name = "git-lib"
+version = "1.0.0"
+source = { git = "https://example.invalid/git-lib?tag=v1#1111" }
+
+[[package]]
+name = "mid-lib"
+version = "1.0.0"
+source = { registry = "https://example.invalid/simple" }
+dependencies = [
+    { name = "core-lib", marker = "sys_platform == 'linux'" },
+]
+
+[package.optional-dependencies]
+more = [
+    { name = "git-lib" },
+]
+
+[[package]]
+name = "part"
+version = "0.0.0"
+source = { editable = "modules/part" }
+
+[package.optional-dependencies]
+fast = [
+    { name = "extra-lib" },
+]
+
+[[package]]
+name = "pytest"
+version = "9.0.0"
+source = { registry = "https://example.invalid/simple" }
+
+[[package]]
+name = "pytest-plug"
+version = "1.0.0"
+source = { registry = "https://example.invalid/simple" }
+dependencies = [
+    { name = "pytest" },
+]
+EOF
+}
+# uv_diff <text>...: what uv_lock 1.0.0 and the edited one differ by.
+uv_diff() { uv_lock 1.0.0 >"$TMP/lock-old"; uv_lock "$@" >"$TMP/lock-new"; lock_diff uv.lock; }
+add_block() { printf '%s' "\$a [[package]]\\nname = \"$1\"\\nversion = \"1.0.0\"\\nsource = { registry = \"https://example.invalid/simple\" }\\n$2"; }
+assert_eq "0 name py:core-lib name py:mid-lib" "$(uv_diff 1.0.1)" "uv.lock: a bump names the distribution and each one that depends on it"
+assert_eq "0 name py:git-lib name py:mid-lib" "$(uv_diff 1.0.0 's/v1#1111/v2#2222/')" "uv.lock: a new tag of a git source names it, through an optional dependency too"
+assert_eq "0 name py:pytest name py:pytest-plug" "$(uv_diff 1.0.0 '/name = "pytest-plug"/,/^source/s/1.0.0/1.0.1/')" \
+  "uv.lock: a change of a distribution that needs pytest is a change of pytest"
+assert_eq "0 name py:? name py:new-lib" "$(uv_diff 1.0.0 "$(add_block new-lib '')")" "uv.lock: an added distribution also names the unknown one"
+assert_eq "0 name py:? name py:pytest name py:pytest-plug name py:respx" "$(uv_diff 1.0.0 "$(add_block respx '')")" \
+  "uv.lock: an added plugin that does not say it needs pytest is a change of pytest"
+assert_eq "0 name py:? name py:extra-lib" "$(uv_diff 1.0.0 '/editable = "apps\/app"/,/^]/s/{ name = "mid-lib" },/&\n    { name = "extra-lib" },/')" \
+  "uv.lock: a dependency line of a repository package names a distribution whose entry did not change"
+assert_eq "0 name py:? name py:extra-lib name py:part" "$(uv_diff 1.0.0 '/editable = "apps\/app"/,/^]/s/{ name = "mid-lib" },/&\n    { name = "part", extra = ["fast"] },/')" \
+  "uv.lock: an extra of a repository package names what it installs"
+assert_eq "0 " "$(uv_diff 1.0.0 's/specifier = ">=1"/specifier = ">=1.0"/' 's/^    "part",/    "part-two",/')" \
+  "uv.lock: the constraints and the names of the repository's packages name nothing"
+assert_eq "3 uv.lock: a line outside its package entries changed" "$(uv_diff 1.0.0 's/>=3.12/>=3.13/')" "uv.lock: another Python range cannot be mapped"
+assert_eq "3 uv.lock: the source of core-lib changed" "$(uv_diff 1.0.0 '/name = "core-lib"/,/^source/s|invalid/simple|invalid/other|')" "uv.lock: a changed source cannot be mapped"
+assert_eq "3 uv.lock: the source of git-lib changed" "$(uv_diff 1.0.0 's|invalid/git-lib|invalid/fork-lib|')" "uv.lock: another repository of a git source cannot be mapped"
+assert_eq "3 uv.lock: it names a new package index" "$(uv_diff 1.0.0 "$(add_block new-lib '' | sed 's|invalid/simple|invalid/other|')")" \
+  "uv.lock: a new package index cannot be mapped"
+printf 'version = 1\n' >"$TMP/lock-new"
+assert_eq "3 uv.lock: it holds no [[package]] entry" "$(lock_diff uv.lock)" "uv.lock: a file with no package entry cannot be mapped"
+
+echo "-- a uv.lock edit selects the pytest files that imported a changed distribution"
+new_repo uvlock
+add_step test runner=pytest
+rm package-lock.json
+V=.venv/site-packages
+uv_lock 1.0.0 >uv.lock
+uv_trace() {
+  trace test "read tests/test_a.py src/a.py" "setup tests/test_a.py $V/mid-lib/" "setup tests/test_a.py $V/core-lib/" \
+    "read tests/test_b.py src/b.py" "setup tests/test_b.py $V/extra-lib/" "setup tests/test_b.py $V/?/" \
+    "read tests/test_c.py src/a.py" "setup - $V/pytest/" "setup - $V/pytest-plug/" "read - pytest.ini"
+}
+plan changed
+uv_trace
+gate
+uv_lock 1.0.1 >uv.lock
+plan changed
+assert_eq "test=select" "$(actions)" "a uv.lock edit selects"
+assert_eq "tests/test_a.py" "$(files_of test)" "only the test file that imported the changed distribution"
+assert_eq "lock core-lib" "$(freason_of test tests/test_a.py)" "and names it"
+assert_eq "lock core-lib" "$(printf '%s' "${PLAN_FCODE[test$'\t'tests/test_a.py]} ${PLAN_FPATH[test$'\t'tests/test_a.py]}")" "in the record too"
+uv_lock 1.0.0 "$(add_block new-lib '')" >uv.lock
+plan changed
+assert_eq "tests/test_b.py" "$(files_of test)" "an added distribution selects the test file whose import found no module"
+assert_eq "lock uv.lock" "$(freason_of test tests/test_b.py)" "with the lock file as the reason"
+uv_lock 1.0.0 '/name = "pytest"/,/^source/s/9.0.0/9.0.1/' >uv.lock
+plan changed
+assert_eq 3 "$(files_of test | wc -l)" "a change of pytest selects every test file"
+uv_lock 1.0.0 '/name = "pytest-plug"/,/^source/s/1.0.0/1.0.1/' >uv.lock
+plan changed
+assert_eq 3 "$(files_of test | wc -l)" "a change of a plugin selects every test file"
+uv_lock 1.0.0 's/>=3.12/>=3.13/' >uv.lock
+plan changed
+assert_eq "test=run lock-unmapped uv.lock" "$(actions) ${PLAN_CODE[test]} ${PLAN_FIRSTDIFF[test]}" "a change that maps to no distribution runs the step in full"
+uv_lock 1.0.0 >uv.lock
+plan changed
+assert_eq "test=carry" "$(actions)" "the lock file of the last pass carries"
+
+echo "-- a map whose tracer named no distribution selects every test file once"
+new_repo uvold
+add_step test runner=pytest
+rm package-lock.json
+uv_lock 1.0.0 >uv.lock
+plan changed
+trace test "read tests/test_a.py src/a.py" "read tests/test_b.py src/b.py" "setup tests/test_b.py .venv/" "read tests/test_c.py src/a.py" \
+  "setup - .venv/" "read - pytest.ini"
+gate
+uv_lock 1.0.1 >uv.lock
+plan changed
+assert_eq 3 "$(files_of test | wc -l)" "each file runs, because pytest itself read every distribution"
+uv_lock 1.0.0 >uv.lock
+edit src/b.py
+plan changed
+assert_eq "tests/test_b.py" "$(files_of test)" "a selection of one file under the new tracer"
+trace test "read tests/test_b.py src/b.py" "setup tests/test_b.py $V/extra-lib/" "setup - $V/pytest/" "read - pytest.ini"
+gate
+uv_lock 1.0.1 >uv.lock
+plan changed
+assert_eq "tests/test_a.py
+tests/test_c.py" "$(files_of test)" "lets that file go, and the files that did not run keep the reads of the older tracer"
+trace test "read tests/test_a.py src/a.py" "setup tests/test_a.py $V/core-lib/" "read tests/test_c.py src/a.py" "setup - $V/pytest/" "read - pytest.ini"
+gate
+uv_lock 1.0.2 >uv.lock
+plan changed
+assert_eq "tests/test_a.py" "$(files_of test)" "after they ran once, only the importer is selected"
+
+cd "$TMP/formats" || exit 1
+manifest
 # pnpm_importers <version of foo in modules/a> [<dependenciesMeta line>]
 pnpm_importers() {
   cat <<EOF

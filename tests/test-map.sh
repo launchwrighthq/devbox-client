@@ -360,6 +360,21 @@ assert_eq "tests/test_a.py	read src/a.py
 tests/test_c.py	no trace" "$(devbox_map_select test "$M" "$C1" base2 setup1)" \
   "D4: the stamped file keeps its learned reads, so a change to what it read selects it"
 printf 'src/a.py v1\n' >src/a.py
+# What a test file reads follows from its content and that of its reads, so
+# after a change of one of them the learned reads can miss a new one.
+for f in tests/test_a.py src/a.py; do
+  printf '%s\n' $'read\ttests/test_a.py\tsrc/a.py' $'read\ttests/test_b.py\tsrc/b.py' >"$T"
+  record pass tests/test_a.py:pass tests/test_b.py:pass
+  devbox_map_update test "$RUN" "$T" run "$C1" base1 setup1
+  printf 'import src.b\n' >>"$f"
+  printf '%s\n' $'read\ttests/test_b.py\tsrc/b.py' >"$T"
+  record pass tests/test_a.py:pass tests/test_b.py:pass
+  devbox_map_update test "$RUN" "$T" resume "$C1" base1 setup1
+  manifest
+  assert_eq "tests/test_a.py	no trace" "$(devbox_map_select test "$M" "$C1" base1 setup1)" \
+    "a file that passed before the stop, after an edit of $f, runs once more for its trace"
+  printf '%s v1\n' "$f" >"$f"
+done
 rm tests/test_c.py
 
 echo "-- gate fixes 4.0.1, row D3b: no git path in a map"

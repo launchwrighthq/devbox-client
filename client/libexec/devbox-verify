@@ -204,6 +204,10 @@ source "$_here/devbox-rented"
 # `--full` too. `--step <name>` runs only the named steps, as a CI shard does,
 # and its record is partial. `--shard <i>/<n>` with one `--step` of a runner
 # step runs shard <i> of <n> of its test files (learned-selection spec, D10).
+# A `--step` name that ends in `*` runs every step that starts with the rest.
+# `--file <path>` runs that test file in the step that owns it, whatever
+# carries, and `--failed` the failed and unfinished test files of this branch's
+# newest record with its failed steps. Both records are partial too.
 # `--plan` prints what each step would do and runs nothing. `devbox cancel`
 # arrives as `--cancel`. `--setup` with `--local` runs DEVBOX_SETUP before the
 # steps here, as `--local` does under CI, and `--no-setup` turns that off
@@ -220,8 +224,13 @@ FORCE_TARGET=""
 FRESH=0
 RERUN_FLAG=""
 STEPS_ASKED=()
+FILES_ASKED=()
+FAILED_ASKED=0
 SHARD_ARG=""
 PLAN_ONLY=0
+PLAN_JSON=0
+WHY_MODE=0
+WHY_FILE=""
 CANCEL_MODE=0
 refuse_args() { echo "devbox verify: $*" >&2; devbox_die 2; }
 # One rerun word per run: two would leave the reader to guess which one won.
@@ -242,6 +251,11 @@ while [ "$#" -gt 0 ]; do
     --full) rerun_flag full --full; shift ;;
     --changed) rerun_flag changed --changed; shift ;;
     --plan) PLAN_ONLY=1; shift ;;
+    --why)
+      # From devbox-why alone, which checks its arguments.
+      [ -n "${2:-}" ] || refuse_args "--why is not an option of verify; run 'devbox why <step> [<test file>]'"
+      LOCAL_ONLY=1 PLAN_ONLY=1 STEPS_ASKED=("$2") WHY_FILE="${3-}" WHY_MODE=1
+      shift "$#" ;;
     --step)
       [ -n "${2:-}" ] || refuse_args "--step needs the name of a step of this gate"
       STEPS_ASKED+=("$2"); shift 2 ;;
@@ -253,6 +267,14 @@ while [ "$#" -gt 0 ]; do
       SHARD_ARG="$2"; shift 2 ;;
     --shard=*)
       SHARD_ARG="${1#--shard=}"; shift ;;
+    --file)
+      [ -n "${2:-}" ] || refuse_args "--file needs the path of a test file"
+      FILES_ASKED+=("$2"); shift 2 ;;
+    --file=*)
+      [ -n "${1#--file=}" ] || refuse_args "--file needs the path of a test file"
+      FILES_ASKED+=("${1#--file=}"); shift ;;
+    --failed) FAILED_ASKED=1; shift ;;
+    --json) PLAN_JSON=1; shift ;;
     --runpod)
       refuse_args "--runpod is no longer read. Run 'devbox verify --target runpod', or 'devbox rent up|status|down runpod' to manage the pod." ;;
     --local) LOCAL_ONLY=1; shift ;;
@@ -269,7 +291,7 @@ while [ "$#" -gt 0 ]; do
     --) shift; break ;;
     *)
       [ "$RUN_MODE" = "1" ] && break
-      refuse_args "unknown argument '$1'. usage: devbox verify [--local [--setup | --no-setup] | --target <name>] [--full | --changed | --fresh] [--step <name>]... [--shard <i>/<n>] [--plan]" ;;
+      refuse_args "unknown argument '$1'. usage: devbox verify [--local [--setup | --no-setup] | --target <name>] [--full | --changed | --fresh] [--step <name>]... [--shard <i>/<n>] [--file <path>]... [--failed] [--plan [--json]]" ;;
   esac
 done
 if [ "$RUN_MODE" = "1" ]; then
@@ -277,11 +299,19 @@ if [ "$RUN_MODE" = "1" ]; then
   [ "$LOCAL_ONLY" = "0" ] || { echo "devbox run: a run never runs on this machine, so it takes no --local" >&2; devbox_die 2; }
   [ "$FRESH" = "0" ] || { echo "devbox run: a run keeps no ledger, so it takes no --fresh" >&2; devbox_die 2; }
   # A run is one command, so it has no steps to plan, carry or name.
-  if [ -n "$RERUN_FLAG" ] || [ "${#STEPS_ASKED[@]}" -gt 0 ] || [ "$PLAN_ONLY" = 1 ] || [ -n "$SHARD_ARG" ]; then
-    echo "devbox run: a run is one command with no steps, so it takes no --full, --changed, --step, --shard or --plan" >&2
+  if [ -n "$RERUN_FLAG" ] || [ "${#STEPS_ASKED[@]}" -gt 0 ] || [ "$PLAN_ONLY" = 1 ] || [ -n "$SHARD_ARG" ] \
+    || [ "${#FILES_ASKED[@]}" -gt 0 ] || [ "$FAILED_ASKED" = 1 ] || [ "$PLAN_JSON" = 1 ]; then
+    echo "devbox run: a run is one command with no steps, so it takes no --full, --changed, --step, --shard, --file, --failed, --plan or --json" >&2
     devbox_die 2
   fi
   RUN_SCRIPT="$(printf '%q ' "$@")"
+fi
+[ "$PLAN_JSON" = 0 ] || [ "$PLAN_ONLY" = 1 ] || refuse_args "--json prints the plan as data, so it needs --plan; devbox result --json prints a gate's result"
+# --file and --failed name what runs, so nothing is left for a rerun word or a
+# shard to choose, and --failed chooses the steps too.
+if [ "${#FILES_ASKED[@]}" -gt 0 ] || [ "$FAILED_ASKED" = 1 ]; then
+  [ -z "$RERUN_FLAG$SHARD_ARG" ] || refuse_args "--file and --failed run what they name, whatever carries, so they take no --full, --changed, --fresh or --shard"
+  [ "$FAILED_ASKED" = 0 ] || [ "${#FILES_ASKED[@]}${#STEPS_ASKED[@]}" = 00 ] || refuse_args "--failed takes its steps and files from the newest record, so it takes no --step and no --file"
 fi
 # A shard is one part of one runner step, so it names that step once. The
 # plan checks that the step has a runner, once the steps file is read.
@@ -366,9 +396,24 @@ STEPS_LEDGER=""
 STEPS_GATE_CODE=0
 STEPS_MARKED=0
 STEPS_NO_MANIFEST=0
+# 1 when the files still changed in the last sync, so what ran is unknown.
+STEPS_UNSETTLED=0
+# The count of the files that changed after the sync, 0 for none.
+STEPS_EDITED=0
 STEPS_JOB_PID=""
 STEPS_SERVICES_UP=0
 declare -A STEPS_RESULT=()
+
+# Set PLAN_ASK_FILES to the paths of --file, relative to the checkout root.
+steps_ask_files() {
+  local f
+  PLAN_ASK_FILES=""
+  for f in ${FILES_ASKED[@]+"${FILES_ASKED[@]}"}; do
+    f="${f#"$ROOT"/}"
+    while [[ "$f" == ./* ]]; do f="${f#./}"; done
+    PLAN_ASK_FILES+="$f"$'\n'
+  done
+}
 
 # Plan the gate, before any target is asked (spec section 6.1). --plan prints
 # the plan and exits 0, and a plan whose every step carries writes its record
@@ -382,6 +427,10 @@ steps_prepare() {
   # repository keeps finding in its own history.
   if [ "${#STEP_NAMES[@]}" -eq 0 ]; then
     echo "devbox verify: $ROOT/.devbox/steps names no step, so there is no gate to run" >&2
+    devbox_die 2
+  fi
+  if [ -n "${STEP_CMD[reach-budget]+x}" ] && [ -e "$ROOT/.devbox/reach.json" ]; then
+    echo "devbox verify: .devbox/steps names a step reach-budget, the name of the check that .devbox/reach.json adds to a gate; rename the step" >&2
     devbox_die 2
   fi
   rerun="$(devbox_rerun_setting)" || devbox_die 2
@@ -403,8 +452,25 @@ steps_prepare() {
     read -r step _ <<<"$PLAN_SHARD"
     [ "${STEP_RUNNER[$step]-}" != pytest ] || steps_collect_local "$step"
   fi
+  steps_ask_files
+  PLAN_ASK_FAILED="$FAILED_ASKED"
   devbox_plan_build "$rerun" "$STEPS_DIR/manifest" ${STEPS_ASKED[@]+"${STEPS_ASKED[@]}"} >"$STEPS_DIR/plan" || rc=$?
   [ "$rc" = 0 ] || devbox_die "$rc"
+  if [ -n "${PLAN_NOTHING:-}" ]; then
+    echo "devbox verify: $PLAN_NOTHING, so there is nothing to run" >&2
+    [ "$PLAN_JSON" = 0 ] || devbox_plan_json
+    devbox_die 0
+  fi
+  if [ "$FAILED_ASKED" = 1 ]; then
+    # A stop writes a record of its own, so the plan after a sync and the
+    # resume of a stopped gate take the steps and files as this plan has them.
+    FAILED_ASKED=0 PLAN_ASK_FAILED=0
+    for step in "${PLAN_STEPS[@]}"; do
+      [ -n "${PLAN_NAMED[$step]-}" ] || { STEPS_ASKED+=("$step"); continue; }
+      while IFS= read -r tok; do [ -z "$tok" ] || FILES_ASKED+=("$tok"); done <<<"${PLAN_NAMED[$step]}"
+    done
+    steps_ask_files
+  fi
   STEPS_ACTIVE=1
   # The requires= tokens of the steps that will run join DEVBOX_REQUIRES, so
   # the targets are asked for what this gate needs: a carried step needs
@@ -416,21 +482,36 @@ steps_prepare() {
       case " ${REQUIRES[*]-} " in *" $tok "*) ;; *) REQUIRES+=("$tok") ;; esac
     done
   done
+  if [ "$WHY_MODE" = 1 ]; then
+    [ -z "$WHY_FILE" ] || [ -n "${STEP_RUNNER[${STEPS_ASKED[0]}]-}" ] || {
+      echo "devbox why: step ${STEPS_ASKED[0]} has no runner=, so it has no test files; ask for the step alone" >&2
+      devbox_die 2
+    }
+    rc=0
+    devbox_plan_why "$STEPS_DIR/manifest" "${STEPS_ASKED[0]}" "$WHY_FILE" || rc=1
+    devbox_die "$rc"
+  fi
   if [ "$PLAN_ONLY" = 1 ]; then
-    devbox_plan_print
+    if [ "$PLAN_JSON" = 1 ]; then devbox_plan_json; else devbox_plan_print; fi
     devbox_die 0
   fi
   for step in "${PLAN_STEPS[@]}"; do
     [ "${PLAN_ACTION[$step]}" = carry ] || all=0
   done
-  if [ "$all" = 1 ]; then
-    steps_record_finish "" 1 1
-    devbox_die 0
-  fi
+  [ "$all" = 0 ] || steps_all_carried
   DEVBOX_STEPS_HOOKS="$(devbox_steps_hooks remote /home/dev/.devbox "$STEPS_DIR/plan" "$RUN_ID")" || {
     echo "devbox verify: could not encode the step runner or its plan for the workspace (base64 failed), so the gate did not run" >&2
     devbox_die 1
   }
+}
+
+# End a gate whose every step carried. Its one possible failure is the reach
+# budget, which is the gate's own result.
+steps_all_carried() {
+  steps_record_finish "" 1 1
+  [ "$STEPS_GATE_CODE" != 0 ] || devbox_die 0
+  GATE_OWNS_EXIT=1
+  exit "$STEPS_GATE_CODE"
 }
 
 # Cancel this checkout's older gate, here and on its target (D7, section 6.5),
@@ -650,21 +731,125 @@ steps_gate_code() {
   fi
 }
 
-# True when the files the sync sends are as the plan hashed them (section 7).
-# A failed listing is a change: a result that cannot prove its tree does not
-# carry.
+# Print the paths that differ between the manifests $1 and $2, one per line,
+# and each folder, with its `/`, whose own entries differ, `./` for the root.
+steps_changed_paths() {
+  LC_ALL=C awk "$_DEVBOX_MAP_AWK_PATH"'
+    function count(p, by,   c, n, i, d) {
+      n = split(p, c, "/"); d = ""
+      for (i = 1; i <= n; i++) { d = d c[i]; if (by) now[d]++; else was[d]++; all[d] = 1; d = d "/" }
+    }
+    { p = path_of($0) }
+    phase == "old" { old[p] = $0; count(p, 0); next }
+    { count(p, 1); seen[p] = 1; if (!(p in old) || old[p] != $0) print p }
+    END {
+      for (p in old) if (!(p in seen)) print p
+      for (d in all) if ((d in was) != (d in now)) { if (!sub(/[^\/]*$/, "", d) || d == "") d = "./"; print d }
+    }' phase=old "$1" phase=new "$2" | LC_ALL=C sort -u
+}
+
+# True when the files the sync sends are as the plan hashed them. Else
+# STEPS_DIR/changed holds the paths that differ and STEPS_EDITED their count,
+# which is 0 when the files could not be hashed again.
 steps_tree_unchanged() {
+  STEPS_EDITED=0
   if ! devbox_sync_manifest "$STEPS_DIR/none.after" >"$STEPS_DIR/manifest.after"; then
     echo "devbox verify: could not hash the synced files again after the gate, so this result does not carry" >&2
     return 1
   fi
   cmp -s "$STEPS_DIR/manifest" "$STEPS_DIR/manifest.after" && return 0
-  echo "devbox verify: files changed while the gate ran, so this result does not carry" >&2
+  steps_changed_paths "$STEPS_DIR/manifest" "$STEPS_DIR/manifest.after" >"$STEPS_DIR/changed" || return 1
+  STEPS_EDITED="$(grep -vc '/$' "$STEPS_DIR/changed" || true)"  # grep -c exits 1 on a count of 0
   return 1
+}
+
+# The most times one gate syncs again because a file changed during its sync.
+STEPS_SYNC_ROUNDS=3
+
+# Sync the checkout, with $1 `target`, or `pod` for a RunPod pod, and make the plan of what
+# the workspace holds. The plan hashed the files before this gate waited for its
+# target, and rsync reads each file at its own moment, so an edit in between
+# gives the workspace other content than the plan names. A pass would then be
+# kept for content that never ran. So the files are hashed again after the
+# sync, and a file touched since the sync began counts as changed, because it
+# may hold its first content again. Then the gate plans the new content and
+# syncs again. A tree that never settles runs as synced, and keeps no result.
+steps_sync() {
+  local round=0 same files
+  [ -z "${STEPS_DIR:-}" ] || : >"$STEPS_DIR/stamp"
+  devbox_sync
+  [ "$STEPS_ACTIVE" = 1 ] && [ "$STEPS_NO_MANIFEST" = 0 ] || return 0
+  while :; do
+    if ! devbox_sync_manifest "$STEPS_DIR/none.synced" >"$STEPS_DIR/manifest.synced"; then
+      echo "devbox verify: could not hash the files again after the sync, so this gate's results do not carry" >&2
+      STEPS_UNSETTLED=1
+      return 0
+    fi
+    same=1
+    cmp -s "$STEPS_DIR/manifest" "$STEPS_DIR/manifest.synced" || same=0
+    [ "$same" = 0 ] || [ -n "$(steps_touched "$STEPS_DIR/manifest.synced" "$STEPS_DIR/stamp")" ] || return 0
+    round=$((round + 1))
+    if [ "$round" -gt "$STEPS_SYNC_ROUNDS" ]; then
+      echo "devbox verify: files still changed in sync $round of this gate, so it runs on the last one and its results do not carry" >&2
+      STEPS_UNSETTLED=1
+      return 0
+    fi
+    if [ "$same" = 0 ]; then
+      files="$(steps_changed_paths "$STEPS_DIR/manifest" "$STEPS_DIR/manifest.synced" | grep -vc '/$' || true)"
+      echo "devbox verify: $files files changed since the plan, so the gate plans them and syncs again" >&2
+      steps_replan "$1" || { STEPS_UNSETTLED=1; return 0; }
+    fi
+    : >"$STEPS_DIR/stamp"
+    devbox_sync
+  done
+}
+
+# Print the files of the manifest $1 whose inode changed after the file $2. The
+# change time and not the modification time, which a restore sets back. A file
+# that is gone meanwhile is the next listing's to find.
+# shellcheck disable=SC2016 # the inner sh expands $@ and $0, never bash
+steps_touched() {
+  awk "$_DEVBOX_MAP_AWK_PATH"'{ printf "./%s\n", path_of($0) }' "$1" | tr '\n' '\0' \
+    | (cd "$ROOT" && xargs -0 sh -c 'find "$@" -prune -cnewer "$0"' "$2" 2>/dev/null) || true
+}
+
+# Plan STEPS_DIR/manifest.synced in place of the first plan, with $1 as for
+# steps_sync. Returns 1 when this run cannot take the new content: the config
+# and the steps were read once, a step may need a host that was not asked for,
+# and then the results prove nothing.
+steps_replan() {
+  local f step tok rerun all=1
+  for f in .devbox/config.env .devbox/steps; do
+    [ "$(_devbox_plan_line_of "$STEPS_DIR/manifest" "$f")" = "$(_devbox_plan_line_of "$STEPS_DIR/manifest.synced" "$f")" ] || {
+      echo "devbox verify: $f changed after this gate read it, so the gate runs on the first plan and its results do not carry" >&2
+      return 1
+    }
+  done
+  rerun="$(devbox_rerun_setting)" || return 1
+  mv -f -- "$STEPS_DIR/manifest.synced" "$STEPS_DIR/manifest" || return 1
+  devbox_plan_build "$rerun" "$STEPS_DIR/manifest" ${STEPS_ASKED[@]+"${STEPS_ASKED[@]}"} >"$STEPS_DIR/plan" || return 1
+  for step in "${PLAN_STEPS[@]}"; do
+    [ "${PLAN_ACTION[$step]}" != carry ] || continue
+    all=0
+    for tok in ${STEP_REQUIRES[$step]-}; do
+      case " ${REQUIRES[*]-} " in *" $tok "*) ;; *)
+        echo "devbox verify: step $step runs now and needs $tok, which no target was asked for, so its result does not carry" >&2
+        return 1 ;;
+      esac
+    done
+  done
+  if [ "$all" = 1 ]; then
+    STEPS_TARGET=-
+    steps_all_carried
+  fi
+  DEVBOX_STEPS_HOOKS="$(devbox_steps_hooks remote /home/dev/.devbox "$STEPS_DIR/plan" "$RUN_ID")" && HOOKS="$(devbox_hooks_script)" || return 1
+  [ "$1" = pod ] || ledger_restart
 }
 
 # The `file` lines of the record from the ledger STEPS_LEDGER: each test file's
 # last state, `open` for a `start` with no end, and its seconds, `-` when open.
+# A file with a `retry` line failed before it. It is `flaky` when it passed
+# after it, and a retry that did not end leaves the failure.
 # The ledger names a file's runner and not its step, so a file goes to the
 # steps of its runner that ran, and of several, to those whose `file` or
 # `test` lines in the plan name it, else to those whose dir= is the longest
@@ -679,13 +864,14 @@ steps_tree_unchanged() {
 # --failed-files <step>` listed the failed files of every module.
 steps_file_lines() {
   local runner path state secs step d best
+  local first
   local -a ran=() cands=() matched=() narrowed=()
   [ -n "$STEPS_LEDGER" ] && [ -r "$STEPS_LEDGER" ] || return 0
   for step in "${PLAN_STEPS[@]}"; do
     [ "${PLAN_ACTION[$step]}" = carry ] || ran+=("$step")
   done
   [ "${#ran[@]}" -gt 0 ] || return 0
-  while IFS=$'\t' read -r runner path state secs; do
+  while IFS=$'\t' read -r runner path state secs first; do
     cands=()
     for step in "${ran[@]}"; do
       [ "${STEP_RUNNER[$step]-}" != "$runner" ] || cands+=("$step")
@@ -726,7 +912,7 @@ steps_file_lines() {
       cands=(${matched[@]+"${matched[@]}"})
     fi
     for step in ${cands[@]+"${cands[@]}"}; do
-      printf 'file\t%s\t%s\t%s\t%s\t%s\n' "$step" "$runner" "$path" "$state" "$secs"
+      printf 'file\t%s\t%s\t%s\t%s\t%s%s\n' "$step" "$runner" "$path" "$state" "$secs" "${first:+$'\t'$first}"
     done
   done < <(awk -F'\t' '
     $1 == "file" && NF >= 4 {
@@ -735,21 +921,63 @@ steps_file_lines() {
       st[id] = ($4 == "start") ? "open" : $4
       sec[id] = ($4 != "start" && $5 ~ /^[0-9]+$/) ? $5 : "-"
     }
-    END { for (i = 1; i <= n; i++) if (st[order[i]] ~ /^(open|pass|fail)$/) print order[i] FS st[order[i]] FS sec[order[i]] }' "$STEPS_LEDGER")
+    $1 == "retry" && NF == 3 { again[$2 FS $3] = 1 }
+    END {
+      for (i = 1; i <= n; i++) {
+        id = order[i]
+        if (st[id] !~ /^(open|pass|fail)$/) continue
+        if (id in again) st[id] = (st[id] == "pass") ? "flaky" : "fail"
+        print id FS st[id] FS sec[id] ((id in again) ? FS "fail" : "")
+      }
+    }' "$STEPS_LEDGER")
+}
+
+# Compare the maps of this gate with .devbox/reach.json, and write the result
+# into the record file $1 as the step reach-budget, which runs no command. The
+# maps lie on this machine, so a CI job, which has none, skips it. The hubs it
+# read stay beside the record as <run-id>.reach, for the gates that carry a step
+# from this one. Returns 1 with no result.
+steps_reach_budget() {
+  local rec="$1" dir="$2" out rc=0 started="$SECONDS" first outcome=pass step
+  [ -e "$ROOT/.devbox/reach.json" ] || return 1
+  if [ -n "${CI:-}" ]; then
+    echo "devbox verify: reach-budget skipped, because a CI job keeps no maps" >&2
+    return 1
+  fi
+  for step in "${PLAN_STEPS[@]}"; do
+    [ "${PLAN_ACTION[$step]}" != carry ] || [ -z "${PLAN_BY[$step]-}" ] || printf '%s\t%s\n' "$step" "$dir/${PLAN_BY[$step]}.reach"
+  done >"$STEPS_DIR/reach-from"
+  out="$(cd "$ROOT" && DEVBOX_REACH_GATE=1 DEVBOX_REACH_FROM="$STEPS_DIR/reach-from" DEVBOX_REACH_KEEP="$dir/$RUN_ID.reach" bash "$_here/devbox-reach" --hubs --check 2>&1)" || rc=$?
+  if [ "$rc" = 3 ]; then
+    echo "devbox verify: reach-budget skipped: $out" >&2
+    return 1
+  fi
+  printf '%s\n' "$out"
+  first="$(awk -F'  ' '$1 == "red" { print $3; exit }' <<<"$out")"
+  [ "$rc" = 0 ] || outcome=fail
+  printf 'step\treach-budget\t-\t%s\t%s\t%s\tfull\nplan\treach-budget\tfull\treach\t%s\n' \
+    "$outcome" "$((SECONDS - started))" "$rc" "${first:-none}" >>"$rec"
+  # The section that devbox result --log finds, under a header of this run.
+  printf '== reach-budget: reach/%s/reach-budget.log\n%s\n' "$RUN_ID" "$out" >>"$dir/$RUN_ID.log" \
+    || echo "devbox verify: could not add the output of reach-budget to $dir/$RUN_ID.log" >&2
 }
 
 # Write the record of section 7, and with $4 = 1 print its verdict last. $1 is
 # the gate's stdout file, saved beside the record as <run-id>.log, or empty for
 # a gate whose every step carried. $2 is 1 when the gate returned its own code
 # and 0 when it was cancelled, stopped or killed, and $4 then names that stop.
-# A complete record also needs a result for every planned step and the tree as
-# the plan hashed it (D10a). The record's `reason` line names the first cause
+# A complete record also needs a result for every planned step. A gate on a
+# target ran on the content the plan hashed (steps_sync), so an edit after the
+# sync leaves it complete, with the count of the edited files. A gate on this
+# laptop read the live tree: the steps and the test files that read a changed
+# path keep no pass, and the record is complete when no step that ran read one
+# (D10a). The record's `reason` line names the first cause
 # that made it incomplete, and the verdict prints it. A record that cannot be
 # written leaves its line and changes no exit code: the gate's result is the
 # gate's.
 steps_record_finish() {
   local raw="$1" complete="$2" verdict="$3" rec="$STEPS_DIR/record" dir scope=full manifest="$STEPS_DIR/manifest"
-  local reason="" line kind step action key outcome secs code mode version branch commit
+  local reason="" line kind step action key outcome secs code mode version branch commit tainted="" learned=0 tree
   local -a learn=()
   [ -z "$raw" ] || steps_results "$raw"
   [ "$complete" = 1 ] || reason="${4:-the gate was stopped}"
@@ -762,8 +990,19 @@ steps_record_finish() {
       [ "${PLAN_ACTION[$step]}" = carry ] || [ -n "${STEPS_RESULT[$step]+x}" ] || complete=0 reason="a step did not end"
     done
   fi
-  if [ "$complete" = 1 ] && [ -n "$raw" ] && ! steps_tree_unchanged; then complete=0 reason="files changed while it ran"; fi
-  [ "${#STEPS_ASKED[@]}" -eq 0 ] || scope=partial
+  if [ "$complete" = 1 ] && [ -n "$raw" ]; then
+    if [ "$STEPS_UNSETTLED" = 1 ]; then
+      complete=0 reason="files changed while it ran"
+    elif ! steps_tree_unchanged; then
+      if [ "$STEPS_EDITED" = 0 ] || [ "$STEPS_TARGET" = local ]; then
+        complete=0 reason="files changed while it ran"
+        [ "$STEPS_EDITED" = 0 ] || tainted="$STEPS_DIR/changed"
+      else
+        echo "devbox verify: $STEPS_EDITED files changed while the gate ran. Its results are of the files it synced, and the next gate runs what read the changed ones" >&2
+      fi
+    fi
+  fi
+  [ "${#STEPS_ASKED[@]}${#FILES_ASKED[@]}" = 00 ] || scope=partial
   version="$(cat -- "$_here/../../VERSION")" || version=-
   branch="$(devbox_record_branch)"
   commit="$(git rev-parse -q --verify HEAD)" || commit=-
@@ -791,6 +1030,9 @@ steps_record_finish() {
       printf 'step\t%s\t%s\t%s\t%s\t%s\t%s\n' "$step" "$key" "$outcome" "$secs" "$code" "$mode"
     done <"$STEPS_DIR/plan"
     steps_file_lines
+    devbox_plan_reasons
+    [ -z "$manifest" ] || { tree="$(sha256sum <"$manifest")" && printf 'tree\t%s\n' "${tree%% *}"; }
+    [ "$complete" = 0 ] || [ "$STEPS_EDITED" = 0 ] || printf 'edited\t%s\n' "$STEPS_EDITED"
   } >"$rec"
   if dir="$(devbox_record_dir)" && mkdir -p -- "$dir"; then
     if [ -n "$raw" ] && [ -r "$raw" ]; then
@@ -801,9 +1043,25 @@ steps_record_finish() {
     # the files it never reached, and its tree may not be the one it hashed.
     # Then each passed step's record line takes the key over the inputs it
     # just learned, and the record is written again.
-    if devbox_record_write "$RUN_ID" "$rec" "$manifest" && [ "$complete" = 1 ] && [ -n "$raw" ] \
-      && [ "${#learn[@]}" -gt 0 ] && steps_traces "$raw" "$STEPS_DIR/trace"; then
-      DEVBOX_PLAN_RESUMED="${LEDGER_RESUME:-0}" devbox_plan_learn "$RUN_ID" "$manifest" "$STEPS_DIR/trace" "$rec" "${learn[@]}"
+    if devbox_record_write "$RUN_ID" "$rec" "$manifest" && { [ "$complete" = 1 ] || [ -n "$tainted" ]; }; then
+      if [ -n "$raw" ] && [ "${#learn[@]}" -gt 0 ] && steps_traces "$raw" "$STEPS_DIR/trace"; then
+        learned=1
+        DEVBOX_PLAN_RESUMED="${LEDGER_RESUME:-0}" DEVBOX_PLAN_TAINTED="$tainted" \
+          devbox_plan_learn "$RUN_ID" "$manifest" "$STEPS_DIR/trace" "$rec" "${learn[@]}"
+        if [ -n "$tainted" ] && [ "${#PLAN_TAINTED[@]}" -eq 0 ]; then
+          complete=1 reason=""
+          awk -F'\t' -v n="$STEPS_EDITED" '$1 == "reason" { next } $1 == "complete" { print "complete\t1"; next } { print } END { print "edited\t" n }' "$rec" >"$rec.new" \
+            && mv -f -- "$rec.new" "$rec" || complete=0 reason="files changed while it ran"
+        fi
+        [ "$complete" = 1 ] || echo "devbox verify: files changed while the gate ran, so this result does not carry, and only the steps and test files that read none of them keep their pass" >&2
+        devbox_record_write "$RUN_ID" "$rec" "$manifest" || true  # it named what it could not write
+      fi
+      if [ "$complete" = 1 ] || [ "$learned" = 1 ]; then
+        DEVBOX_PLAN_RESUMED="${LEDGER_RESUME:-0}" devbox_plan_store "$RUN_ID" "$manifest" "$rec" || true  # it named what it could not keep
+        [ "$learned" = 1 ] || devbox_plan_store_locks "$manifest"
+      fi
+    fi
+    if [ "$complete" = 1 ] && [ "$scope" = full ] && steps_reach_budget "$rec" "$dir"; then
       devbox_record_write "$RUN_ID" "$rec" "$manifest" || true  # it named what it could not write
     fi
   else
@@ -813,10 +1071,12 @@ steps_record_finish() {
   # 13 means: every step passed, and the synced files changed while the gate
   # ran (docs/reference.md "Exit codes"). A failed step keeps its code. The line goes
   # first, so the verdict stays the last line.
-  if [ "$STRICT_TREE" = 1 ] && [ "$STEPS_GATE_CODE" = 0 ] && [ "$reason" = "files changed while it ran" ]; then
+  if [ "$STRICT_TREE" = 1 ] && [ "$STEPS_GATE_CODE" = 0 ] \
+    && { [ "$reason" = "files changed while it ran" ] || [ "$STEPS_EDITED" != 0 ]; }; then
     STEPS_GATE_CODE=13
     echo "devbox verify: DEVBOX_STRICT_TREE=1, so this gate exits 13: every step passed, and the files are not the ones the gate ran on" >&2
   fi
+  devbox_record_summary "$rec" | awk '/^flaky / { print "devbox: " $0 }'
   line="$(devbox_record_summary "$rec" | tail -n 1)"
   printf '%s\n' "$line"
   # The code follows the verdict. A step whose result line said pass while a
@@ -1015,11 +1275,16 @@ ledger_local() {
 # forwarded names after $2. $2 is a path that does not exist, the dry run's
 # destination. Returns 1 with a line on stderr when a step of the key fails: a
 # key that left out what it could not read would match a ledger written under
-# other inputs.
+# other inputs. A step that passed over a part of its test files, with --file,
+# --failed or --shard, is no pass of the step, so that part is in the key: a
+# full gate that resumed such a ledger would skip the step's other files.
 ledger_key_of() {
   local _var="$1" _dest="$2" _sum
   shift 2
-  _sum="$(devbox_ledger_key_input "$_here/../../VERSION" "$_dest" "$@" | sha256sum)" || {
+  _sum="$({
+    devbox_ledger_key_input "$_here/../../VERSION" "$_dest" "$@" || exit 1
+    [ -z "$SHARD_ARG${PLAN_ASK_FILES:-}" ] || printf 'part\t%s\n%s' "$SHARD_ARG" "${PLAN_ASK_FILES:-}"
+  } | sha256sum)" || {
     echo "devbox verify: could not compute the ledger key (the client version, the file list of the sync, .devbox/config.env or a forwarded value could not be read)" >&2
     return 1
   }
@@ -2737,6 +3002,8 @@ ledger_after_stop() {
   [ -z "$FORCE_TARGET" ] || again=(--target "$FORCE_TARGET")
   [ -z "$RERUN_FLAG" ] || again+=("--$RERUN_FLAG")
   for step in ${STEPS_ASKED[@]+"${STEPS_ASKED[@]}"}; do again+=(--step "$step"); done
+  for step in ${FILES_ASKED[@]+"${FILES_ASKED[@]}"}; do again+=(--file "$step"); done
+  [ -z "$SHARD_ARG" ] || again+=(--shard "$SHARD_ARG")
   cleanup_probe
   trap - EXIT
   devbox_runfile_remove
@@ -2781,8 +3048,9 @@ ledger_finished() {
   ledger_forget
 }
 
-if [ "$RUN_MODE" = 0 ]; then
-  ledger_prelude
+# Build GATE_STDIN: the hooks, the ledger tools and the ledger LEDGER_FILE.
+ledger_stdin() {
+  local ledger_hooks
   ledger_hooks="$(devbox_ledger_hooks "$DEVBOX_PROJECT" "$LEDGER_RESUME" "$LEDGER_FILE")" || {
     echo "devbox verify: could not encode the ledger tools for the workspace (base64 failed), so the gate did not run" >&2
     devbox_die 1
@@ -2790,6 +3058,30 @@ if [ "$RUN_MODE" = 0 ]; then
   # The services start before gate-root's entry runs devbox_environment, as
   # in a run: devbox_services_first says why.
   GATE_STDIN="$HOOKS"$'\n'"$ledger_hooks"$'\n'"$(devbox_services_first)"
+}
+
+# A gate that planned again after its sync (steps_replan) starts a ledger of
+# the new content: an unfinished gate ran on other files, so nothing resumes.
+# shellcheck disable=SC2317  # called from steps_replan, which is defined first
+ledger_restart() {
+  local -a fwd=() env=()
+  local e
+  ledger_forget
+  LEDGER_RESUME=0 LEDGER_OPEN="" LEDGER_RESUME_LINE="" LEDGER_BASE=2
+  for e in ${GATE_ENV[@]+"${GATE_ENV[@]}"}; do [[ "$e" == DEVBOX_LEDGER_KEY=* ]] || env+=("$e"); done
+  GATE_ENV=(${env[@]+"${env[@]}"})
+  if [ -n "$LEDGER_KEY" ]; then
+    [ -z "${fwd_crossed:-}" ] || read -r -a fwd <<<"$fwd_crossed"
+    ledger_key_of LEDGER_KEY "$PROBE_DIR/none" ${fwd[@]+"${fwd[@]}"} || LEDGER_KEY=""
+  fi
+  [ -z "$LEDGER_KEY" ] || GATE_ENV+=("DEVBOX_LEDGER_KEY=$LEDGER_KEY")
+  printf 'key\t%s\nresume\t0\n' "${LEDGER_KEY:--}" >"$LEDGER_FILE"
+  ledger_stdin
+}
+
+if [ "$RUN_MODE" = 0 ]; then
+  ledger_prelude
+  ledger_stdin
 fi
 
 # ── did a run's own connection fail? ─────────────────────────────────────────
@@ -3342,7 +3634,7 @@ devbox_sync_finish() {
 # on, so the newer gate's cancel verb frees the held grant at once, but a setup
 # already running in the workspace finishes first. Only the gate itself, after
 # `go`, stops at once.
-devbox_sync
+steps_sync target
 held_or_die
 
 devbox_runfile_phase setup

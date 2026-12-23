@@ -277,6 +277,22 @@ for key in DEVBOX_SETUP_INPUTS DEVBOX_SHARED_INPUTS; do
   done
 done
 
+# rules <file content>: DEVBOX_DIGEST_RULES after the parse, under an exported one.
+rules() {
+  printf '%s\n' "$1" >"$TMP/config.env"
+  (export DEVBOX_DIGEST_RULES="package.json:*"; devbox_config_parse "$TMP/config.env" || exit; printf '%s' "$DEVBOX_DIGEST_RULES")
+}
+for good in 'package.json:*' 'package.json:+scripts,-pnpm.overrides pyproject.toml:-tool.uv' 'tools/data/*.json:name,version' './package.json:+@scope/name'; do
+  assert_eq "$good" "$(rules "$BASE"$'\n'"DEVBOX_DIGEST_RULES=\"$good\"")" "DEVBOX_DIGEST_RULES takes $good"
+done
+assert_eq "" "$(rules "$BASE")" "an exported DEVBOX_DIGEST_RULES does not stand in for a key the file does not set"
+for bad in 'package.json' 'package.json:' 'setup.cfg:name' '/etc/a.json:name' 'a/../b.json:name' 'package.json:+a,b' 'package.json:a,-b' 'package.json:a;b' 'package.json:*,a'; do
+  rc=0
+  err="$(rules "$BASE"$'\n'"DEVBOX_DIGEST_RULES=\"pyproject.toml:* $bad\"" 2>&1)" || rc=$?
+  assert_eq "2" "$rc" "DEVBOX_DIGEST_RULES holding '$bad' is refused"
+  assert_ok "and the message names it" contains "refusing DEVBOX_DIGEST_RULES '$bad'" "$err"
+done
+
 # DEVBOX_VITEST_MAIN_FILES holds patterns, so `*` is allowed there alone. ENV_MAIN
 # stands in for an exported value.
 mainfiles() {  # $1 the file content; prints DEVBOX_VITEST_MAIN_FILES after the parse

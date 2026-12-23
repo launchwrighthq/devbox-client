@@ -22,6 +22,8 @@ and 5.6 hold that contract. With DEVBOX_TRACE_DIR unset nothing of it starts.
 import builtins
 import errno
 import importlib
+import importlib.metadata
+import importlib.util
 import os
 import re
 import sys
@@ -115,12 +117,17 @@ def pytest_configure(config):
     ledger = os.environ.get("DEVBOX_LEDGER")
     if not ledger:
         return
-    config.pluginmanager.register(LedgerPlugin(config, ledger), "devbox_ledger_state")
+    step_ledger = os.environ.get("DEVBOX_LEDGER_STEP")
+    config.pluginmanager.register(LedgerPlugin(config, ledger, step_ledger=step_ledger), "devbox_ledger_state")
 
 
 class LedgerPlugin:
-    def __init__(self, config, ledger, now=time.monotonic):
+    # step_ledger is DEVBOX_LEDGER_STEP, the ledger of one step alone, or None.
+    # It gets the same lines, and a `halt` line for a failure or a stop that no
+    # test file names. devbox-steps reads it to run the failed files again.
+    def __init__(self, config, ledger, now=time.monotonic, step_ledger=None):
         self.ledger = ledger
+        self.step_ledger = step_ledger
         self.now = now
         rootdir = getattr(config, "rootpath", None) or config.rootdir
         self.rootdir = str(rootdir)
@@ -137,6 +144,25 @@ class LedgerPlugin:
     def path_of(self, nodeid):
         rel = os.path.relpath(os.path.join(self.rootdir, file_of(nodeid)), self.root)
         return rel.replace(os.sep, "/")
+
+    def record(self, line):
+        append_line(self.ledger, line)
+        if self.step_ledger:
+            append_line(self.step_ledger, line)
+
+    def halt(self, reason):
+        if self.step_ledger and not self.worker:
+            append_line(self.step_ledger, "halt\t%s\t%s\n" % (RUNNER, reason))
+
+    # A file that pytest could not collect runs no test, so it has no file line.
+    def pytest_collectreport(self, report):
+        if report.failed:
+            self.halt("a file failed to collect")
+
+    # -x and --maxfail stop a run before its last file.
+    def pytest_sessionfinish(self, session):
+        if getattr(session, "shouldfail", False) or getattr(session, "shouldstop", False):
+            self.halt("the run stopped before its last file")
 
     def read_passed(self):
         try:
@@ -194,9 +220,10 @@ class LedgerPlugin:
                 sys.stderr.write(
                     "devbox_ledger: not recording %r: it holds a tab or a newline, so it runs again on a resume\n" % (path,)
                 )
+                self.halt("a file name holds a tab or a newline")
                 state["closed"] = True
                 return
-            append_line(self.ledger, format_file_line(RUNNER, path, "start"))
+            self.record(format_file_line(RUNNER, path, "start"))
         if state["closed"]:
             return
         if report.failed:
@@ -218,7 +245,7 @@ class LedgerPlugin:
         state["closed"] = True
         outcome = "fail" if state["failed"] else "pass"
         seconds = int(round(self.now() - state["started"]))
-        append_line(self.ledger, format_file_line(RUNNER, path, outcome, seconds))
+        self.record(format_file_line(RUNNER, path, outcome, seconds))
 
 
 # ── the read trace ───────────────────────────────────────────────────────────
@@ -241,10 +268,98 @@ CHILD_EVENTS = frozenset(
     ("subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty")
 )
 READ_EVENTS = frozenset(("open", "os.listdir", "os.scandir"))
-TRACE_EVENTS = READ_EVENTS | CHILD_EVENTS | frozenset(("exec",))
+TRACE_EVENTS = READ_EVENTS | CHILD_EVENTS | frozenset(("exec", "import"))
 
 TRACED, SETUP, DROPPED = "traced", "setup", "dropped"
 SETUP_DIRS = frozenset((".venv", "node_modules"))
+
+# Packages of pytest that load modules for somebody else: a plugin for the
+# session, a test module, the module importorskip names. What they load belongs
+# to whoever asked, and never to pytest itself.
+CONDUITS = frozenset(("_pytest", "pytest", "pluggy"))
+# The mark of a repository import that found no module: a distribution the lock
+# file adds later can make that import succeed, and its name is not known.
+UNKNOWN_DIST = "?"
+SITE_FOLDERS = frozenset(("site-packages", "dist-packages"))
+DIST_NAME = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+METADATA_FOLDERS = (".dist-info", ".egg-info")
+
+
+def dist_name(name):
+    """A distribution name as lock files spell it (PEP 503), or None."""
+    if not isinstance(name, str):
+        return None
+    name = re.sub(r"[-_.]+", "-", name).lower()
+    return name if DIST_NAME.fullmatch(name) else None
+
+
+def split_site(full):
+    """(site folder, path inside it) of a file of an installed distribution,
+    else None."""
+    parts = full.split(os.sep)
+    for i, part in enumerate(parts):
+        if part in SITE_FOLDERS:
+            return os.sep.join(parts[: i + 1]), "/".join(parts[i + 1 :])
+    return None
+
+
+class SiteIndex:
+    """Which distribution installed a file of one site folder, by the RECORD
+    files that the installer wrote there."""
+
+    def __init__(self, site):
+        self.files = {}
+        self.folders = {}
+        # A script such as .venv/bin/pytest, by its absolute path. It is the
+        # __main__ module of `uv run pytest`, so with no owner it stood for
+        # every package, in the session and so in every test file.
+        self.scripts = {}
+        for entry in sorted(os.listdir(site)):
+            name = self.of_metadata(entry)
+            if not entry.endswith(METADATA_FOLDERS[0]) or name is None:
+                continue
+            try:
+                with open(os.path.join(site, entry, "RECORD"), encoding="utf-8", errors="surrogateescape") as handle:
+                    rows = handle.read().split("\n")
+            except FileNotFoundError:
+                # An installer other than pip and uv can leave no RECORD. Its
+                # files then have no known owner, which selects on any change.
+                continue
+            for row in rows:
+                path = row[1:].split('"', 1)[0] if row.startswith('"') else row.split(",", 1)[0]
+                if path.startswith(".."):
+                    self.scripts.setdefault(os.path.normpath(os.path.join(site, path)), set()).add(name)
+                elif path:
+                    self.add(path, name)
+
+    def add(self, path, name):
+        self.files.setdefault(path, set()).add(name)
+        folder = path.rpartition("/")[0]
+        while folder and name not in self.folders.setdefault(folder, set()):
+            self.folders[folder].add(name)
+            folder = folder.rpartition("/")[0]
+
+    @staticmethod
+    def of_metadata(folder):
+        # Old installers keep a hyphen of the name, so the version starts at
+        # the first hyphen before a digit.
+        return dist_name(re.split(r"-(?=[0-9])", folder.rsplit(".", 1)[0], maxsplit=1)[0])
+
+    def owners(self, path):
+        """The distributions of a path inside the site folder. An empty set is
+        a path no distribution installed."""
+        top = path.split("/", 1)[0]
+        if top.endswith(METADATA_FOLDERS):
+            name = self.of_metadata(top)
+            return {name} if name else set()
+        cached = re.fullmatch(r"(.*/|)__pycache__/([^/.]+)\.[^/]*\.pyc", path)
+        if cached:
+            path = cached.group(1) + cached.group(2) + ".py"
+        found = self.files.get(path)
+        while found is None and path:
+            found = self.folders.get(path)
+            path = path.rpartition("/")[0]
+        return found or set()
 
 
 def _under(path, base):
@@ -264,6 +379,12 @@ class Tracer:
         self.partial = {}
         self.children = {}
         self.edges = {}
+        # Installed distributions: the files each library file imports or reads,
+        # the names that a library file or an owner asks for, and the asker and
+        # the name of each module that was not loaded yet.
+        self.library_edges = {}
+        self.named = {}
+        self.first_imports = set()
         self.conftests = set()
         self.ran = set()
         self.empty = set()
@@ -305,10 +426,22 @@ class Tracer:
             frame = frame.f_back
         self.original_import = builtins.__import__
         self.original_import_module = importlib.import_module
+        self.original_find_spec = importlib.util.find_spec
+        self.original_from_name = importlib.metadata.Distribution.from_name
+        # The modules loaded so far are pytest's own, and every test file runs
+        # on them.
+        for module in list(sys.modules.values()):
+            filename = getattr(module, "__file__", None)
+            if isinstance(filename, str):
+                kind, full = self.classify(filename)
+                if kind == SETUP:
+                    self.setup.setdefault(None, set()).add(full)
         self.active = True
         sys.addaudithook(_audit)
         builtins.__import__ = _traced_import
         importlib.import_module = _traced_import_module
+        importlib.util.find_spec = _traced_find_spec
+        importlib.metadata.Distribution.from_name = staticmethod(_traced_from_name)
 
     def fail(self, err):
         """A trace that missed one event is wrong in the unsafe direction: a
@@ -345,9 +478,8 @@ class Tracer:
         """The folder of a read under a setup output, by the rule of setupRoot
         in ledger-core.mjs: through the last node_modules and its package name,
         else the .venv folder, else the virtual environment. The client selects
-        by this folder when a lock file changes. A library's own imports mark
-        nothing, so a Python package is never named: the .venv folder stands
-        for all of them."""
+        by this folder when a lock file changes. Distributions asks for it only
+        when no installed Python distribution owns the path."""
         parts = full.split(os.sep)
         if "node_modules" in parts:
             i = len(parts) - 1 - parts[::-1].index("node_modules")
@@ -370,6 +502,74 @@ class Tracer:
             frame = frame.f_back
         return self.window
 
+    def is_conduit(self, full):
+        split = split_site(full)
+        return split is not None and split[1].split("/", 1)[0].split(".", 1)[0] in CONDUITS
+
+    def asker(self, frame):
+        """(library file, owner) of the code that asks for a distribution: the
+        first frame that is neither the standard library nor this plugin. A
+        library file keeps what it asks for as its own edge, because a second
+        test file that uses the library finds the answer in a cache."""
+        start = frame
+        while frame is not None:
+            filename = frame.f_code.co_filename
+            if filename != __file__ and not filename.startswith("<"):
+                kind, full = self.classify(filename)
+                if kind == SETUP and not self.is_conduit(full):
+                    return full, None
+                if kind != DROPPED:
+                    break
+            frame = frame.f_back
+        return None, self.owner(start)
+
+    def ask_files(self, files, frame):
+        library, owner = self.asker(frame)
+        if library is not None:
+            self.library_edges.setdefault(library, set()).update(files)
+        else:
+            self.setup.setdefault(owner, set()).update(files)
+
+    def ask_name(self, name, frame):
+        library, owner = self.asker(frame)
+        self.named.setdefault(library if library is not None else owner, set()).add(name)
+
+    def on_first_import(self, name, frame):
+        """The interpreter looks for a module that is not loaded yet. The import
+        wrappers see an import that succeeds. This event also shows an import
+        that fails, and one made by compiled code."""
+        while frame is not None and (
+            frame.f_code.co_filename.startswith("<frozen importlib") or frame.f_code.co_filename == __file__
+        ):
+            frame = frame.f_back
+        if frame is None or not isinstance(name, str) or name.startswith("."):
+            return
+        kind, full = self.classify(frame.f_code.co_filename)
+        if kind == TRACED:
+            self.first_imports.add((full, name, True))
+        elif kind == SETUP and not self.is_conduit(full):
+            self.first_imports.add((full, name, False))
+        elif kind == SETUP:
+            repository = frame.f_code.co_name == "importorskip"
+            self.first_imports.add((self.owner(frame) if repository else None, name, repository))
+
+    def is_metadata_scan(self, full, frame):
+        """importlib.metadata opens the metadata of every distribution when a
+        caller asks for all entry points, as pytest does at each start. A
+        caller that asks for one distribution reaches from_name, which names
+        it."""
+        split = split_site(full)
+        if split is None or not split[1].split("/", 1)[0].endswith(METADATA_FOLDERS):
+            return False
+        while frame is not None:
+            filename = frame.f_code.co_filename
+            if filename.startswith(METADATA_SOURCE):
+                return True
+            if not filename.startswith("<") and self.classify(filename)[0] != DROPPED:
+                return False
+            frame = frame.f_back
+        return False
+
     def enter(self, node):
         previous = self.window
         self.window = node
@@ -379,6 +579,9 @@ class Tracer:
         self.window = previous
 
     def on_event(self, event, args, frame):
+        if event == "import":
+            self.on_first_import(args[0], frame)
+            return
         if event == "exec":
             filename = getattr(args[0], "co_filename", None)
             if not isinstance(filename, str):
@@ -438,7 +641,12 @@ class Tracer:
             return
         owner = self.owner(frame)
         if pkind == SETUP:
-            self.setup.setdefault(owner, set()).add(self.setup_root(full))
+            if self.is_metadata_scan(full, frame):
+                return
+            self.setup.setdefault(owner, set()).add(full)
+            library = self.asker(frame)[0]
+            if library is not None:
+                self.library_edges.setdefault(library, set()).add(full)
         else:
             self.reads.setdefault(owner, set()).add((kind, full))
 
@@ -455,17 +663,23 @@ class Tracer:
         ikind, ifull = self.classify(importer) if isinstance(importer, str) else (DROPPED, None)
         if ikind == TRACED:
             owner = ifull
-        elif traced:
-            # A library's import of a repository module is the owner's edge. Its
-            # imports of other libraries mark nothing: every test reaches some.
-            owner = self.owner(frame)
-            setup = ()
+            if setup:
+                self.setup.setdefault(owner, set()).update(setup)
         else:
-            return
+            # A library's import of a repository module is the owner's edge. Its
+            # import of another library is an edge between the two.
+            if ikind == SETUP and not self.is_conduit(ifull):
+                if setup:
+                    self.library_edges.setdefault(ifull, set()).update(setup)
+            else:
+                setup = [target for target in setup if not self.is_conduit(target)]
+                if setup:
+                    self.ask_files(setup, frame)
+            if not traced:
+                return
+            owner = self.owner(frame)
         if owner is None:
             return
-        for root in setup:
-            self.setup.setdefault(owner, set()).add(root)
         for target in traced:
             if target != owner:
                 self.edges.setdefault(owner, set()).add(target)
@@ -506,7 +720,7 @@ class Tracer:
             if kind == TRACED:
                 traced.add(full)
             elif kind == SETUP:
-                setup.add(self.setup_root(full))
+                setup.add(full)
         return (tuple(sorted(traced)), tuple(sorted(setup)))
 
     def closure(self, test_file):
@@ -564,6 +778,14 @@ class Tracer:
             return result
 
         out = set()
+        distributions = Distributions(self, rel)
+
+        def setup_lines(label, nodes):
+            for folder in distributions.folders(nodes):
+                if folder is not None and valid_unit(folder):
+                    out.add("setup\t%s\t%s/\n" % (label, folder))
+                else:
+                    out.add("setup\t%s\n" % label)
 
         def node_lines(label, node, include_node):
             if include_node:
@@ -574,12 +796,6 @@ class Tracer:
                 path = rel(full)
                 if path is not None:
                     add(label, kind, path + "/" if kind == "list" else path)
-            for root in self.setup.get(node, ()):
-                path = rel(root) if root else None
-                if path is None or path == "." or not valid_unit(path):
-                    out.add("setup\t%s\n" % label)
-                else:
-                    out.add("setup\t%s\t%s/\n" % (label, path))
             for reason in self.partial.get(node, ()):
                 out.add("partial\t%s\t%s\n" % (label, reason))
             for reason, program, cwd, words in self.children.get(node, ()):
@@ -610,9 +826,12 @@ class Tracer:
                 ini = rel(os.path.abspath(inipath))
                 if ini is not None:
                     add(label, "read", ini)
-            for node in self.closure(test_file):
+            nodes = self.closure(test_file)
+            for node in nodes:
                 node_lines(label, node, True)
+            setup_lines(label, nodes)
         node_lines("-", None, False)
+        setup_lines("-", (None,))
         return sorted(out)
 
     def write(self, trace_dir, root, inipath):
@@ -645,6 +864,124 @@ class Tracer:
             os.replace(temp, target)
         except OSError as err:
             sys.stderr.write("devbox_ledger: could not write the read trace %s, so its test files have no trace: %s\n" % (target, err))
+
+
+class Distributions:
+    """The setup folders of a trace, worked out when it is written. A Python
+    distribution shows as `.venv/site-packages/<name>/`, by the name the lock
+    file gives it. A setup path that no distribution installed keeps the folder
+    of Tracer.setup_root, which stands for every package."""
+
+    def __init__(self, tracer, rel):
+        self.tracer = tracer
+        self.rel = rel
+        self.sites = {}
+        self.prefix = None
+        for entry in sys.path:
+            split = split_site(os.path.abspath(entry)) if entry else None
+            if split is None or split[1] or split[0] in self.sites or not os.path.isdir(split[0]):
+                continue
+            if tracer.classify(split[0])[0] == SETUP:
+                self.sites[split[0]] = None
+                self.prefix = self.prefix or self.prefix_of(split[0])
+        self.memo = {}
+        self.uses = {}
+        for library, targets in tracer.library_edges.items():
+            for target in targets:
+                self.use(library, self.of_file(target))
+        self.asked = {}
+        for asker, names in tracer.named.items():
+            self.ask(asker, {("dist", name) for name in names})
+        for asker, name, repository in tracer.first_imports:
+            self.ask(asker, self.of_module(name, repository))
+
+    def prefix_of(self, site):
+        parts = site.split(os.sep)
+        if ".venv" in parts:
+            path = self.rel(os.sep.join(parts[: parts.index(".venv") + 1]))
+            if path is not None:
+                return path + "/site-packages/"
+        return ".venv/site-packages/"
+
+    def ask(self, asker, found):
+        if asker is not None and self.tracer.classify(asker)[0] == SETUP:
+            self.use(asker, found)
+        else:
+            self.asked.setdefault(asker, set()).update(found)
+
+    def use(self, library, found):
+        for owner in self.of_file(library):
+            self.uses.setdefault(owner, set()).update(found)
+
+    def of_module(self, name, repository):
+        """What an import by name depends on. A name with no loaded package is
+        not installed: for repository code any distribution added later can hold
+        it, and for a library the one of the same name."""
+        parts = name.split(".")
+        for i in range(len(parts), 0, -1):
+            module = sys.modules.get(".".join(parts[:i]))
+            if module is None:
+                continue
+            filename = getattr(module, "__file__", None)
+            if not isinstance(filename, str):
+                return set()
+            kind, full = self.tracer.classify(filename)
+            return self.of_file(full) if kind == SETUP else set()
+        guess = UNKNOWN_DIST if repository else dist_name(parts[0])
+        return {("dist", guess)} if guess else set()
+
+    def of_file(self, full):
+        """A set of ("dist", name) and ("folder", path) for one setup file."""
+        found = self.memo.get(full)
+        if found is None:
+            found = self.memo[full] = self.resolve(full)
+        return found
+
+    def index(self, site):
+        if self.sites[site] is None:
+            self.sites[site] = SiteIndex(site)
+        return self.sites[site]
+
+    def resolve(self, full):
+        split = split_site(full)
+        if split is not None and split[0] in self.sites:
+            site, path = split
+            # The bare folder is a scan. uv and virtualenv write _virtualenv.py
+            # for the environment, and it changes with no lock file.
+            if path in ("", "_virtualenv.py"):
+                return set()
+            owners = self.index(site).owners(path)
+        else:
+            owners = set().union(*(self.index(site).scripts.get(full, ()) for site in self.sites))
+        if owners:
+            return {("dist", name) for name in owners}
+        return {("folder", self.tracer.setup_root(full))}
+
+    def folders(self, nodes):
+        """The folders of the nodes a test file reaches, through what each
+        library uses in turn, relative to the root. None is a folder outside
+        it."""
+        seen = set()
+        for node in nodes:
+            for full in self.tracer.setup.get(node, ()):
+                seen |= self.of_file(full)
+            seen |= self.asked.get(node, set())
+        stack = list(seen)
+        while stack:
+            for item in self.uses.get(stack.pop(), ()):
+                if item not in seen:
+                    seen.add(item)
+                    stack.append(item)
+        folders = set()
+        for kind, value in seen:
+            if kind == "dist":
+                # An interpreter with no virtual environment names no package,
+                # so a name alone would read as a complete list.
+                folders.add(self.prefix + value if self.prefix else ".venv")
+            else:
+                path = self.rel(value) if value else None
+                folders.add(None if path == "." else path)
+        return folders
 
 
 # Section 5.4: an interpreter or a build tool reads the working directory
@@ -819,7 +1156,16 @@ def _traced_import(name, globals=None, locals=None, fromlist=(), level=0):  # no
 
 
 def _traced_import_module(name, package=None):
-    module = _TRACER.original_import_module(name, package)
+    try:
+        module = _TRACER.original_import_module(name, package)
+    except ModuleNotFoundError:
+        # import_module raises no audit event for a module it does not find.
+        if _TRACER.active:
+            try:
+                _TRACER.on_first_import(name, sys._getframe(1))
+            except Exception as err:  # noqa: BLE001 - Tracer.fail reports it and stops the trace
+                _TRACER.fail(err)
+        raise
     if _TRACER.active:
         try:
             caller = sys._getframe(1).f_globals
@@ -827,6 +1173,36 @@ def _traced_import_module(name, package=None):
         except Exception as err:  # noqa: BLE001 - Tracer.fail reports it and stops the trace
             _TRACER.fail(err)
     return module
+
+
+# The folder of importlib.metadata, or its one file on Python 3.8 and 3.9.
+METADATA_SOURCE = importlib.metadata.__file__.replace("__init__.py", "")
+
+
+def _traced_find_spec(name, package=None):
+    spec = _TRACER.original_find_spec(name, package)
+    if _TRACER.active:
+        try:
+            origin = getattr(spec, "origin", None)
+            kind, full = _TRACER.classify(origin) if isinstance(origin, str) else (DROPPED, None)
+            if spec is None:
+                _TRACER.on_first_import(name, sys._getframe(1))
+            elif kind == SETUP:
+                _TRACER.ask_files([full], sys._getframe(1))
+        except Exception as err:  # noqa: BLE001 - Tracer.fail reports it and stops the trace
+            _TRACER.fail(err)
+    return spec
+
+
+def _traced_from_name(name):
+    if _TRACER.active:
+        try:
+            dist = dist_name(name)
+            if dist is not None:
+                _TRACER.ask_name(dist, sys._getframe(1))
+        except Exception as err:  # noqa: BLE001 - Tracer.fail reports it and stops the trace
+            _TRACER.fail(err)
+    return _TRACER.original_from_name(name)
 
 
 SHARED_SCOPES = frozenset(("session", "package"))

@@ -40,11 +40,11 @@ on:
         type: string
         default: ubuntu-latest
       runners:
-        description: 'A JSON object of step name to runner label, such as {"test": "ubuntu-latest-8-cores"}. A step it does not name runs on runs-on'
+        description: 'A JSON object of step name to runner label, such as {"test": "ubuntu-latest-8-cores"}. A step it does not name runs on runs-on. Steps with no runner that share the name before the first ":" run in one job, named such as "typecheck:*", unless this input or skip-steps names one of them'
         type: string
         default: "{}"
       skip-steps:
-        description: "Step names, separated by spaces, that the matrix leaves out"
+        description: "Step names, separated by spaces, that the matrix leaves out. A name that ends in * leaves out each step that starts with the rest"
         type: string
         default: ""
       timeout-minutes:
@@ -248,12 +248,15 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "::error title=devbox gate::$*"; exit 1; }
-          full="$(devbox ci matrix)"
+          # The keys of the runners object. grep exits 1 on an empty object.
+          labelled="$(grep -oE '"[a-z0-9:_*-]+"[[:space:]]*:' <<<"$RUNNERS" | cut -d'"' -f2 | tr '\n' ' ' || true)"
+          full="$(DEVBOX_CI_APART="$SKIP_STEPS $labelled" devbox ci matrix)"
           head='{"include":[' tail=']}' sep='},{'
           body="${full#"$head"}"
           body="${body%"$tail"}"
           [ "$full" = "$head$body$tail" ] || fail "devbox ci matrix printed $full, which is not one include list"
-          # A step name is [a-z0-9:_-]*, so an entry holds no brace and no quote to escape.
+          # A step name is [a-z0-9:_-]*, and a group of steps ends in :*, so an entry holds no
+          # brace and no quote to escape.
           entries=()
           rest="$body"
           while [[ "$rest" == *"$sep"* ]]; do
@@ -261,16 +264,23 @@ jobs:
             rest="{${rest#*"$sep"}"
           done
           entries+=("$rest")
+          # read splits and expands no pattern, so typecheck:* stays as it is.
           read -ra skips <<<"$SKIP_STEPS"
+          named() { case "$2" in *'*') [[ "$1" == "${2%'*'}"* ]] ;; *) [ "$1" = "$2" ] ;; esac; }
           for s in "${skips[@]}"; do
-            grep -qF "{\"step\":\"$s\"," <<<"$body" || fail "skip-steps names $s, which .devbox/steps does not hold"
+            hit=""
+            for e in "${entries[@]}"; do
+              step="$(sed -nE 's/^\{"step":"([^"]*)",.*/\1/p' <<<"$e")"
+              ! named "$step" "$s" || hit=1
+            done
+            [ -n "$hit" ] || fail "skip-steps names $s, which .devbox/steps does not hold"
           done
           kept=""
           for e in "${entries[@]}"; do
             [ -n "$e" ] || continue
             step="$(sed -nE 's/^\{"step":"([^"]*)",.*/\1/p' <<<"$e")"
             for s in "${skips[@]}"; do
-              [ "$step" != "$s" ] || continue 2
+              ! named "$step" "$s" || continue 2
             done
             kept="${kept:+$kept,}$e"
             echo "  $step $(sed -nE 's/.*"shard":"([^"]*)".*/\1/p' <<<"$e")"

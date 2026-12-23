@@ -3,7 +3,7 @@
 # plan and the runner read (docs/specs/2026-11-14-client-owns-the-gate-design.md,
 # sections 4.2 and 6.7, and docs/specs/2026-11-14-learned-selection-design.md,
 # sections 4.2 and 5.6, for dir=, shards= and requires=). cgroup= and
-# workers= are in docs/reference.md, "The steps of a gate".
+# workers= and retry= are in docs/reference.md, "The steps of a gate".
 # shellcheck shell=bash
 
 # Every rule of section 4.2 is checked here, on the laptop, before any target is
@@ -24,7 +24,7 @@ _devbox_steps_reset() {
   declare -ga STEP_NAMES=()
   declare -gA STEP_AFTER=() STEP_INPUTS=() STEP_RUNNER=() STEP_NARROW=() \
     STEP_RERUN=() STEP_CMD=() STEP_SOURCE=() \
-    STEP_DIR=() STEP_SHARDS=() STEP_REQUIRES=() STEP_MEMORY=() STEP_CGROUP=() STEP_WORKERS=()
+    STEP_DIR=() STEP_SHARDS=() STEP_REQUIRES=() STEP_MEMORY=() STEP_CGROUP=() STEP_WORKERS=() STEP_RETRY=()
 }
 
 # Print the directories under <root> that the `each` pattern <pattern> names,
@@ -92,7 +92,7 @@ _devbox_steps_dir_ok() {
 #   $6 runner  $7 narrow  $8 rerun  $9 the template name of an `each` line, or
 #   empty  $10 dir  $11 shards  $12 requires (comma list)  $13 the checkout root
 #   $14 memory in bytes, or empty  $15 cgroup, `nested` or empty  $16 workers,
-#   or empty
+#   or empty  $17 retry, 1 or empty
 _devbox_steps_add() {
   local n="$1" name="$2" after="$3" inputs="$4" cmd="$5"
   if [[ ! "$name" =~ ^[a-z0-9][a-z0-9:_-]*$ ]]; then
@@ -122,6 +122,8 @@ _devbox_steps_add() {
   STEP_CGROUP[$name]="${15}"
   # shellcheck disable=SC2034 # read by devbox-plan, which writes it into the plan
   STEP_WORKERS[$name]="${16}"
+  # shellcheck disable=SC2034 # read by devbox-plan, which writes it into the plan
+  STEP_RETRY[$name]="${17}"
   [ -z "$9" ] || _tmpl[$9]+="$name "
 }
 
@@ -130,7 +132,7 @@ _devbox_steps_add() {
 _devbox_steps_line() {
   local n="$1" line="$2" root="$3" head rest cmd name w key val given=" " tok
   local a_each="" a_after="" a_inputs="" a_runner="" a_narrow="" a_rerun=""
-  local a_dir="" a_shards="" a_requires="" a_memory="" a_cgroup="" a_workers="" memory=""
+  local a_dir="" a_shards="" a_requires="" a_memory="" a_cgroup="" a_workers="" a_retry="" memory=""
   local dirs dir mod
   local -a words toks
   case "$line" in --|--[[:space:]]*)
@@ -166,7 +168,7 @@ _devbox_steps_line() {
       _devbox_steps_refuse "$n" "$w is no longer read, because every runner step selects its test files by what they read; remove it"
       return 2
     fi
-    case "$key" in each|after|inputs|runner|narrow|rerun|dir|shards|requires|memory|cgroup|workers) ;; *)
+    case "$key" in each|after|inputs|runner|narrow|rerun|dir|shards|requires|memory|cgroup|workers|retry) ;; *)
       _devbox_steps_refuse "$n" "unknown attribute \"$key\""; return 2 ;;
     esac
     case "$given" in *" $key "*)
@@ -211,6 +213,15 @@ _devbox_steps_line() {
       _devbox_steps_refuse "$n" "workers=$a_workers needs runner=vitest or runner=pytest"; return 2
     fi
   fi
+  # retry=1 runs the failed test files of a runner step once more, alone. A
+  # step without a runner has no test files.
+  case "$a_retry" in ""|0|1) ;; *)
+    _devbox_steps_refuse "$n" "retry must be 0 or 1, not \"$a_retry\""; return 2 ;;
+  esac
+  if [ -n "$a_retry" ] && [ -z "$a_runner" ]; then
+    _devbox_steps_refuse "$n" "retry=$a_retry needs runner=vitest or runner=pytest"; return 2
+  fi
+  [ "$a_retry" != 0 ] || a_retry=""
   # memory= is what one worker of a runner step needs, or what a step without
   # a runner reserves (step-memory-budget spec, D4). The runner computes with
   # it in bash arithmetic, so it crosses as a byte count checked here.
@@ -246,7 +257,7 @@ _devbox_steps_line() {
 
   if [ -z "$a_each" ]; then
     _devbox_steps_add "$n" "$name" "$a_after" "$a_inputs" "$cmd" \
-      "$a_runner" "$a_narrow" "$a_rerun" "" "$a_dir" "$a_shards" "$a_requires" "$root" "$memory" "$a_cgroup" "$a_workers" || return 2
+      "$a_runner" "$a_narrow" "$a_rerun" "" "$a_dir" "$a_shards" "$a_requires" "$root" "$memory" "$a_cgroup" "$a_workers" "$a_retry" || return 2
     return 0
   fi
   case "$a_each" in */) ;; *)
@@ -269,7 +280,7 @@ _devbox_steps_line() {
       "$(_devbox_steps_sub "$a_inputs" "$dir" "$mod")" \
       "$(_devbox_steps_sub "$cmd" "$dir" "$mod")" \
       "$a_runner" "$a_narrow" "$a_rerun" "$name" \
-      "$(_devbox_steps_sub "$a_dir" "$dir" "$mod")" "$a_shards" "$a_requires" "$root" "$memory" "$a_cgroup" "$a_workers" || return 2
+      "$(_devbox_steps_sub "$a_dir" "$dir" "$mod")" "$a_shards" "$a_requires" "$root" "$memory" "$a_cgroup" "$a_workers" "$a_retry" || return 2
   done <<<"$dirs"
 }
 
@@ -302,7 +313,8 @@ _devbox_steps_visit() {
 # the file does not throw away every carried pass. shards= stays out: it only
 # splits CI jobs, and the step runs the same files either way. memory= and
 # workers= stay out for the same reason: they decide when the step starts and
-# with how many workers, not what it runs.
+# with how many workers, not what it runs. retry= stays out, because a file that
+# passes on its retry leaves no pass, so every pass is a clean one either way.
 # cgroup= is in: a test that reads its own cgroup passes or fails by it, so a
 # pass taken without it is no pass of the step with it.
 _devbox_steps_source() {

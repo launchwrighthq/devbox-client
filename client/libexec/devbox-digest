@@ -1,0 +1,230 @@
+#!/bin/bash
+# The digest of a manifest file: the sha256 of the fields that a test can see.
+# Sourced by devbox-map. docs/reference.md "Digest rules" describes the rules.
+# shellcheck shell=bash
+#
+# Almost every test process reads the root package.json, so without a digest a
+# new entry of `scripts` selects every test file. awk reads the two formats,
+# because the client asks a workstation for no jq and no python3.
+
+# The default rules, one per file name. A field path with `+` counts and one
+# with `-` does not. The longest path that holds a field decides, and a sign
+# alone is every field.
+# shellcheck disable=SC2034  # read by devbox_map_unpinned
+DEVBOX_DIGEST_DEFAULTS="package.json:-,+dependencies,+devDependencies,+peerDependencies,+optionalDependencies,+type,+exports,+imports,+main,+module,+types,+typings,+typesVersions,+engines,+packageManager,+pnpm,+workspaces,+name,+version
+pyproject.toml:+,-tool,+tool.pytest,+tool.uv,-project.scripts,-project.description"
+
+# The parser both formats share: emit() writes one line per field that counts,
+# in the order of the file, because the order of `exports` conditions decides
+# which one a tool takes. White space, comments and commas are left out. The
+# devbox client's own entry is left out by its name, never by a version, so a
+# client bump selects nothing. A file that breaks its format sets bad.
+# shellcheck disable=SC2016  # an awk program: awk expands its $1, never bash
+_DEVBOX_DIGEST_AWK='
+function add_rule(s,   n, a, i, sign, f, signed) {
+  n = split(s, a, ",")
+  if (s == "*") { whole = 1; return }
+  whole = 0
+  signed = a[1] ~ /^[+-]/
+  if (!signed) nr = 0
+  else if (!nr) { nr = 1; rpath[1] = ""; rkeep[1] = 1 }
+  for (i = 1; i <= n; i++) {
+    sign = signed ? substr(a[i], 1, 1) : "+"
+    f = signed ? substr(a[i], 2) : a[i]
+    gsub(/\./, SUBSEP, f)
+    nr++; rpath[nr] = f == "" ? "" : f SUBSEP; rkeep[nr] = (sign == "+")
+  }
+}
+function counts(p,   i, best, keep) {
+  p = p SUBSEP; best = -1; keep = 0
+  for (i = 1; i <= nr; i++) if (length(rpath[i]) >= best && substr(p, 1, length(rpath[i])) == rpath[i]) { best = length(rpath[i]); keep = rkeep[i] }
+  return keep
+}
+function emit(p, v) { if (counts(p)) print p SUBSEP SUBSEP v > out }
+function join(p, k) { return p == "" ? k : p SUBSEP k }
+# The next token of the current line, by the regular expression re, or "".
+function take(re,   w) {
+  w = substr(text, pos, 400)
+  if (!match(w, re)) { if (pos + 400 > length(text)) return ""; w = substr(text, pos); if (!match(w, re)) return "" }
+  if (RSTART != 1) return ""
+  if (RLENGTH == length(w) && pos + 400 <= length(text)) { w = substr(text, pos); match(w, re) }
+  pos += RLENGTH
+  return substr(w, 1, RLENGTH)
+}
+function open_value(k, c) { d++; kind[d] = c; path[d] = k; idx[d] = 0; empty[d] = 1; state = c == "a" ? "value" : "key" }
+function close_value() {
+  if (empty[d]) emit(path[d], kind[d] == "a" ? "[]" : "{}")
+  d--; state = d ? "next" : "end"
+}
+function slot() { empty[d] = 0; return kind[d] == "a" ? join(path[d], idx[d]++) : cur[d] }
+function client_item(v) { return kind[d] == "a" && v ~ /^["\047]devbox[-_.]client(["\047]|[][ @;=<>!~(])/ }
+
+function json_line(   c, t, k) {
+  while (!bad) {
+    take("^[ \t\r]+")
+    c = substr(text, pos, 1)
+    if (c == "") return
+    if (state == "key" && c == "\"") {
+      t = take("^\"([^\"\\\\]|\\\\.)*\"")
+      if (t == "" || t ~ /\\/) { bad = 1; return }
+      cur[d] = join(path[d], substr(t, 2, length(t) - 2)); own[d] = (t == "\"@launchwrighthq/devbox-client\""); state = "colon"
+    }
+    else if (state == "colon" && c == ":") { pos++; state = "value" }
+    else if (state == "next" && c == ",") { pos++; state = kind[d] == "a" ? "value" : "key"; comma = 1; continue }
+    else if (d && !comma && c == (kind[d] == "a" ? "]" : "}") && (state == "next" || state == "key" || (state == "value" && kind[d] == "a"))) { pos++; close_value() }
+    else if (state == "value" && (c == "{" || c == "[")) { pos++; k = d ? slot() : ""; open_value(k, c == "[" ? "a" : "o") }
+    else if (state == "value") {
+      t = c == "\"" ? take("^\"([^\"\\\\]|\\\\.)*\"") : take("^[-+.A-Za-z0-9]+")
+      if (t == "" || !d) { bad = 1; return }
+      k = slot()
+      if (!(kind[d] == "o" && own[d])) emit(k, t)
+      state = "next"
+    }
+    else { bad = 1; return }
+    comma = 0
+  }
+}
+
+# A dotted key, its parts joined, or "" with bad set.
+function toml_key(   t, k) {
+  k = ""
+  while (1) {
+    take("^[ \t]+")
+    t = take("^([A-Za-z0-9_-]+|\"[^\"\\\\]*\"|\047[^\047]*\047)")
+    if (t == "") { bad = 1; return "" }
+    if (t ~ /^["\047]/) t = substr(t, 2, length(t) - 2)
+    if (t ~ /^devbox[-_.]client$/) skip = 1
+    k = join(k, t)
+    take("^[ \t]+")
+    if (take("^\\.") == "") return k
+  }
+}
+# The path of a table header, through the last entry of each array of tables.
+function toml_table(k, many,   n, a, i, p) {
+  n = split(k, a, SUBSEP); p = ""
+  for (i = 1; i <= n; i++) {
+    p = join(p, a[i])
+    if (i == n && many) { tables[p]++ ; p = join(p, tables[p] - 1) }
+    else if (p in tables) p = join(p, tables[p] - 1)
+  }
+  return p
+}
+function toml_leaf(v,   k) {
+  if (d && client_item(v)) { state = "next"; return }
+  k = d ? slot() : join(table, cur[0])
+  if (!skip) emit(k, v)
+  state = d ? "next" : "end"
+  if (!d || kind[d] == "o") skip = hskip || (d ? skipat[d] : 0)
+}
+function toml_line(   c, t, k, i) {
+  while (!bad) {
+    if (long != "") {
+      i = index(substr(text, pos), long)
+      if (!i) { ltext = ltext substr(text, pos) "\n"; return }
+      ltext = ltext substr(text, pos, i - 1); pos += i + 2
+      # Up to two quotes before the closing three belong to the string.
+      while (substr(text, pos, 1) == substr(long, 1, 1)) { ltext = ltext substr(long, 1, 1); pos++ }
+      long = ""; toml_leaf(ltext)
+    }
+    take("^[ \t\r]+")
+    c = substr(text, pos, 1)
+    if (c == "" || c == "#") { if (!d && state == "end") state = "line"; else if (!d && state != "line") bad = 1; return }
+    if (state == "line" && c == "[") {
+      t = take("^\\[\\[?"); skip = 0; k = toml_key(); hskip = skip
+      if (bad || take(length(t) == 2 ? "^\\]\\]" : "^\\]") == "") { bad = 1; return }
+      table = toml_table(k, length(t) == 2)
+      if (!hskip) emit(table, "{}")
+      state = "end"
+    }
+    else if (state == "line" || (state == "key" && c != "}")) {
+      skip = hskip || (d ? skipat[d] : 0)
+      k = toml_key(); take("^[ \t]+")
+      if (bad || take("^=") == "") { bad = 1; return }
+      cur[d] = d ? join(path[d], k) : k; state = "value"
+    }
+    else if (state == "next" && c == ",") { pos++; state = kind[d] == "a" ? "value" : "key" }
+    else if (d && c == (kind[d] == "a" ? "]" : "}") && (state != "value" || kind[d] == "a")) {
+      pos++; skip = skipat[d]
+      if (skip) empty[d] = 0
+      close_value()
+      skip = hskip || (d ? skipat[d] : 0)
+    }
+    else if (state == "value" && (c == "[" || c == "{")) {
+      pos++; k = d ? slot() : join(table, cur[0]); open_value(k, c == "[" ? "a" : "o"); skipat[d] = skip
+    }
+    else if (state == "value") {
+      t = substr(text, pos, 3)
+      if (t == "\"\"\"" || t == "\047\047\047") { pos += 3; long = t; ltext = t; continue }
+      if (c == "\"") t = take("^\"([^\"\\\\]|\\\\.)*\"")
+      else if (c == "\047") t = take("^\047[^\047]*\047")
+      else { t = take("^[^],}#]+"); sub(/[ \t\r]+$/, "", t) }
+      if (t == "") { bad = 1; return }
+      toml_leaf(t)
+    }
+    else { bad = 1; return }
+  }
+}
+function digest(file,   n, a, toml, rc) {
+  toml = file ~ /\.toml$/
+  bad = 0; d = 0; pos = 1; comma = 0; long = ""; table = ""; skip = 0; hskip = 0
+  state = toml ? "line" : "value"
+  split("", tables); split("", skipat)
+  while ((rc = (getline text < file)) > 0) { pos = 1; if (!bad) { if (toml) toml_line(); else json_line() } }
+  close(file)
+  if (rc < 0) { print "unread\t" file; return 0 }
+  return !bad && !d && long == "" && (toml || state == "end")
+}
+'
+
+# devbox_digest_files <manifest>
+# Print, for each file of the manifest that a rule covers, its manifest line
+# with the digest in place of the sha256 of the file, read from the checkout in
+# $PWD, where the manifest's paths start. A file that breaks its format, such
+# as a JSON file with comments, and one whose rule is `*` print nothing: the
+# whole file counts.
+devbox_digest_files() {
+  local tmp index n path sum rc=0
+  local -a names=() paths=()
+  tmp="$(mktemp -d)" || return 1
+  index="$(DIGEST_DEFAULTS="$DEVBOX_DIGEST_DEFAULTS" DIGEST_RULES="${DEVBOX_DIGEST_RULES:-}" DIGEST_OUT="$tmp" \
+    LC_ALL=C awk "$_DEVBOX_MAP_AWK_PATH$_DEVBOX_PLAN_AWK_GLOB$_DEVBOX_DIGEST_AWK"'
+    BEGIN {
+      n = split(ENVIRON["DIGEST_DEFAULTS"], a, "\n")
+      for (i = 1; i <= n; i++) { k = index(a[i], ":"); base[substr(a[i], 1, k - 1)] = substr(a[i], k + 1) }
+      n = split(ENVIRON["DIGEST_RULES"], a, /[ \t\n]+/)
+      for (i = 1; i <= n; i++) if (a[i] != "") {
+        k = index(a[i], ":"); g = substr(a[i], 1, k - 1); fields[++nrule] = substr(a[i], k + 1)
+        re[nrule] = glob_re(g ~ /^\.\// ? substr(g, 3) : g); deep[nrule] = (g !~ /\//)
+      }
+    }
+    substr($0, 65, 2) == "  " {
+      p = path_of($0)
+      if (p !~ /\.(json|toml)$/) next
+      b = p; sub(/^.*\//, "", b)
+      nr = 0; whole = 0; hit = 0
+      if (b in base) { hit = 1; add_rule(base[b]) }
+      for (i = 1; i <= nrule; i++) if ((deep[i] ? b : p) ~ re[i]) { hit = 1; add_rule(fields[i]) }
+      if (!hit || whole) next
+      out = ENVIRON["DIGEST_OUT"] "/" (++nout)
+      printf "" > out
+      ok = digest(p)
+      close(out)
+      if (ok) print "file\t" nout "\t" p
+    }' "$1")" || rc=1
+  while IFS=$'\t' read -r n path sum; do
+    case "$n" in
+      unread) echo "devbox verify: could not read $path, a file of the selection" >&2; rc=1 ;;
+      file) names+=("$tmp/$path") paths+=("$sum") ;;
+    esac
+  done <<<"$index"
+  if [ "$rc" = 0 ] && [ "${#names[@]}" -gt 0 ]; then
+    n=0
+    while read -r sum _; do
+      printf '%s  %s\n' "$sum" "${paths[n]}"
+      n=$((n + 1))
+    done < <(printf '%s\0' "${names[@]}" | xargs -0 sha256sum --)
+    [ "$n" = "${#names[@]}" ] || { echo "devbox verify: could not hash the digests of ${#names[@]} files" >&2; rc=1; }
+  fi
+  rm -rf -- "$tmp"
+  return "$rc"
+}

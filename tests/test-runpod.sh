@@ -203,7 +203,7 @@ cp "$REPO/client/bin/devbox" "$TMP/client/client/bin/"
 cp "$REPO/client/libexec/devbox-verify" "$REPO/client/libexec/devbox-run" "$REPO/client/libexec/devbox-config" \
   "$REPO/client/libexec/devbox-transport" "$REPO/client/libexec/devbox-targets" "$REPO/client/libexec/devbox-askpass" "$REPO/client/libexec/devbox-sync" \
   "$REPO/client/libexec/devbox-steps-file" "$REPO/client/libexec/devbox-plan" "$REPO/client/libexec/devbox-record" "$REPO/client/libexec/devbox-cancel" \
-  "$REPO/client/libexec/devbox-services" "$REPO/client/libexec/devbox-map" "$REPO/client/libexec/devbox-rented" \
+  "$REPO/client/libexec/devbox-services" "$REPO/client/libexec/devbox-map" "$REPO/client/libexec/devbox-digest" "$REPO/client/libexec/devbox-passes" "$REPO/client/libexec/devbox-rented" \
   "$REPO/client/libexec/devbox-env-write" \
   "$TMP/client/client/libexec/"
 cp "$REPO/lib/devbox-lib.sh" "$TMP/client/lib/"
@@ -447,13 +447,18 @@ devbox_record_branch() { printf 'main'; }
 STEPS_JOB_PID="" STEPS_ACTIVE=1 STEPS_NO_MANIFEST=0 STEPS_GATE_CODE=0 RUN_ID=pod-run
 STEPS_DIR="$TMP/podsteps" _here="$REPO/client/libexec"
 mkdir -p "$STEPS_DIR"
-: > "$STEPS_DIR/plan"
-PLAN_STEPS=() STEPS_ASKED=()
-declare -A PLAN_ACTION=() PLAN_MODE=() STEPS_RESULT=()
+printf 'step\tunit\trun\tkey\n' > "$STEPS_DIR/plan"
+PLAN_STEPS=(unit) STEPS_ASKED=() FILES_ASKED=()
+declare -A PLAN_ACTION=([unit]=run) PLAN_MODE=([unit]=full) STEPS_RESULT=([unit]='pass 1 0')
+steps_traces() { return 1; }
 steps_display() { tee "$1"; }
 steps_results() { :; }
 steps_gate_code() { STEPS_GATE_CODE="$2"; }
-steps_tree_unchanged() { [ "$POD_TREE_CHANGED" != 1 ]; }
+STEPS_UNSETTLED=0 STEPS_EDITED=0
+steps_tree_unchanged() { STEPS_EDITED="$POD_TREE_CHANGED"; [ "$POD_TREE_CHANGED" != 1 ]; }
+devbox_plan_reasons() { :; }
+devbox_plan_store() { :; }
+devbox_plan_store_locks() { :; }
 steps_file_lines() { :; }
 steps_on_int() { exit 130; }
 DRIVER
@@ -467,13 +472,13 @@ pod_tree_run() {
 }
 pod_tree_run 1 1
 assert_eq 13 "$?" 'DEVBOX_STRICT_TREE=1: a pod gate whose files changed exits 13'
-assert_eq 'devbox: incomplete (run pod-run does not carry: files changed while it ran)' "$(tail -n 1 "$TMP/pod.out")" \
+assert_eq 'devbox: incomplete (run pod-run passed on the files it synced, and 1 of them changed while it ran)' "$(tail -n 1 "$TMP/pod.out")" \
   'and the last line is the incomplete verdict'
 assert_ok 'and one stderr line names the key and the code' \
   grep -q -x 'devbox verify: DEVBOX_STRICT_TREE=1, so this gate exits 13: every step passed, and the files are not the ones the gate ran on' "$TMP/pod.err"
 pod_tree_run 0 1
 assert_eq 0 "$?" 'DEVBOX_STRICT_TREE=0: the same pod gate exits 0'
-assert_eq 'devbox: incomplete (run pod-run does not carry: files changed while it ran)' "$(tail -n 1 "$TMP/pod.out")" \
+assert_eq 'devbox: incomplete (run pod-run passed on the files it synced, and 1 of them changed while it ran)' "$(tail -n 1 "$TMP/pod.out")" \
   'with the same last line'
 pod_tree_run 1 0
 assert_eq 0 "$?" 'DEVBOX_STRICT_TREE=1: a pod gate whose files did not change exits 0'

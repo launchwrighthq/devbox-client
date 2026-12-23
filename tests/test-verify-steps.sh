@@ -73,7 +73,23 @@ STUB
   printf '#!/bin/bash\n'
   printf '_real=%q\n' "$(command -v rsync)"
   cat <<'STUB'
-case "${*: -1}" in devbox-gate@*) exit 0 ;; esac
+case "${*: -1}" in
+  # FAKE_SYNC_TOUCH and FAKE_SYNC_RESTORE edit a file during the first
+  # FAKE_SYNC_TIMES pushes, the second one back to what it held.
+  devbox-gate@*)
+    if [ -n "${FAKE_SYNC_TIMES-}" ]; then
+      n=0; [ ! -e "$HOLD_LOG.sync" ] || read -r n <"$HOLD_LOG.sync"
+      n=$((n + 1)); echo "$n" >"$HOLD_LOG.sync"
+      if [ "$n" -le "$FAKE_SYNC_TIMES" ]; then
+        [ -z "${FAKE_SYNC_TOUCH-}" ] || printf 'edit %s\n' "$n" >>"$FAKE_SYNC_TOUCH"
+        if [ -n "${FAKE_SYNC_RESTORE-}" ]; then
+          sleep 0.05; cp -- "$FAKE_SYNC_RESTORE" "$HOLD_LOG.keep"
+          echo edit >"$FAKE_SYNC_RESTORE"; cat "$HOLD_LOG.keep" >"$FAKE_SYNC_RESTORE"
+        fi
+      fi
+    fi
+    exit 0 ;;
+esac
 exec "$_real" "$@"
 STUB
 } >"$TMP/bin/rsync"
@@ -305,34 +321,93 @@ assert_eq 'verify: failures {"lint": {"code": 1, "attributable": true, "failedFi
 assert_eq "1" "$(failures_lines)" "failures line: and exactly one"
 assert_eq "1" "$rc" "D1a: and exits 1"
 
-# ═══ D10a: a file changed while the gate ran: complete 0, nothing carries ════
+# ═══ D10a: a file changed after the sync: the record is of the synced files ══
 printf 'four\n' >"$CO/src/a.ts"
 FAKE_TOUCH="$CO/src/a.ts" FAKE_TOUCH_STEP=lint verify --target lan1
 assert_eq "0" "$rc" "D10a: the steps passed, so the code is 0"
-assert_ok "D10a: one line says the result does not carry" \
-  contains "devbox verify: files changed while the gate ran, so this result does not carry" "$out"
-assert_eq "0" "$(field "$(newest_record)" complete)" "D10a: the record is complete 0"
-# Every step of this gate ended. Its verdict once read `did not end every step`.
-assert_eq "files changed while it ran" "$(field "$(newest_record)" reason)" "D10a: the record names why it does not carry"
-assert_ok "D10a: and the verdict names that reason" \
-  grep -qE '^devbox: incomplete \(run [^ ]+ does not carry: files changed while it ran\)$' <<<"$(last_line)"
+assert_ok "D10a: one line says whose results these are" \
+  contains "devbox verify: 1 files changed while the gate ran. Its results are of the files it synced, and the next gate runs what read the changed ones" "$out"
+assert_eq "1" "$(field "$(newest_record)" complete)" "D10a: the record is complete, for the files the sync sent"
+assert_eq "1" "$(field "$(newest_record)" edited)" "D10a: and counts the edited file"
+# What is on disk is not what passed, so no script reads a green line.
+EDITED_VERDICT='^devbox: incomplete \(run [^ ]+ passed on the files it synced, and 1 of them changed while it ran\)$'
+assert_ok "D10a: and the verdict is no green" grep -qE "$EDITED_VERDICT" <<<"$(last_line)"
+verify --plan
+assert_ok "D10a: the next plan runs the step that reads the edited file" grep -qE '^lint  run  ' <<<"$out"
 printf 'four\n' >"$CO/src/a.ts"
 verify --plan
-assert_ok "D10a: with the planned tree back, lint does not carry from that record" grep -qE '^lint  run  ' <<<"$out"
+assert_ok "D10a: and with the synced content back, lint carries from that record" grep -qE '^lint  carry  ' <<<"$out"
+printf 'four-red\n' >"$CO/src/a.ts"
+FAKE_RC_lint=3 FAKE_TOUCH="$CO/src/a.ts" FAKE_TOUCH_STEP=lint verify --target lan1
+assert_eq "devbox: red (lint failed)" "$(verdict_line)" "D10a: a red gate stays red, since the files it synced failed"
+assert_eq "3" "$rc" "D10a: with the code of the step"
+
+# ═══ an edit while a gate reads the live tree ════════════════════════════════
+printf 'loc\n' >"$CO/src/a.ts"
+printf 'loc\n' >"$CO/types/t.d.ts"
+FAKE_TOUCH="$CO/types/t.d.ts" FAKE_TOUCH_STEP=lint verify --local
+assert_eq "0" "$(field "$(newest_record)" complete)" "local edit: a step that ran read the changed file, so the record does not carry"
+assert_eq "files changed while it ran" "$(field "$(newest_record)" reason)" "local edit: and names why"
+assert_ok "local edit: one line says which passes stay" \
+  contains "only the steps and test files that read none of them keep their pass" "$out"
+printf 'loc\n' >"$CO/types/t.d.ts"
+verify --plan
+assert_ok "local edit: typecheck reads types/, so it runs again even with the first content back" grep -qE '^typecheck  run  ' <<<"$out"
+assert_ok "local edit: lint read nothing that changed, so it carries" grep -qE '^lint  carry  ' <<<"$out"
+printf 'x\n' >"$CO/notes.md"
+printf 'loc-2\n' >"$CO/src/a.ts"
+FAKE_TOUCH="$CO/notes.md" FAKE_TOUCH_STEP=lint verify --local
+assert_eq "1" "$(field "$(newest_record)" complete)" "local edit: no step read the changed file, so the record is complete"
+assert_ok "local edit: and the verdict still says the tree on disk is another" grep -qE "$EDITED_VERDICT" <<<"$(last_line)"
+rm -f "$CO/notes.md"
+
+# ═══ an edit between the plan and the end of the sync ════════════════════════
+# The fake rsync appends to FAKE_SYNC_TOUCH during the first FAKE_SYNC_TIMES
+# pushes, so the workspace holds content the first plan never hashed.
+printf 'sync\n' >"$CO/src/a.ts"
+printf 'sync\n' >"$CO/types/t.d.ts"
+verify --target lan1
+assert_eq "devbox: green (3 steps: 3 ran, 0 carried)" "$(last_line)" "sync edit: the tree passes"
+printf 'sync-2\n' >"$CO/types/t.d.ts"
+rm -f "$HOLD_LOG.sync"
+FAKE_SYNC_TOUCH="$CO/src/a.ts" FAKE_SYNC_TIMES=1 verify --target lan1
+assert_eq "0" "$rc" "sync edit: the gate runs"
+assert_ok "sync edit: and says that it planned the new content" \
+  contains "devbox verify: 1 files changed since the plan, so the gate plans them and syncs again" "$out"
+assert_eq "lint test typecheck" "$(sort "$STEP_LOG" | tr '\n' ' ' | sed 's/ $//')" "sync edit: the steps that read the edited file run, which the first plan carried"
+assert_eq "2" "$(cat "$HOLD_LOG.sync")" "sync edit: after a second sync"
+assert_eq "devbox: green (3 steps: 3 ran, 0 carried)" "$(last_line)" "sync edit: and the verdict is green, for the files on disk"
+assert_eq "$(sha256sum <"$CO/src/a.ts" | cut -c1-64)" "$(awk '$2 == "src/a.ts" { print $1 }' "$(newest_record | sed 's/record$/files/')")" \
+  "sync edit: the record holds the content that ran"
+verify --plan
+assert_eq "3" "$(grep -c '  carry  ' <<<"$out")" "sync edit: so the next plan carries every step"
+printf 'sync-3\n' >"$CO/types/t.d.ts"
+rm -f "$HOLD_LOG.sync"
+FAKE_SYNC_TOUCH="$CO/src/a.ts" FAKE_SYNC_TIMES=99 verify --target lan1
+assert_eq "0" "$(field "$(newest_record)" complete)" "sync edit: a tree that never settles keeps no result"
+assert_ok "sync edit: and says so" contains "files still changed in sync 4 of this gate" "$out"
+assert_eq "4" "$(cat "$HOLD_LOG.sync")" "sync edit: after three more syncs"
+# An edit that is undone leaves the same content, and only its time tells.
+printf 'sync-4\n' >"$CO/src/a.ts"
+rm -f "$HOLD_LOG.sync"
+FAKE_SYNC_RESTORE="$CO/src/a.ts" FAKE_SYNC_TIMES=1 verify --target lan1
+assert_eq "2" "$(cat "$HOLD_LOG.sync")" "sync edit: a file edited and restored during the sync is sent again"
+assert_eq "1" "$(field "$(newest_record)" complete)" "sync edit: and the gate is complete"
 
 # ═══ DEVBOX_STRICT_TREE=1: such a gate exits 13, and nothing else changes ═════
 TREE_VERDICT='^devbox: incomplete \(run [^ ]+ does not carry: files changed while it ran\)$'
+# On a target the results stand for the synced files, so the line differs there.
 printf 'four-a\n' >"$CO/src/a.ts"
 DEVBOX_STRICT_TREE=1 FAKE_TOUCH="$CO/src/a.ts" FAKE_TOUCH_STEP=lint verify --target lan1
 assert_eq "13" "$rc" "strict tree: every step passed and a file changed, so the gate exits 13"
-assert_ok "strict tree: the last line is the same incomplete verdict" grep -qE "$TREE_VERDICT" <<<"$(last_line)"
+assert_ok "strict tree: the last line is the same incomplete verdict" grep -qE "$EDITED_VERDICT" <<<"$(last_line)"
 assert_ok "strict tree: one line names the key and the code" \
   contains "devbox verify: DEVBOX_STRICT_TREE=1, so this gate exits 13: every step passed, and the files are not the ones the gate ran on" "$out"
-assert_eq "0" "$(field "$(newest_record)" complete)" "strict tree: the record is complete 0, as without the key"
+assert_eq "1" "$(field "$(newest_record)" complete)" "strict tree: the record is complete, as without the key"
 printf 'four-b\n' >"$CO/src/a.ts"
 DEVBOX_STRICT_TREE=1 FAKE_TOUCH="$CO/src/a.ts" FAKE_TOUCH_STEP=lint verify --local
 assert_eq "13" "$rc" "strict tree: a gate on this machine exits 13 too"
-assert_ok "strict tree: with the same last line" grep -qE "$TREE_VERDICT" <<<"$(last_line)"
+assert_ok "strict tree: with the last line of a gate on the live tree" grep -qE "$TREE_VERDICT" <<<"$(last_line)"
 printf 'four-c\n' >"$CO/src/a.ts"
 DEVBOX_STRICT_TREE=0 FAKE_TOUCH="$CO/src/a.ts" FAKE_TOUCH_STEP=lint verify --target lan1
 assert_eq "0" "$rc" "strict tree: DEVBOX_STRICT_TREE=0 is the default, exit 0"
@@ -342,7 +417,7 @@ assert_eq "3" "$rc" "strict tree: a failed step keeps its own code"
 printf 'four-s\n' >"$CO/src/a.ts"
 DEVBOX_STRICT=1 DEVBOX_STRICT_TREE=1 FAKE_TOUCH="$CO/src/a.ts" FAKE_TOUCH_STEP=lint verify --target lan1
 assert_eq "13" "$rc" "strict tree: DEVBOX_STRICT=1 does not move the 13"
-assert_ok "strict tree: and the last line is the same incomplete verdict" grep -qE "$TREE_VERDICT" <<<"$(last_line)"
+assert_ok "strict tree: and the last line is the same incomplete verdict" grep -qE "$EDITED_VERDICT" <<<"$(last_line)"
 printf 'four-e\n' >"$CO/src/a.ts"
 DEVBOX_STRICT_TREE=1 verify --target lan1
 assert_eq "0" "$rc" "strict tree: a gate whose files did not change exits 0"

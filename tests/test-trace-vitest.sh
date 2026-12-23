@@ -55,6 +55,8 @@ printf '{"x":1}\n' >"$PROJ/data/data.json"
 printf 'one\n' >"$PROJ/fixtures/one.txt"
 printf 'dep\n' >"$PROJ/node_modules/dep/index.txt"
 printf 'outside\n' >"$TMP/outside.txt"
+mkdir -p "$PROJ/node_modules/.vitest-cache"
+printf 'compiled\n' >"$PROJ/node_modules/.vitest-cache/0a1b"
 cat >"$PROJ/src/helper.mjs" <<'JS'
 import { readFileSync } from 'node:fs';
 export const data = JSON.parse(readFileSync('data/data.json', 'utf8'));
@@ -62,12 +64,13 @@ JS
 # The body of a test file: named ESM imports of fs, so the hook must reach the
 # bindings a module took when it loaded, and fs.promises.
 cat >"$PROJ/src/a.test.mjs" <<'JS'
-import { readdirSync, existsSync, openSync, closeSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, existsSync, openSync, closeSync, statSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 export async function run() {
   readdirSync('fixtures');
   existsSync('missing.txt');
   statSync('node_modules/dep/index.txt');
+  readFileSync('node_modules/.vitest-cache/0a1b');
   closeSync(openSync('written.txt', 'w'));
   await fsp.readFile('fixtures/one.txt');
 }
@@ -113,6 +116,8 @@ assert_ok "a stat of a missing file counts, because the test depends on its abse
 assert_ok "fs.promises reads are traced" has_line "$T1" $'read\tsrc/a.test.mjs\tfixtures/one.txt'
 assert_ok "a read under node_modules is a setup line with the folder of its package" \
   has_line "$T1" $'setup\tsrc/a.test.mjs\tnode_modules/dep/'
+assert_fail "a read of the module cache of vitest names no installed package" \
+  has_line "$T1" $'setup\tsrc/a.test.mjs\tnode_modules/'
 assert_fail "a file opened only to write is no read" grep -qF 'written.txt' <<<"$T1"
 assert_fail "a path outside the repository is dropped" grep -qF 'outside' <<<"$T1"
 assert_fail "a read with no test file running is no line" grep -qP '^read\t-\t' <<<"$T1"
@@ -202,10 +207,11 @@ assert_fail "section 5.4: deciding a child records no read of the paths it teste
 # of .git-common/. The shell of one plain command is judged by the command it
 # runs. A command string with any character of shell syntax stays partial,
 # because the words the hook splits are then not the words the shell runs: a
-# quote, a glob or a variable can name a repository file no word names.
-# esbuild's service binary under node_modules/ stays partial, with no word
-# that names a repository file: its build() reads entry files inside the
-# binary, where the hook sees nothing. A script there stays partial too.
+# glob or a variable can name a repository file no word names. A quoted word is
+# read as the shell reads it, so one that names a repository file is partial.
+# esbuild's service binary under node_modules/ is judged by its requests: a
+# `transform` carries its text, and a `build` reads entry files inside the
+# binary, where the hook sees nothing. A script there stays partial.
 mkdir -p "$PROJ/node_modules/@esbuild/linux-x64/bin" "$PROJ/node_modules/.bin" "$PROJ/.git-common/refs/heads" "$PROJ/.github"
 cp "$(type -P true)" "$PROJ/node_modules/@esbuild/linux-x64/bin/esbuild"
 printf '#!/bin/sh\nexit 0\n' >"$PROJ/node_modules/.bin/tool"
@@ -217,9 +223,16 @@ printf 'on: push\n' >"$PROJ/.github/ci.yml"
 cat >"$TMP/shell-driver.mjs" <<'JS'
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync, spawnSync } from 'node:child_process';
+import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 const [proj] = process.argv.slice(2);
 process.chdir(proj);
+// One esbuild packet: a length, the id, and an object with `command` first.
+const text = (s) => Buffer.concat([Buffer.from(Uint32Array.of(s.length).buffer), Buffer.from(s)]);
+const packet = (command, { id = 0, key = 'command', source = '' } = {}) => {
+  const body = Buffer.concat([Buffer.from(Uint32Array.of(id).buffer), Buffer.from([6, 2, 0, 0, 0]),
+    text(key), Buffer.from([3]), text(command), text('input'), Buffer.from([3]), text(source)]);
+  return Buffer.concat([Buffer.from(Uint32Array.of(body.length).buffer), body]);
+};
 const set = (file) => { globalThis.__vitest_worker__ = { filepath: path.join(proj, file), config: { root: proj } }; };
 const shell = (command) => {
   try {
@@ -250,6 +263,26 @@ set('src/sh-args.test.mjs');
 spawnSync('sh', ['-c', 'git rev-parse HEAD', 'data/data.json'], { stdio: 'ignore' });
 set('src/esbuild.test.mjs');
 spawnSync(esbuild, ['--service=0.0.0', '--ping'], { stdio: 'ignore' });
+const syncCall = (input) => {
+  try {
+    execFileSync(esbuild, ['--service=0.0.0'], { input, stdio: ['pipe', 'ignore', 'ignore'] });
+  } catch {
+    // The stand-in reads no stdin, so the write can fail with EPIPE.
+  }
+};
+set('src/esbuild-sync-transform.test.mjs');
+syncCall(packet('transform', { source: 'const command = "build"' }));
+set('src/esbuild-sync-build.test.mjs');
+syncCall(packet('build'));
+set('src/esbuild-odd.test.mjs');
+syncCall(packet('build', { key: 'comment' }));
+set('src/esbuild-transform.test.mjs');
+const service = spawn(esbuild, ['--service=0.0.0', '--ping'], { stdio: ['pipe', 'ignore', 'ignore'] });
+service.stdin.on('error', () => {});
+service.stdin.write(packet('transform', { source: 'text' }));
+service.stdin.write(packet('ok', { id: 1 }));
+set('src/esbuild-build.test.mjs');
+service.stdin.write(packet('build'));
 set('src/setup-script.test.mjs');
 spawnSync('node_modules/.bin/tool', [], { stdio: 'ignore' });
 set('src/git.test.mjs');
@@ -269,8 +302,16 @@ assert_fail "4.0.1 D3: sh -c, /bin/sh -c, bash -c and shell: true of one plain g
 for f in semicolon and quote glob variable file args; do
   assert_ok "4.0.1 D3: a shell command with $f stays partial" has_line "$TSH" $'partial\tsrc/sh-'"$f"$'.test.mjs\tchild_process'
 done
-assert_ok "4.0.1 D3a: a binary under node_modules/ stays partial, though no word names a repository file" \
+assert_ok "an esbuild service with an unknown request stays partial" \
   has_line "$TSH" $'partial\tsrc/esbuild.test.mjs\tchild_process'
+for f in transform sync-transform; do
+  assert_fail "an esbuild $f marks nothing partial" grep -qF $'partial\tsrc/esbuild-'"$f"$'.test.mjs' <<<"$TSH"
+  assert_ok "an esbuild $f records the program it ran" grep -qF $'setup\tsrc/esbuild-'"$f"$'.test.mjs\tnode_modules/' <<<"$TSH"
+done
+for f in build sync-build odd; do
+  assert_ok "an esbuild $f request makes the test file that sends it partial" \
+    has_line "$TSH" $'partial\tsrc/esbuild-'"$f"$'.test.mjs\tchild_process'
+done
 assert_fail "4.0.1 D3a: and gives its test file no setup line in place of the partial" \
   has_line "$TSH" $'setup\tsrc/esbuild.test.mjs'
 assert_ok "4.0.1 D3a: a script under node_modules/ stays partial" \
@@ -361,7 +402,7 @@ confirmed() {
   [ -n "$tok" ] && [ "$(wc -l <<<"$tok")" = 1 ] && has_line "$1" "covered"$'\t'"$2"$'\t'"$tok"
 }
 
-for f in worker worker2 eval share noopts fork node path-node script sh-node grand npx sa sb sc sd sg sh; do
+for f in worker worker2 eval share noopts proxy fork node path-node script sh-node grand npx sa sb sc sd sg sh; do
   printf '%s\n' "$f" >"$PROJ/data/$f.txt"
 done
 # The Worker script: it reads the file it is given, tells the parent whether a
@@ -371,7 +412,7 @@ import { readFileSync } from 'node:fs';
 import { parentPort, workerData } from 'node:worker_threads';
 readFileSync(workerData.file);
 const leak = ['DEVBOX_TRACE_OWNER', 'DEVBOX_TRACE_TOKEN', 'DEVBOX_TRACE_PARENT'].some((k) => k in process.env);
-parentPort.postMessage({ leak });
+parentPort.postMessage({ leak, fake: 'DEVBOX_TEST_FAKE' in process.env });
 if (workerData.hold) setInterval(() => {}, 1000);
 JS
 # The node child: it reads its argument, exits 3 when a handoff variable is
@@ -454,6 +495,14 @@ if (mode === 'handoff') {
   set('src/w-noopts.test.mjs');
   r = await start({ workerData: { file: 'data/noopts.txt' }, env: bare });
   await r.exited;
+  // Node starts a Worker with the environment of the thread, not with a proxy at process.env.
+  set('src/w-proxy.test.mjs');
+  const real = process.env;
+  process.env = new Proxy({ DEVBOX_TEST_FAKE: 'x' }, {});
+  r = await start({ workerData: { file: 'data/proxy.txt' } });
+  process.env = real;
+  say(`leak w-proxy ${r.m.leak || r.m.fake}`);
+  await r.exited;
   set('src/c-fork.test.mjs');
   say(`status c-fork ${await new Promise((ok) => fork(path.join(proj, 'src/child.mjs'), ['data/fork.txt']).on('exit', ok))}`);
   set('src/c-node.test.mjs');
@@ -469,7 +518,7 @@ if (mode === 'handoff') {
   set('src/c-npx.test.mjs');
   child('c-npx', spawnSync(path.join(fakebin, 'npx'), ['data/npx.txt']));
   set('src/c-grand.test.mjs');
-  child('c-grand', spawnSync(process.execPath, ['src/mid.mjs', 'data/grand.txt'], { env: { ...bare, DEVBOX_TEST_HOOK_OPTIONS: hookOptions } }));
+  child('c-grand', spawnSync('sh', ['-c', 'NODE_OPTIONS= node src/mid.mjs data/grand.txt'], { env: { ...bare, DEVBOX_TEST_HOOK_OPTIONS: hookOptions } }));
   const parentLeak = ['DEVBOX_TRACE_OWNER', 'DEVBOX_TRACE_TOKEN', 'DEVBOX_TRACE_PARENT'].some((k) => k in process.env);
   say(`leak parent ${parentLeak}`);
 } else if (mode === 'shared-worker') {
@@ -510,7 +559,7 @@ TH="$(traces "$TR")"
 RH="$(resolve "$TH")"
 assert_eq "" "$(grep -v '^status .* 0$\|^leak .* false$' <<<"$out")" \
   "section 5.7: every Worker and child ran, and none of them nor the parent kept a handoff variable"
-for c in w-term:worker w-empty:worker2; do
+for c in w-term:worker w-empty:worker2 w-proxy:proxy; do
   f="src/${c%%:*}.test.mjs"
   assert_ok "A1 ${c%%:*}: the Worker's read of a fixture file is under the test file that started it" \
     has_line "$TH" $'read\t'"$f"$'\tdata/'"${c#*:}"'.txt'
@@ -526,30 +575,24 @@ assert_eq "$(awk -F'\t' '$1 == "partial" && NF == 4' <<<"$TH" | wc -l)" \
 assert_ok "A1a: an eval Worker leaves the plain partial worker_threads" has_line "$TH" $'partial\tsrc/w-eval.test.mjs\tworker_threads'
 assert_ok "A1a: a SHARE_ENV Worker leaves the plain partial worker_threads" has_line "$TH" $'partial\tsrc/w-share.test.mjs\tworker_threads'
 assert_fail "A1a: a SHARE_ENV Worker records no read, because it has no owner" grep -qF 'data/share.txt' <<<"$TH"
-assert_ok "A1a: a Worker whose env leaves out NODE_OPTIONS gets a tokened partial" \
-  test -n "$(token_of "$TH" src/w-noopts.test.mjs worker_threads)"
-assert_fail "A1a: and no covered line, because the hook never loaded there" grep -qP '^covered\tsrc/w-noopts\.test\.mjs\t' <<<"$TH"
-for f in w-eval w-share w-noopts; do
+assert_ok "A1a: a Worker whose env leaves out NODE_OPTIONS still loads the hook and confirms" \
+  confirmed "$TH" src/w-noopts.test.mjs worker_threads
+assert_ok "A1a: and its read is under the test file" has_line "$TH" $'read\tsrc/w-noopts.test.mjs\tdata/noopts.txt'
+for f in w-eval w-share; do
   assert_eq "worker_threads" "$(reasons "$RH" "src/$f.test.mjs")" "A1a $f: after the runner's rule the test file stays partial"
 done
-for c in c-fork:fork c-node:node c-path:path-node c-script:script; do
+for c in c-fork:fork c-node:node c-path:path-node c-script:script c-sh:sh-node c-npx:npx; do
   f="src/${c%%:*}.test.mjs"
   assert_ok "A2 ${c%%:*}: the node child's read is under the test file that started it" \
     has_line "$TH" $'read\t'"$f"$'\tdata/'"${c#*:}"'.txt'
   assert_ok "A2 ${c%%:*}: its tokened partial has a covered line of the same token" confirmed "$TH" "$f" child_process
   assert_eq "" "$(reasons "$RH" "$f")" "A2 ${c%%:*}: after the runner's rule the test file is complete"
 done
-assert_ok "A2: node under sh -c keeps the plain partial child_process" has_line "$TH" $'partial\tsrc/c-sh.test.mjs\tchild_process'
-assert_fail "A2: and its node records nothing for the test file" grep -qF 'data/sh-node.txt' <<<"$TH"
-assert_ok "A2: a node script named npx keeps the plain partial child_process" has_line "$TH" $'partial\tsrc/c-npx.test.mjs\tchild_process'
-assert_fail "A2: and confirms nothing" grep -qP '^covered\tsrc/c-npx\.test\.mjs\t' <<<"$TH"
 assert_ok "A2: a child the hook did not reach has a tokened partial" test -n "$(token_of "$TH" src/c-grand.test.mjs child_process)"
 assert_fail "A2: its node grandchild, which inherited the handoff, does not confirm in its place" \
   grep -qP '^covered\tsrc/c-grand\.test\.mjs\t' <<<"$TH"
 assert_fail "A2: and records nothing for the test file" grep -qF 'data/grand.txt' <<<"$TH"
-for f in c-sh c-npx c-grand; do
-  assert_eq "child_process" "$(reasons "$RH" "src/$f.test.mjs")" "A2 $f: after the runner's rule the test file stays partial"
-done
+assert_eq "child_process" "$(reasons "$RH" src/c-grand.test.mjs)" "A2 c-grand: after the runner's rule the test file stays partial"
 
 TR="$TMP/trace-shared"
 mkdir -p "$TR"
@@ -684,6 +727,42 @@ else
   _fail "npm pack --dry-run lists the package" "npm pack --dry-run failed in $REPO"
 fi
 
+# ── a node child that registers a module loader ──────────────────────────────
+#
+# A loader runs in a thread of its own, where the hook sees no read. One in a
+# data: URL that names no import and no global that reads cannot read a file.
+cat >"$TMP/loader-child.mjs" <<'JS'
+import { register } from 'node:module';
+register(process.argv[2]);
+JS
+cat >"$TMP/loader-driver.mjs" <<'JS'
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+const [proj, child] = process.argv.slice(2);
+process.chdir(proj);
+const inline = (source) => `data:text/javascript,${encodeURIComponent(source)}`;
+const plain = 'export async function resolve(s, c, next) { return next(s, c); }';
+for (const [name, url] of Object.entries({
+  plain: inline(plain),
+  imports: inline(`import 'node:fs';\n${plain}`),
+  builtin: inline(`process.getBuiltinModule('fs');\n${plain}`),
+  coded: `data:text/javascript;base64,${Buffer.from(plain).toString('base64')}`,
+})) {
+  globalThis.__vitest_worker__ = { filepath: path.join(proj, `src/l-${name}.test.mjs`), config: { root: proj } };
+  const r = spawnSync(process.execPath, [child, url], { stdio: 'inherit' });
+  if (r.status !== 0) process.exit(1);
+}
+JS
+TR="$TMP/trace-loader"
+mkdir -p "$TR"
+out="$(DEVBOX_TRACE_DIR="$TR" NODE_OPTIONS="--import=$HOOK" node "$TMP/loader-driver.mjs" "$PROJ" "$TMP/loader-child.mjs" 2>&1)"; rc=$?
+assert_eq "0" "$rc" "the loader driver runs: $(head -3 <<<"$out")"
+TL="$(resolve "$(traces "$TR")")"
+assert_eq "" "$(reasons "$TL" src/l-plain.test.mjs)" "a loader in a data: URL that imports nothing marks nothing partial"
+for f in imports builtin coded; do
+  assert_eq "module loader" "$(reasons "$TL" "src/l-$f.test.mjs")" "a loader that can read files stays partial: $f"
+done
+
 # ── real vitest installs, when named ─────────────────────────────────────────
 
 if [ -n "${DEVBOX_TEST_VITEST_INSTALLS-}" ]; then
@@ -716,6 +795,21 @@ if [ -n "${DEVBOX_TEST_VITEST_INSTALLS-}" ]; then
         assert_ok "D1 real vitest $version $pool isolate false: src/$t.test.ts lists the data file its helper reads" \
           has_line "$RT" $'read\tsrc/'"$t"$'.test.ts\tdata/data.json'
       done
+      # A setup file that wraps fs is the innermost frame of every read. With a
+      # worker per test file, one file's read must not reach the others.
+      printf "import fs from 'node:fs';\nimport { syncBuiltinESMExports } from 'node:module';\nconst orig = fs.readFileSync;\nfs.readFileSync = (...a) => orig(...a);\nsyncBuiltinESMExports();\n" >"$R/src/guard.ts"
+      mkdir -p "$R/guarded" "$R/trace-own"
+      printf "import { test, expect } from 'vitest';\nimport { data } from '../src/helper';\ntest('x', () => { expect(data.x).toBe(1); });\n" >"$R/guarded/c.test.ts"
+      printf "import { test } from 'vitest';\ntest('x', () => {});\n" >"$R/guarded/d.test.ts"
+      printf "export default { test: { include: ['guarded/*.test.ts'], setupFiles: ['src/guard.ts'] } };\n" >"$R/own.config.mjs"
+      (cd "$R" && DEVBOX_TRACE_DIR="$R/trace-own" NODE_OPTIONS="--import=$HOOK" \
+        "$install/node_modules/.bin/vitest" run --pool="$pool" --config own.config.mjs \
+        --reporter=default --reporter="$TOOLS/vitest-ledger.mjs" >"$R/out" 2>&1)
+      rc=$?
+      assert_eq "0" "$rc" "real vitest $version $pool: the run behind an fs wrapper passes: $(grep -m1 -i error "$R/out")"
+      RO="$(traces "$R/trace-own")"
+      assert_ok "real vitest $version $pool isolated: a file has its own read through the wrapper" has_line "$RO" $'read\tguarded/c.test.ts\tdata/data.json'
+      assert_fail "real vitest $version $pool isolated: and no other file gets it" has_line "$RO" $'read\tguarded/d.test.ts\tdata/data.json'
 
       # A5: the handoff of section 5.7 under real vitest, one test file per case.
       R="$TMP/real-$version-$pool-handoff"
@@ -732,7 +826,7 @@ test('a Worker reads a data file, then the test terminates it', async () => {
   const w = new Worker(path.resolve('src/reader.mjs'), { workerData: { file: 'data/worker.txt', hold: true } });
   const m = await new Promise((ok, no) => w.once('message', ok).once('error', no));
   await w.terminate();
-  expect(m).toEqual({ leak: false });
+  expect(m).toEqual({ leak: false, fake: false });
 });
 TS
       cat >"$R/src/f.test.ts" <<'TS'
@@ -771,7 +865,7 @@ TS
       assert_eq "0" "$rc" "A5 real vitest $version $pool: the handoff run passes: $(grep -m1 -i error "$R/out")"
       RT="$(traces "$R/trace")"
       RR="$(resolve "$RT")"
-      for c in w:worker:worker_threads f:fork:child_process n:node:child_process; do
+      for c in w:worker:worker_threads f:fork:child_process n:node:child_process s:sh-node:child_process; do
         IFS=: read -r t data reason <<<"$c"
         assert_ok "A5 real vitest $version $pool: src/$t.test.ts holds the read of data/$data.txt" \
           has_line "$RT" $'read\tsrc/'"$t"$'.test.ts\tdata/'"$data"'.txt'
@@ -780,7 +874,6 @@ TS
         assert_eq "" "$(reasons "$RR" "src/$t.test.ts")" "A5 real vitest $version $pool: src/$t.test.ts is complete"
       done
       assert_eq "worker_threads" "$(reasons "$RR" src/e.test.ts)" "A5 real vitest $version $pool: an eval Worker leaves its file partial"
-      assert_eq "child_process" "$(reasons "$RR" src/s.test.ts)" "A5 real vitest $version $pool: node under a shell leaves its file partial"
 
       # A5: two files share one Worker under isolate: false. The file that
       # starts it is complete, and the other is partial with shared worker.

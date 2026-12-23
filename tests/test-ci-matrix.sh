@@ -57,8 +57,29 @@ test:{name} each=packages/*/ -- npx vitest run --root {dir}
 EOF
 mkdir -p packages/a packages/b && touch packages/a/x packages/b/x
 run_ci bash "$CI" matrix
-assert_eq '{"include":[{"step":"test:a","shard":"1/1"},{"step":"test:b","shard":"1/1"}]}' \
-  "$out" "an each= line gives one entry per expanded step"
+assert_eq '{"include":[{"step":"test:*","shard":"1/1"}]}' \
+  "$out" "the steps of an each= line with no runner share one entry"
+
+echo "-- groups"
+new_repo groups <<'EOF'
+types:a -- tsc -p a
+lint -- eslint .
+types:b -- tsc -p b
+types-all -- tsc -b
+docs:only -- build
+test:a runner=vitest shards=2 -- npx vitest run
+test:fmt -- fmt
+test:lint -- lint
+EOF
+run_ci bash "$CI" matrix
+assert_eq '{"include":[{"step":"types:*","shard":"1/1"},{"step":"lint","shard":"1/1"},{"step":"types-all","shard":"1/1"},{"step":"docs:only","shard":"1/1"},{"step":"test:a","shard":"1/2"},{"step":"test:a","shard":"2/2"},{"step":"test:fmt","shard":"1/1"},{"step":"test:lint","shard":"1/1"}]}' \
+  "$out" "a group stands at its first step, one step alone keeps its name, and a runner step keeps the others of its prefix apart"
+run_ci env DEVBOX_CI_APART="lint types:b" bash "$CI" matrix
+assert_eq "types:a lint types:b types-all docs:only test:a test:a test:fmt test:lint" \
+  "$(grep -oE '"step":"[^"]*"' <<<"$out" | cut -d'"' -f4 | tr '\n' ' ' | sed 's/ $//')" "a step of DEVBOX_CI_APART splits its group"
+{ for i in $(seq 300); do echo "types:p$i -- tsc -p $i"; done; } >.devbox/steps
+run_ci bash "$CI" matrix
+assert_eq '{"include":[{"step":"types:*","shard":"1/1"}]}' "$out" "300 steps of one prefix are one job, under the 256 GitHub takes"
 
 # The shard count comes from STEP_SHARDS, which devbox-steps-file fills from
 # shards= (section 5.6). This copy of the client wraps the parser to set it, so
